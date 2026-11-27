@@ -9,6 +9,7 @@ import { SequenceNav } from "./activity-header/sequence-nav";
 import { ActivityPageContent } from "./activity-page/activity-page-content";
 import { IntroductionPageContent } from "./activity-introduction/introduction-page-content";
 import { Footer } from "./activity-introduction/footer";
+import { renderStatusScreen } from "./status-screen";
 import {
   ActivityLayouts, numQuestionsOnPreviousPages,
   enableReportButton, setDocumentTitle, getPagePositionFromQueryValue,
@@ -518,9 +519,7 @@ export class App extends React.PureComponent<IProps, IState> {
           { this.state.teacherEditionMode && <TeacherEditionBanner/>}
           <OverrideBanner info={this.state.overrideInfo}/>
           { this.state.errorType && !this.state.activity
-            ? <div className={activityClassName(false)}>
-                <Error type={this.state.errorType} />
-              </div>
+            ? renderStatusScreen(<Error type={this.state.errorType} />)
             : this.state.showSequenceIntro
               ? <SequenceIntroduction
                   sequence={this.state.sequence}
@@ -528,10 +527,9 @@ export class App extends React.PureComponent<IProps, IState> {
                   onSelectActivity={this.handleSelectActivity}
                 />
               : this.state.loadingOverrides
-                ? <div className="loading">Loading overrides…</div>
+                ? renderStatusScreen(<div className="loading">Loading overrides…</div>)
                 : this.renderActivity() }
           { this.state.showThemeButtons && <ThemeButtons/>}
-          <div className="version-info" data-cy="version-info">{(window as any).__appVersionInfo || "(No Version Info)"}</div>
           <ModalDialog
             label={this.state.modalLabel}
             onClose={() => {this.setShowModal(false);}}
@@ -545,7 +543,7 @@ export class App extends React.PureComponent<IProps, IState> {
 
   private renderActivity = () => {
     const { activity, idle, errorType, currentPage, username, pluginsLoaded, teacherEditionMode, sequence, portalData, activityIndex } = this.state;
-    if (!activity) return (<div>Loading</div>);
+    if (!activity) return renderStatusScreen(<div>Loading</div>);
     const totalPreviousQuestions = numQuestionsOnPreviousPages(currentPage, activity);
     const fullWidth = (currentPage !== 0) && pageHasResponsiveSection(activity.pages[currentPage - 1]);
     const project = activity.project ? activity.project : null;
@@ -612,12 +610,6 @@ export class App extends React.PureComponent<IProps, IState> {
           !idle && !errorType &&
           this.renderActivityContent(activity, currentPage, totalPreviousQuestions, fullWidth)
         }
-        {(activity.layout === ActivityLayouts.SinglePage || currentPage === 0) &&
-          <Footer
-            project={project}
-            showProjectContent={true}
-          />
-        }
         {(activity.layout === ActivityLayouts.SinglePage || !isCompletionPage) &&
           <ExpandableContainer
             activity={activity}
@@ -648,6 +640,11 @@ export class App extends React.PureComponent<IProps, IState> {
             identity={chatIdentity}
           />
         }
+        {/* Last child, so the page footer is last in the reading and Tab order. */}
+        <Footer
+          project={project}
+          showProjectContent={activity.layout === ActivityLayouts.SinglePage || currentPage === 0}
+        />
       </div>
     );
   }

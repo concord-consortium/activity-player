@@ -12,6 +12,7 @@ import { Header } from "./activity-header/header";
 import { Footer } from "./activity-introduction/footer";
 import { EmbeddablePlugin } from "../components/activity-page/plugins/embeddable-plugin";
 import { Error } from "./error/error";
+import { IdleWarning } from "./error/idle-warning";
 import _activitySinglePage from "../data/version-2/sample-new-sections-single-page-layout.json";
 import _activity from "../data/version-2/sample-new-sections-multiple-layout-types.json";
 import _activityWithGlossary from "../data/version-2/sample-new-sections-glossary-plugin.json";
@@ -103,5 +104,82 @@ describe("App component", () => {
     expect(wrapper.find(Error).length).toBe(1);
     expect(wrapper.find(Error).prop("type")).toBe("auth");
     expect(wrapper.find(`.activity.fixed-width-${kDefaultFixedWidthLayout}`).length).toBe(1);
+  });
+
+  describe("footer", () => {
+    const completionPage = activity.pages.findIndex(page => page.is_completion) + 1;
+
+    it.each([
+      ["home page", 0, true],
+      ["content page", 1, false],
+      ["completion page", completionPage, false]
+    ])("renders one footer on the %s, with project content only on the home page", (_name, currentPage, showProjectContent) => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity, currentPage });
+      const footer = wrapper.find(Footer);
+      expect(footer.length).toBe(1);
+      expect(footer.prop("project")).toBe(activity.project);
+      expect(footer.prop("showProjectContent")).toBe(showProjectContent);
+    });
+
+    it("shows project content on every page of a single-page activity", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity: activitySinglePage });
+      expect(wrapper.find(Footer).prop("showProjectContent")).toBe(true);
+    });
+
+    it("renders the footer as the last child of the activity, after the activity-level plugins", () => {
+      const wrapper = shallow(<App />);
+      [0, 1].forEach(currentPage => {
+        wrapper.setState({ activity: activityWithGlossary, pluginsLoaded: true, currentPage });
+        expect(wrapper.find(EmbeddablePlugin).length).toBe(1);
+        expect(wrapper.find('[data-cy="activity"]').children().last().is(Footer)).toBe(true);
+      });
+    });
+
+    it("renders the footer on the idle screen", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity, currentPage: 1, idle: true });
+      expect(wrapper.find(IdleWarning).length).toBe(1);
+      expect(wrapper.find(Footer).length).toBe(1);
+    });
+
+    const expectStatusScreen = (wrapper: ReturnType<typeof shallow>) => {
+      const screen = wrapper.find(`.activity.fixed-width-${kDefaultFixedWidthLayout}`);
+      expect(screen.length).toBe(1);
+      expect(wrapper.find(Footer).length).toBe(1);
+      const footer = screen.children().last();
+      expect(footer.is(Footer)).toBe(true);
+      expect(footer.prop("project")).toBeNull();
+      expect(footer.prop("showProjectContent")).toBe(false);
+    };
+
+    it("renders the footer on the error screen with no activity", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ errorType: "auth" });
+      expectStatusScreen(wrapper);
+    });
+
+    it("renders the footer on the loading overrides screen", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ loadingOverrides: true });
+      expect(wrapper.find(".activity").text()).toContain("Loading overrides…");
+      expectStatusScreen(wrapper);
+    });
+
+    it("renders the footer on the activity loading screen", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ loadingOverrides: false, showSequenceIntro: false, activity: undefined });
+      expect(wrapper.find(".activity").text()).toContain("Loading");
+      expectStatusScreen(wrapper);
+    });
+
+    it("has no version info outside the footer", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity });
+      // shallow rendering does not render inside Footer, so any match here is outside it
+      expect(wrapper.find(".version-info").length).toBe(0);
+      expect(wrapper.find('[data-cy="version-info"]').length).toBe(0);
+    });
   });
 });
