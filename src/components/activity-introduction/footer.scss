@@ -1,12 +1,14 @@
 @import "../vars.scss";
 
 .footer {
+  // The Concord line's layout changes with the width of this box, not the window.
+  container: footer / inline-size;
   width: 100%;
   box-sizing: border-box;
   font-size: pxToRem(18);
   color: white;
   background-color: $cc-teal-dark1;
-  padding: 20px 20px 40px;
+  padding: 20px;
   margin: 40px 0 0 0;
 
   a:link, a:visited, a:hover, a:active {
@@ -14,6 +16,7 @@
   }
 
   .footer-text {
+    margin-bottom: 53px;
 
     .footer-text-copyright {
       min-height: 50px;
@@ -53,5 +56,99 @@
     .footer-text-contact {
       text-align: center;
     }
+  }
+}
+
+// The Concord line: copyright, links, and version.
+.concord-footer {
+  align-items: center;
+  color: white;
+  display: flex;
+  font-size: pxToRem(18);
+  line-height: 1.5;
+
+  .footer-text + & {
+    border-top: 1px solid rgba(255, 255, 255, 0.4);
+    padding-top: 20px;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  .visually-hidden {
+    @include visually-hidden;
+  }
+
+  a {
+    color: white;
+    text-decoration: underline;
+    // Set the thickness and offset in every state, so the underline does not move on hover.
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+
+    &:link, &:visited, &:hover, &:active {
+      color: white;
+    }
+    &:hover {
+      text-decoration-thickness: 2px;
+    }
+    &:focus-visible {
+      outline: 2px solid white;
+      outline-offset: 2px;
+    }
+  }
+
+  .version-info {
+    // Pure white is the only text color with 4.5:1 contrast on the box.
+    color: white;
+    font-size: pxToRem(14);
+    margin-left: auto;
+  }
+}
+
+// Pipes between the items are borders, so screen readers do not read them and they stay
+// visible in forced-colors mode. The first border is the pipe after the copyright.
+.concord-footer-links {
+  display: flex;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+
+  li {
+    border-left: 1px solid currentColor;
+    line-height: 1;
+    margin-left: 1em;
+    padding-left: 1em;
+  }
+}
+
+// Three lines: copyright, links, version. Pipes only between the links.
+@container footer (max-width: 48em) {
+  .concord-footer {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0.5em;
+  }
+  .concord-footer .version-info {
+    margin-left: 0;
+  }
+  .concord-footer-links li:first-child {
+    border-left: 0;
+    margin-left: 0;
+    padding-left: 0;
+  }
+}
+
+// Every item on its own line, with no pipes.
+@container footer (max-width: 22em) {
+  .concord-footer-links {
+    flex-direction: column;
+    gap: 0.5em;
+  }
+  .concord-footer-links li {
+    border-left: 0;
+    margin-left: 0;
+    padding-left: 0;
   }
 }
