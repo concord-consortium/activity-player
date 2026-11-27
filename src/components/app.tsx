@@ -614,8 +614,8 @@ export class App extends React.PureComponent<IProps, IState> {
         }
         {(activity.layout === ActivityLayouts.SinglePage || currentPage === 0) &&
           <Footer
-            fullWidth={fullWidth}
             project={project}
+            showProjectContent={true}
           />
         }
         {(activity.layout === ActivityLayouts.SinglePage || !isCompletionPage) &&

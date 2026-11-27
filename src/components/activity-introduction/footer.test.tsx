@@ -4,6 +4,8 @@ import { shallow } from "enzyme";
 import { render, screen } from "@testing-library/react";
 
 describe("Footer component", () => {
+  const byCy = (dataCy: string) => document.querySelector(`[data-cy="${dataCy}"]`);
+
   const aboutText = "This is a test project.";
   const collaboratorsText = "This project is a collaboration.";
   const collaboratorsImageUrl = "https://concord.org/collaborator-logos.png";
@@ -50,8 +52,16 @@ describe("Footer component", () => {
     url: "https://concord.org/connectedbio"
   };
 
+  const emptyProject = {
+    ...connectedBioProject,
+    footer: null,
+    copyright: null,
+    collaborators: null,
+    contact_email: null
+  };
+
   it("renders copyright and collaborator content when values are present instead of the deprecated footer value", () => {
-    const wrapper = shallow(<Footer fullWidth={true} project={project} />);
+    const wrapper = shallow(<Footer project={project} showProjectContent={true} />);
     expect(wrapper.text()).toContain(collaboratorsText);
     expect(wrapper.html()).toContain(collaboratorsImageUrl);
     expect(wrapper.html()).toContain(fundersImageUrl);
@@ -63,17 +73,49 @@ describe("Footer component", () => {
   it("renders footer text when copyright and collaborator content values are not present", () => {
     // Uses ConnectedBio because it has the simplest text
     const cBioFooterText = "This ConnectedBio activity was developed with a grant from the National Science Foundation (DRL-1620910) in collaboration with Michigan State University.";
-    const wrapper = shallow(<Footer fullWidth={true} project={connectedBioProject} />);
+    const wrapper = shallow(<Footer project={connectedBioProject} showProjectContent={true} />);
     expect(wrapper.text()).toContain(cBioFooterText);
   });
-  it("renders default footer text when no project is specified", () => {
-    const currentYear = new Date().getFullYear();
-    const defaultFooterText = `Copyright © ${currentYear} The Concord Consortium. All rights reserved. This material is licensed under a Creative Commons Attribution 4.0 License. The software is licensed under Simplified BSD, MIT or Apache 2.0 licenses. Please provide attribution to the Concord Consortium and the URL https://concord.org.`;
-    const wrapper = shallow(<Footer fullWidth={true} project={null} />);
-    expect(wrapper.text()).toContain(defaultFooterText);
+  it("always renders the Concord line, with or without a project", () => {
+    const { rerender } = render(<Footer project={project} showProjectContent={true} />);
+    expect(byCy("concord-footer")).toBeInTheDocument();
+    rerender(<Footer project={null} showProjectContent={false} />);
+    expect(byCy("concord-footer")).toBeInTheDocument();
+  });
+  it("puts the Concord line after the project content", () => {
+    render(<Footer project={project} showProjectContent={true} />);
+    const footer = screen.getByRole("contentinfo");
+    expect(footer.children).toHaveLength(2);
+    expect(footer.children[0]).toHaveAttribute("data-cy", "project-footer");
+    expect(footer.children[1]).toHaveAttribute("data-cy", "concord-footer");
+  });
+  it("hides the project content when showProjectContent is false", () => {
+    render(<Footer project={project} showProjectContent={false} />);
+    expect(byCy("project-footer")).not.toBeInTheDocument();
+    expect(screen.queryByText(copyrightText)).not.toBeInTheDocument();
+    expect(byCy("concord-footer")).toBeInTheDocument();
+  });
+  it("renders only the Concord line, with no default text, when no project is specified", () => {
+    render(<Footer project={null} showProjectContent={true} />);
+    expect(byCy("project-footer")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Creative Commons/)).not.toBeInTheDocument();
+    expect(screen.getByRole("contentinfo").children).toHaveLength(1);
+  });
+  it("renders only the Concord line when the project has no footer fields", () => {
+    render(<Footer project={emptyProject} showProjectContent={true} />);
+    expect(byCy("project-footer")).not.toBeInTheDocument();
+    expect(screen.getByRole("contentinfo").children).toHaveLength(1);
+  });
+  it("renders only the contact line and the Concord line when the project has only a contact email", () => {
+    render(<Footer project={{ ...emptyProject, contact_email: "test@concord.org" }} showProjectContent={true} />);
+    const projectFooter = byCy("project-footer") as HTMLElement;
+    expect(projectFooter).toHaveTextContent("For more information, please email test@concord.org.");
+    expect(projectFooter.children).toHaveLength(1);
+    expect(projectFooter.children[0]).toHaveClass("footer-text-contact");
+    expect(byCy("concord-footer")).toBeInTheDocument();
   });
   it("exposes a contentinfo landmark", () => {
-    render(<Footer fullWidth={true} project={null} />);
+    render(<Footer project={null} showProjectContent={false} />);
     expect(screen.getByRole("contentinfo")).toBeInTheDocument();
   });
 });

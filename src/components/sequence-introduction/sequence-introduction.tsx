@@ -40,8 +40,8 @@ export const SequenceIntroduction: React.FC<IProps> = (props) => {
           />
         </div>
         <Footer
-          fullWidth={true}
           project={sequence.project}
+          showProjectContent={true}
         />
       </React.Fragment>
   );
