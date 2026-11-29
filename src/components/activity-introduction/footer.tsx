@@ -101,7 +101,7 @@ export class Footer extends React.PureComponent<IProps> {
   private buildContactContent = (contactEmail: string) => {
     return (
       <div className="footer-text-contact">
-        For more information, please email <a href="mailto:{contactEmail}" title={`Contact Us`}>{contactEmail}</a>.
+        For more information, please email <a href={`mailto:${contactEmail}`} title="Contact Us">{contactEmail}</a>.
       </div>
     );
   };
