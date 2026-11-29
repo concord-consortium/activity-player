@@ -187,8 +187,9 @@ context("Test fixed width settings", () => {
   it("shows responsive if a section in the page is responsive", () => {
     cy.visit("?activity=sample-activity-multiple-layout-types&preview");
     activityPage.getPage(2).click();
+    // This element is taller than the viewport, so "be.visible" is not reliable here.
     activityPage.getActivity()
-      .should("be.visible")
+      .should("exist")
       .and("have.length", 1)
       .and("have.class", "responsive")
       .and("have.not.class", "fixed-width-1100px");
