@@ -8,13 +8,7 @@ describe("ConcordFooterLine component", () => {
     delete (window as any).__appVersionInfo;
   });
 
-  it("shows the copyright with the current year", () => {
-    const currentYear = new Date().getFullYear();
-    render(<ConcordFooterLine />);
-    expect(screen.getByText(`© ${currentYear} The Concord Consortium, Inc.`)).toBeInTheDocument();
-  });
-
-  it("updates the year when the date changes", () => {
+  it("takes the year from the current date", () => {
     jest.useFakeTimers().setSystemTime(new Date("2031-06-15T12:00:00Z"));
     render(<ConcordFooterLine />);
     expect(screen.getByText("© 2031 The Concord Consortium, Inc.")).toBeInTheDocument();

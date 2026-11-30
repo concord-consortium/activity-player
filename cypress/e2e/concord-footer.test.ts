@@ -78,7 +78,7 @@ context("Concord footer", () => {
         activityPage.getFooter().should(($footer) => {
           expect($footer[0].scrollWidth, "footer has no horizontal overflow").to.be.at.most($footer[0].clientWidth);
         });
-        activityPage.getConcordFooter().find("li").then(($lis) => {
+        activityPage.getConcordFooter().find("li").should("have.length", kLinks.length).then(($lis) => {
           const borderWidth = (li: HTMLElement) => parseFloat(getComputedStyle(li).borderLeftWidth);
           expect(borderWidth($lis[0]) > 0, "first link has a pipe").to.equal(firstLinkBorder);
           $lis.slice(1).each((_i, li) => {
