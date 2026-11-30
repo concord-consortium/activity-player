@@ -297,13 +297,6 @@ body.notebook {
     font-size: $notebook_font_size;
     background-color: $cc-teal-dark1;
     border-radius: 10px 10px;
-
-    .concord-footer {
-      font-size: $notebook_font_size;
-    }
-    .concord-footer .version-info {
-      font-size: pxToRem(14);
-    }
   }
 
   .expandable-container {

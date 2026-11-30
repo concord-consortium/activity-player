@@ -62,9 +62,7 @@
 // The Concord line: copyright, links, and version.
 .concord-footer {
   align-items: center;
-  color: white;
   display: flex;
-  font-size: pxToRem(18);
   line-height: 1.5;
 
   .footer-text + & {
@@ -81,15 +79,11 @@
   }
 
   a {
-    color: white;
     text-decoration: underline;
     // Set the thickness and offset in every state, so the underline does not move on hover.
     text-decoration-thickness: 1px;
     text-underline-offset: 3px;
 
-    &:link, &:visited, &:hover, &:active {
-      color: white;
-    }
     &:hover {
       text-decoration-thickness: 2px;
     }
@@ -100,8 +94,6 @@
   }
 
   .version-info {
-    // Pure white is the only text color with 4.5:1 contrast on the box.
-    color: white;
     font-size: pxToRem(14);
     margin-left: auto;
   }
