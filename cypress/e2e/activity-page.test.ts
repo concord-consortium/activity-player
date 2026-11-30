@@ -187,9 +187,7 @@ context("Test fixed width settings", () => {
   it("shows responsive if a section in the page is responsive", () => {
     cy.visit("?activity=sample-activity-multiple-layout-types&preview");
     activityPage.getPage(2).click();
-    // The activity is taller than the viewport, so its center can be below the bottom edge
-    // and "be.visible" fails. The class checks use "exist", and the page title shows
-    // that the activity is visible.
+    // The activity's center can be below the viewport, so visibility is checked on the page title.
     activityPage.getActivity()
       .should("exist")
       .and("have.length", 1)

@@ -59,7 +59,6 @@
   }
 }
 
-// The Concord line: copyright, links, and version.
 .concord-footer {
   align-items: center;
   display: flex;
@@ -80,7 +79,7 @@
 
   a {
     text-decoration: underline;
-    // Set the thickness and offset in every state, so the underline does not move on hover.
+    // A fixed offset keeps the underline in place when hover thickens it.
     text-decoration-thickness: 1px;
     text-underline-offset: 3px;
 

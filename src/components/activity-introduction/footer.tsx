@@ -7,7 +7,7 @@ import "./footer.scss";
 
 interface IProps {
   project?: Project | null;
-  // True on the home page, in single-page activities, and on the sequence home page.
+  // Show the project's footer and contact text above the Concord line.
   showProjectContent: boolean;
 }
 
