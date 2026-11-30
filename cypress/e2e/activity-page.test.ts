@@ -187,12 +187,15 @@ context("Test fixed width settings", () => {
   it("shows responsive if a section in the page is responsive", () => {
     cy.visit("?activity=sample-activity-multiple-layout-types&preview");
     activityPage.getPage(2).click();
-    // This element is taller than the viewport, so "be.visible" is not reliable here.
+    // The activity is taller than the viewport, so its center can be below the bottom edge
+    // and "be.visible" fails. The class checks use "exist", and the page title shows
+    // that the activity is visible.
     activityPage.getActivity()
       .should("exist")
       .and("have.length", 1)
       .and("have.class", "responsive")
       .and("have.not.class", "fixed-width-1100px");
+    activityPage.getPageContentHeader().should("be.visible");
   });
 
   it("uses 960px for iPad friendly activities", () => {
