@@ -18,7 +18,9 @@ export const ConcordFooterLine: React.FC = () => {
       <p className="concord-footer-copyright">
         © {new Date().getFullYear()} The Concord Consortium, Inc.
       </p>
-      <ul className="concord-footer-links">
+      {/* Safari does not report a list with "list-style: none" as a list to screen readers,
+          so role="list" is set to make Safari report it as a list. */}
+      <ul className="concord-footer-links" role="list">
         {links.map(({ label, url }) =>
           <li key={url}>
             <a href={url} target="_blank" rel="noopener noreferrer">

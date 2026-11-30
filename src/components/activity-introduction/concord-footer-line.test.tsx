@@ -23,6 +23,7 @@ describe("ConcordFooterLine component", () => {
   it("shows a list of three links that open in a new tab", () => {
     render(<ConcordFooterLine />);
     const list = screen.getByRole("list");
+    expect(list).toHaveAttribute("role", "list");
     const links = within(list).getAllByRole("link");
     expect(links).toHaveLength(3);
 
