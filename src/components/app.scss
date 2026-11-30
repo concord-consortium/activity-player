@@ -95,16 +95,6 @@ body {
     }
   }
 
-  .version-info {
-    font-size: pxToRem(14);
-    margin-top: 10px;
-    text-align: center;
-    // Renders on the teal --theme-primary-color (#0592af) #app background. #bbb
-    // failed WCAG 1.4.3 contrast there. #1f1f1f clears 4.5:1 but only exactly;
-    // since --theme-primary-color is themeable, #1a1a1a (4.75:1) keeps headroom.
-    color: #1a1a1a;
-  }
-
   .activity {
     width: 1100px;  /* here as fallback in case fixed_width_layout doesn't map to one of the classes below */
     margin-left: auto;

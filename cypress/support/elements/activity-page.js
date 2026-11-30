@@ -103,8 +103,11 @@ class ActivityPage {
   getFooter() {
     return cy.get('[data-cy=footer]');
   }
-  getFooterText() {
-    return this.getFooter().find('.footer-text p');
+  getConcordFooter() {
+    return cy.get('[data-cy=concord-footer]');
+  }
+  getConcordFooterCopyright() {
+    return this.getConcordFooter().find('.concord-footer-copyright');
   }
   getVersionInfo() {
     return cy.get('[data-cy=version-info]');

@@ -187,11 +187,13 @@ context("Test fixed width settings", () => {
   it("shows responsive if a section in the page is responsive", () => {
     cy.visit("?activity=sample-activity-multiple-layout-types&preview");
     activityPage.getPage(2).click();
+    // The activity's center can be below the viewport, so visibility is checked on the page title.
     activityPage.getActivity()
-      .should("be.visible")
+      .should("exist")
       .and("have.length", 1)
       .and("have.class", "responsive")
       .and("have.not.class", "fixed-width-1100px");
+    activityPage.getPageContentHeader().should("be.visible");
   });
 
   it("uses 960px for iPad friendly activities", () => {

@@ -18,7 +18,7 @@ context("Test the overall app", () => {
       activityPage.getHeaderActivityTitle().should('have.css', 'font-size', largeFont.size5);
       activityPage.getAccountOwnerName().should('have.css', 'font-size', largeFont.size5);
       activityPage.getPageButton().should('have.css', 'font-size', largeFont.size5);
-      activityPage.getFooterText().should('have.css', 'font-size', largeFont.size5);
+      activityPage.getConcordFooterCopyright().should('have.css', 'font-size', largeFont.size5);
       activityPage.getVersionInfo().should('have.css', 'font-size', largeFont.size2);
 
       cy.log("verify large font size in home page");

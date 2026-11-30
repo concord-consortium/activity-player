@@ -20,7 +20,7 @@ context("Test activity layout override set to Notebook", () => {
       activityPage.getSequenceDescription().invoke("css", "font-family").should("contain", fontFamily);
       activityPage.getSequenceEstimate().invoke("css", "font-family").should("contain", fontFamily);
       activityPage.getSequenceThumb().invoke("css", "font-family").should("contain", fontFamily);
-      activityPage.getFooterText().invoke("css", "font-family").should("contain", fontFamily);
+      activityPage.getConcordFooterCopyright().invoke("css", "font-family").should("contain", fontFamily);
       activityPage.getVersionInfo().invoke("css", "font-family").should("contain", fontFamily);
 
       cy.log("verify home page in notebook layout activity");

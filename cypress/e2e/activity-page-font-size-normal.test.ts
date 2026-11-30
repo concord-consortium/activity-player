@@ -18,7 +18,7 @@ context("Test the overall app", () => {
       activityPage.getHeaderActivityTitle().should('have.css', 'font-size', normalFont.size5);
       activityPage.getAccountOwnerName().should('have.css', 'font-size', normalFont.size5);
       activityPage.getPageButton().should('have.css', 'font-size', normalFont.size5);
-      activityPage.getFooterText().should('have.css', 'font-size', normalFont.size5);
+      activityPage.getConcordFooterCopyright().should('have.css', 'font-size', normalFont.size5);
       activityPage.getVersionInfo().should('have.css', 'font-size', normalFont.size2);
 
       cy.log("verify normal font size in home page");

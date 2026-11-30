@@ -1,6 +1,7 @@
 import React from "react";
 import { Sequence } from "../../types";
 import { Footer } from "../activity-introduction/footer";
+import { renderStatusScreen } from "../status-screen";
 import { Header } from "../activity-header/header";
 import { SequencePageContent } from "../sequence-introduction/sequence-page-content";
 import { setQueryValue } from "../../utilities/url-query";
@@ -21,7 +22,7 @@ export const SequenceIntroduction: React.FC<IProps> = (props) => {
   }
   return (
     !sequence
-    ? <div data-cy="sequence-loading">Loading</div>
+    ? renderStatusScreen(<div data-cy="sequence-loading">Loading</div>)
     : <React.Fragment>
         <Header
           fullWidth={false}
@@ -40,8 +41,8 @@ export const SequenceIntroduction: React.FC<IProps> = (props) => {
           />
         </div>
         <Footer
-          fullWidth={true}
           project={sequence.project}
+          showProjectContent={true}
         />
       </React.Fragment>
   );

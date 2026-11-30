@@ -17,7 +17,7 @@ context("Test the overall app", () => {
       activityPage.getSequenceDescription().should('have.css', 'font-size', largeFont.size4);
       activityPage.getSequenceEstimate().should('have.css', 'font-size', largeFont.size5);
       activityPage.getSequenceThumb().should('have.css', 'font-size', largeFont.size9);
-      activityPage.getFooterText().should('have.css', 'font-size', largeFont.size5);
+      activityPage.getConcordFooterCopyright().should('have.css', 'font-size', largeFont.size5);
       activityPage.getVersionInfo().should('have.css', 'font-size', largeFont.size2);
 
       cy.log("verify large font size in activity home page");
@@ -47,7 +47,7 @@ context("Test the overall app", () => {
       activityPage.getSequenceDescription().should('have.css', 'font-size', normalFont.size4);
       activityPage.getSequenceEstimate().should('have.css', 'font-size', normalFont.size5);
       activityPage.getSequenceThumb().should('have.css', 'font-size', normalFont.size9);
-      activityPage.getFooterText().should('have.css', 'font-size', normalFont.size5);
+      activityPage.getConcordFooterCopyright().should('have.css', 'font-size', normalFont.size5);
       activityPage.getVersionInfo().should('have.css', 'font-size', normalFont.size2);
 
       cy.log("verify normal font size in activity home page");
