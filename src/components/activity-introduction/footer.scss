@@ -44,11 +44,13 @@
       }
     }
     .footer-text-collaborators-image {
-      height: 50px;
+      // No fixed height: the box grows to fit images of any shape, so the image cannot
+      // overlap the contact line below it.
       margin: 15px auto;
-      width: 900px;
+      max-width: 900px;
 
       img {
+        display: block;
         height: auto;
         width: 100%;
       }
