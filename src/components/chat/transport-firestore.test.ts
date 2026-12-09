@@ -501,6 +501,38 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
+  it("keeps waiting on the student's message when a reply to an earlier log turn lands after it", () => {
+    jest.useFakeTimers();
+    const transport = makeTransport();
+    const states: ChatConversationState[] = [];
+    transport.subscribe(() => undefined, s => states.push(s));
+    const log = { id: "l1", data: { kind: "log" } };
+    const user = { id: "u1", data: { kind: "user", text: "hi" } };
+    emitMessages([log, user, { id: "a1", data: { kind: "assistant", userText: "about the log", sourceMessageId: "l1" } }]);
+    expect(states[states.length - 1].status).toBe("generating");
+    jest.advanceTimersByTime(kReplyTimeoutMs);
+    expect(states[states.length - 1]).toMatchObject({ status: "error", errorCode: "CLIENT_TIMEOUT" });
+    emitMessages([log, user,
+      { id: "a1", data: { kind: "assistant", userText: "about the log", sourceMessageId: "l1" } },
+      { id: "a2", data: { kind: "assistant", userText: "hello", sourceMessageId: "u1" } }]);
+    expect(states[states.length - 1].status).toBe("idle");
+    transport.dispose();
+    jest.useRealTimers();
+  });
+
+  it("keeps waiting when a resolved notice about an earlier message lands after the student's new one", () => {
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    const earlier = { id: "u0", data: { kind: "user", text: "first" } };
+    const user = { id: "u1", data: { kind: "user", text: "second" } };
+    emitMessages([earlier, user, { id: "n1", data: {
+      kind: "delivery", notice: "failed", resolved: true, resolution: "continued", sourceMessageId: "u0",
+    } }]);
+    expect(statuses[statuses.length - 1]).toBe("generating");
+    transport.dispose();
+  });
+
   describe("conversation state", () => {
     const delivery = (state: DeliveryState) => ({ id: "d1", messageId: "u1", state, code: "CODE" });
     const subscribe = (transport: FirestoreTransport) => {

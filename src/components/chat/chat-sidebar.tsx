@@ -136,10 +136,10 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   }, [debugMode, isLive, activity, source, runKey, uid, offeringId, activityId, pageScopedId, activityUrl,
       run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 
-  // The transport reads the open state and the page visit to decide when a held reply may show.
   const pageVisitId = visit.current.id;
   // Tells other tabs on this conversation that this visit is still open (see visit-locks).
   useEffect(() => holdVisitLock(pageVisitId), [pageVisitId]);
+  // The transport reads the open state and the page visit to decide when a held reply may show.
   useEffect(() => {
     transport.presentationChanged?.();
   }, [transport, open, pageVisitId]);

@@ -257,7 +257,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const turns: ChatTurn[] = [];
     const toWrite: Array<[MessageDoc, ReceiptStatus, string?]> = [];
     let lastUserIdx = -1;
-    let lastAssistantIdx = -1;
+    let lastAnsweredIdx = -1;
+    const indexById = new Map(docs.map((doc, idx) => [doc.id, idx]));
+    const answered = (d: any, idx: number) => {
+      lastAnsweredIdx = Math.max(lastAnsweredIdx, indexById.get(d.sourceMessageId) ?? idx);
+    };
     let lastUserId: string | undefined;
     let holding = false;
     docs.forEach((doc, idx) => {
@@ -267,9 +271,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         lastUserId = doc.id;
         turns.push({ id: doc.id, sender: "user", text: d.text ?? "", pending: doc.pending, ...placeFields(d) });
       } else if (d.kind === "assistant") {
-        // Every reply ends the wait, including a silent one (userText null), which renders nothing,
-        // creates no delivery obligation and is never reserved.
-        lastAssistantIdx = idx;
+        // Every reply ends the wait for its source and what came before it, including a silent one
+        // (userText null), which renders nothing, creates no delivery obligation and is never reserved.
+        answered(d, idx);
         if (d.userText == null) return;
         const highlights = readHighlights(d.highlights);
         const turn: ChatTurn = {
@@ -284,15 +288,13 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         }
       } else if (d.kind === "delivery") {
         // A resolved notice ends the wait it answered; an unresolved one leaves it to the recovery row.
-        if (d.resolved === true) lastAssistantIdx = idx;
+        if (d.resolved === true) answered(d, idx);
         turns.push({ id: doc.id, sender: "system", text: noticeText(d.notice, d.resolution), ...placeFields(d) });
       }
-      // `log`, `recovery` and `receipt` docs render nothing and are ignored for the wait computation below.
     });
-    // Awaiting a reply when the last typed `user` doc is newer than the last `assistant` doc (a silent
-    // or held reply counts). Index-based so a trailing `log` doc neither clears it during a real wait
-    // nor pins it on after a completed reply.
-    this.awaitingReply = lastUserIdx > lastAssistantIdx;
+    // Awaiting a reply when the last typed `user` doc comes after the last source a reply answered, so a
+    // reply to an earlier log turn that lands after the student types does not end the student's wait.
+    this.awaitingReply = lastUserIdx > lastAnsweredIdx;
     this.holdingReply = holding;
     this.lastUserId = lastUserId;
     this.updateReplyTimeout(this.awaitingReply ? lastUserId : undefined);
