@@ -219,7 +219,7 @@ const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
       {turn.sender === "assistant" && turn.highlights &&
         <>
           <span className="visually-hidden">{kPointsTo}</span>
-          <ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">
+          <ul className="chat-highlights" data-cy="chat-highlights">
             {turn.highlights.map((h, i) => <li key={i}>{h.label}</li>)}
           </ul>
         </>}

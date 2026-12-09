@@ -137,7 +137,7 @@ context("Chat tutor sidebar gate", () => {
 
     it("says support is required for a blocked message, with no action", () => {
       chat.getInput().type("/blocked{enter}");
-      chat.getRecovery().should("contain", "support required");
+      chat.getRecovery().should("contain", "Support required");
       chat.getRecoveryAction().should("not.exist");
     });
   });

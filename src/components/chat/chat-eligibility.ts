@@ -21,7 +21,7 @@ export interface ChatOwnerFields {
 
 export interface ChatIdentity {
   source: string;              // {source} = database.sourceKey
-  key: string;                 // learnerKey ?? runKey; an anonymous run's {key}
+  runKey?: string;             // an anonymous run's run key: its conversation {key}
   ownerFields: ChatOwnerFields;
   activityUrl?: string;        // activity/sequence URL; the backend uses only its host
   // An authenticated learner's conversation is keyed on the Firebase uid and the offering.
@@ -42,17 +42,19 @@ export function getChatIdentity(
     if (!runKey || runKey === "preview" || runKey.length <= kMinRunKeyLength) return null;
     return {
       source: portalData.database.sourceKey,
-      key: runKey,
+      runKey,
       ownerFields: { run_key: runKey },
       activityUrl: portalData.resourceUrl,
     };
   }
 
-  // authenticated: learners only, and only once signed in, since the conversation path needs the uid
-  if (portalData.userType !== "learner" || !portalData.learnerKey || !uid) return null;
+  // authenticated: signed-in learners in an offering only, since the conversation path needs the uid
+  // and the offering
+  if (portalData.userType !== "learner" || !portalData.learnerKey || !uid || !portalData.resourceLinkId) {
+    return null;
+  }
   return {
     source: portalData.database.sourceKey,
-    key: portalData.learnerKey,
     ownerFields: {
       platform_user_id: portalData.platformUserId?.toString(),
       platform_id: portalData.platformId,

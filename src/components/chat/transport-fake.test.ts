@@ -1,6 +1,6 @@
 import { FakeAssistantTransport } from "./transport-fake";
 import { ChatConversationState, ChatTurn } from "./transport";
-import { deliveryMessage, noticeText } from "./chat-contract";
+import { noticeText } from "./chat-contract";
 
 describe("FakeAssistantTransport", () => {
   let transport: FakeAssistantTransport;
@@ -64,7 +64,7 @@ describe("FakeAssistantTransport", () => {
     ["closed", "FAKE_SESSION_ENDED", "idle"],
   ] as const)("offers recovery for /%s", async (deliveryState, code, status) => {
     await send(`/${deliveryState}`);
-    expect(turns[1]).toMatchObject({ sender: "system", text: deliveryMessage(deliveryState) });
+    expect(turns[1]).toMatchObject({ sender: "system", text: noticeText(deliveryState, undefined) });
     expect(state).toMatchObject({ status, recoveryOffered: true, delivery: { state: deliveryState, code, messageId: turns[0].id } });
   });
 

@@ -68,17 +68,27 @@ export function deliveryMessage(state: DeliveryState): string {
     case "failed": return "The tutor could not complete this message. It is saved here. Continue when you are ready to move on.";
     case "retryable": return "The tutor is temporarily unavailable. Retry this saved message to continue.";
     case "unknown": return "We could not confirm a reply. Check for the reply before sending another message.";
-    case "blocked": return "This message needs support before the conversation can continue (support required). Your messages are saved.";
+    case "blocked": return "Support required: this message needs help before the conversation can continue. Your messages are saved.";
     case "closed": return "This conversation is closed. Start a new conversation to continue.";
   }
 }
 
 const kGenericNotice = "There was a problem delivering a message.";
 
+// A notice is a record of what happened, so it says it in the past and gives no instructions; the
+// recovery row says what to do.
+const kNoticeText: Record<DeliveryNotice, string> = {
+  failed: "The tutor could not complete this message.",
+  retryable: "The tutor was temporarily unavailable.",
+  unknown: "A reply could not be confirmed.",
+  blocked: "This message needed support.",
+  closed: "The conversation was closed.",
+  new_session: "A new conversation has started. Earlier messages remain in this history.",
+};
+
 export function noticeText(notice: unknown, resolution: unknown): string {
-  const base = notice === "new_session"
-    ? "A new conversation has started. Earlier messages remain in this history."
-    : kDeliveryStates.includes(notice as DeliveryState) ? deliveryMessage(notice as DeliveryState) : kGenericNotice;
+  const base = Object.prototype.hasOwnProperty.call(kNoticeText, notice as string)
+    ? kNoticeText[notice as DeliveryNotice] : kGenericNotice;
   if (resolution == null) return base;
   if (resolution === "recovered") return `${base} The reply was recovered.`;
   if (resolution === "continued") return `${base} You chose to continue.`;

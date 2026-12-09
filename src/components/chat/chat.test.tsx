@@ -348,7 +348,6 @@ describe("Chat replies, notices and intro", () => {
     render(<Chat chat={makeChat({ turns })} />);
     const lists = screen.getAllByTestId("chat-highlights");
     expect(lists).toHaveLength(1);
-    expect(lists[0]).toHaveAttribute("aria-label", "Tutor points to");
     expect(lists[0].previousElementSibling).toHaveTextContent("Tutor points to:");
     expect(Array.from(lists[0].querySelectorAll("li")).map(li => li.textContent)).toEqual(["Wind control", "Graph"]);
     expect(screen.getAllByTestId("chat-row-assistant")[0].nextElementSibling?.nextElementSibling).toBe(lists[0]);
@@ -421,7 +420,7 @@ describe("Chat recovery row", () => {
 
   it("offers no button for a blocked delivery", () => {
     render(<Chat chat={makeChat({ state: offered("blocked"), recover: jest.fn() })} />);
-    expect(screen.getByTestId("chat-recovery")).toHaveTextContent("support required");
+    expect(screen.getByTestId("chat-recovery")).toHaveTextContent("Support required");
     expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
   });
 

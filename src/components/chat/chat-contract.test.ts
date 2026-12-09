@@ -87,12 +87,14 @@ describe("chat contract", () => {
   });
 
   it("words notices for known states, new sessions, unknown notices and resolutions", () => {
-    expect(noticeText("failed", undefined)).toBe(deliveryMessage("failed"));
+    expect(noticeText("failed", undefined)).toBe("The tutor could not complete this message.");
+    expect(noticeText("blocked", undefined)).toBe("This message needed support.");
+    expect(noticeText("toString", undefined)).toBe("There was a problem delivering a message.");
     expect(noticeText("new_session", undefined))
       .toBe("A new conversation has started. Earlier messages remain in this history.");
     expect(noticeText("lost", undefined)).toBe("There was a problem delivering a message.");
-    expect(noticeText("unknown", "recovered")).toBe(`${deliveryMessage("unknown")} The reply was recovered.`);
-    expect(noticeText("failed", "continued")).toBe(`${deliveryMessage("failed")} You chose to continue.`);
+    expect(noticeText("unknown", "recovered")).toBe("A reply could not be confirmed. The reply was recovered.");
+    expect(noticeText("failed", "continued")).toBe("The tutor could not complete this message. You chose to continue.");
     expect(noticeText("failed", "other")).toBe("There was a problem delivering a message.");
   });
 
@@ -101,7 +103,7 @@ describe("chat contract", () => {
       ["failed", "The tutor could not complete this message. It is saved here. Continue when you are ready to move on."],
       ["retryable", "The tutor is temporarily unavailable. Retry this saved message to continue."],
       ["unknown", "We could not confirm a reply. Check for the reply before sending another message."],
-      ["blocked", "This message needs support before the conversation can continue (support required). Your messages are saved."],
+      ["blocked", "Support required: this message needs help before the conversation can continue. Your messages are saved."],
       ["closed", "This conversation is closed. Start a new conversation to continue."],
     ];
     expect(cases).toHaveLength(5);

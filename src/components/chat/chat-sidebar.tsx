@@ -90,7 +90,7 @@ export const ChatSidebar: React.FC<IProps> = (props) => {
 
 const ChatPanel: React.FC<IPanelProps> = (props) => {
   const { fullWidth, activity, page, hints, identity, outline, debugMode, match } = props;
-  const { source, key, activityUrl, learner } = identity;
+  const { source, runKey, activityUrl, learner } = identity;
   const { run_key, platform_user_id, platform_id, context_id, resource_link_id } = identity.ownerFields;
   const uid = learner?.uid;
   const offeringId = learner?.offeringId;
@@ -111,7 +111,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const isLive = debugMode === "off" && !!activityUrl && typeof activityId === "number";
   // A learner has one conversation for the offering; anonymous runs, the dry run and the fake are
   // per page.
-  const offeringConversation = isLive && !!uid && !!offeringId;
+  const offeringConversation = isLive && !!learner;
   const pageScopedId = offeringConversation ? undefined : page.id;
 
   const transport: ChatTransport = useMemo(() => {
@@ -120,18 +120,19 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
       panelOpen: live.current.open,
     });
     if (debugMode === "fake") return new FakeAssistantTransport();
-    if (!isLive || typeof activityId !== "number") {
+    const path: ChatPath | undefined = !isLive || typeof activityId !== "number" ? undefined
+      : uid && offeringId ? { kind: "learner", source, uid, offeringId }
+      : runKey ? { kind: "anonymous", source, key: runKey, activityId, pageId: pageScopedId as number }
+      : undefined;
+    if (!path || typeof activityId !== "number") {
       return new DebugTransport({ activity, page: live.current.page, hints: live.current.hints });
     }
     const ownerFields = { run_key, platform_user_id, platform_id, context_id, resource_link_id };
-    const path: ChatPath = uid && offeringId
-      ? { kind: "learner", source, uid, offeringId }
-      : { kind: "anonymous", source, key, activityId, pageId: pageScopedId as number };
     // `activityUrl` is consumed host-only server-side: the backend rebuilds the activity URL from the
     // host and the doc's activityId rather than fetching what a learner-writable doc says. Do not
     // "normalize" it into something the server's allowed authoring hosts would reject.
     return new FirestoreTransport({ path, activityId, ownerFields, activityUrl, getLive });
-  }, [debugMode, isLive, activity, source, key, uid, offeringId, activityId, pageScopedId, activityUrl,
+  }, [debugMode, isLive, activity, source, runKey, uid, offeringId, activityId, pageScopedId, activityUrl,
       run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 
   // The transport reads the open state and the page visit to decide when a held reply may show.

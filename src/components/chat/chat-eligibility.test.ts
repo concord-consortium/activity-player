@@ -39,7 +39,7 @@ describe("getChatIdentity", () => {
   it("accepts a real online anonymous run (long run key)", () => {
     const identity = getChatIdentity(anon("a1b2c3d4e5f6g7h8"));
     expect(identity).not.toBeNull();
-    expect(identity!.key).toBe("a1b2c3d4e5f6g7h8");
+    expect(identity!.runKey).toBe("a1b2c3d4e5f6g7h8");
     expect(identity!.ownerFields).toEqual({ run_key: "a1b2c3d4e5f6g7h8" });
     expect(identity!.source).toBe("auth.concord.org");
     expect(identity!.activityUrl).toBe("https://authoring.concord.org/activities/123");
@@ -53,7 +53,7 @@ describe("getChatIdentity", () => {
   it("accepts an authenticated learner and returns platform owner fields", () => {
     const identity = getChatIdentity(authed("learner", "learner-key-1"), "uid-1");
     expect(identity).not.toBeNull();
-    expect(identity!.key).toBe("learner-key-1");
+    expect(identity!.runKey).toBeUndefined();
     expect(identity!.ownerFields).toEqual({
       platform_user_id: "555",
       platform_id: "https://portal.concord.org",
@@ -87,13 +87,17 @@ describe("getChatIdentity", () => {
     expect(getChatIdentity(authed("learner", "learner-key-1"))).toBeNull();
   });
 
+  it("gives a learner with no offering no identity", () => {
+    expect(getChatIdentity({ ...authed("learner", "learner-key-1"), resourceLinkId: "" }, "uid-1")).toBeNull();
+  });
+
   it("gives the anonymous identity no learner property", () => {
     expect(getChatIdentity(anon("a1b2c3d4e5f6g7h8"), "uid-1")).not.toHaveProperty("learner");
   });
 });
 
 describe("shouldShowChat", () => {
-  const identity: ChatIdentity = { source: "s", key: "learner-key-1", ownerFields: { run_key: "r" } };
+  const identity: ChatIdentity = { source: "s", runKey: "run-key-123456", ownerFields: { run_key: "run-key-123456" } };
   // The all-clear baseline: a flagged-on learner on an ordinary content page.
   const eligible = {
     chatEnabled: true,

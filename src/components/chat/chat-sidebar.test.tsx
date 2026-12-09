@@ -50,7 +50,7 @@ const mockMatch = matchAssistant as jest.Mock;
 const activity = _activity as unknown as Activity;
 const page = getVisiblePages(activity)[1];
 // No activityUrl → the sidebar uses the no-backend DebugTransport (no Firebase in these tests).
-const identity: ChatIdentity = { source: "s", key: "k", ownerFields: { run_key: "k" } };
+const identity: ChatIdentity = { source: "s", runKey: "run-key-123456", ownerFields: { run_key: "run-key-123456" } };
 
 const outline: ChatOutlineActivity[] = [{ id: activity.id, name: activity.name, pages: getVisiblePages(activity) }];
 
@@ -146,11 +146,11 @@ const liveActivity = { ...activity, id: 9, name: "Wildfire" } as Activity;
 const [page1, page2, page3] = getVisiblePages(liveActivity);
 const kActivityUrl = "https://authoring.concord.org/activities/9";
 const learnerIdentity: ChatIdentity = {
-  source: "s", key: "learner-key", activityUrl: kActivityUrl, learner: { uid: "uid-1", offeringId: "77" },
+  source: "s", activityUrl: kActivityUrl, learner: { uid: "uid-1", offeringId: "77" },
   ownerFields: { platform_id: "p", platform_user_id: "555", context_id: "c", resource_link_id: "77" },
 };
 const anonymousIdentity: ChatIdentity = {
-  source: "s", key: "run-key-123456", activityUrl: kActivityUrl, ownerFields: { run_key: "run-key-123456" },
+  source: "s", runKey: "run-key-123456", activityUrl: kActivityUrl, ownerFields: { run_key: "run-key-123456" },
 };
 const liveOutline: ChatOutlineActivity[] = [{ id: 9, name: "Wildfire", pages: [page1, page2, page3] }];
 const match = (overrides: Partial<AssistantMatch> = {}): AssistantMatch => ({

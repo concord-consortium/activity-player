@@ -86,17 +86,27 @@ export function deliveryMessage(state: DeliveryState): string {
     case "failed": return "The tutor could not complete this message. It is saved here. Continue when you are ready to move on.";
     case "retryable": return "The tutor is temporarily unavailable. Retry this saved message to continue.";
     case "unknown": return "We could not confirm a reply. Check for the reply before sending another message.";
-    case "blocked": return "This message needs support before the conversation can continue (support required). Your messages are saved.";
+    case "blocked": return "Support required: this message needs help before the conversation can continue. Your messages are saved.";
     case "closed": return "This conversation is closed. Start a new conversation to continue.";
   }
 }
 
 const kGenericNotice = "There was a problem delivering a message.";
 
+// A notice is a record of what happened, so it says it in the past and gives no instructions; the
+// recovery row says what to do.
+const kNoticeText: Record<DeliveryNotice, string> = {
+  failed: "The tutor could not complete this message.",
+  retryable: "The tutor was temporarily unavailable.",
+  unknown: "A reply could not be confirmed.",
+  blocked: "This message needed support.",
+  closed: "The conversation was closed.",
+  new_session: "A new conversation has started. Earlier messages remain in this history.",
+};
+
 export function noticeText(notice: unknown, resolution: unknown): string {
-  const base = notice === "new_session"
-    ? "A new conversation has started. Earlier messages remain in this history."
-    : kDeliveryStates.includes(notice as DeliveryState) ? deliveryMessage(notice as DeliveryState) : kGenericNotice;
+  const base = Object.prototype.hasOwnProperty.call(kNoticeText, notice as string)
+    ? kNoticeText[notice as DeliveryNotice] : kGenericNotice;
   if (resolution == null) return base;
   if (resolution === "recovered") return `${base} The reply was recovered.`;
   if (resolution === "continued") return `${base} You chose to continue.`;
@@ -235,7 +245,7 @@ export const callMatchAssistant = async (resourceUrl: string): Promise<unknown> 
 
 In `initializeDB`, beside the Firestore emulator line: `app.functions().useEmulator("localhost", 5001);` with the same `queryValueBoolean("emulator")` guard and a matching `console.warn`.
 
-`getChatIdentity` for learners adds, when a uid is passed, `learner: { uid, offeringId: portalData.resourceLinkId }`. (`resource_link_id` joins the owner fields in the transport step: the transport spreads the owner fields onto every doc, and today's rules reject the field on the old path, `firestore.rules:208-212`.) Without a uid a learner gets no identity (no chat), since no conversation path can be built; `App` signs in (`app.tsx:268`) before `setPortalData`, so the uid is present whenever learner portal data is.
+`getChatIdentity` for learners adds, when a uid is passed, `learner: { uid, offeringId: portalData.resourceLinkId }`. (`resource_link_id` joins the owner fields in the transport step: the transport spreads the owner fields onto every doc, and today's rules reject the field on the old path, `firestore.rules:208-212`.) Without a uid or a `resourceLinkId` a learner gets no identity (no chat), since no conversation path can be built; a learner identity carries no `runKey`, so the sidebar picks the learner path from `learner` and the anonymous path from `runKey`, and never falls back from one to the other; `App` signs in (`app.tsx:268`) before `setPortalData`, so the uid is present whenever learner portal data is.
 
 ```ts
 // src/components/chat/assistant-lookup.ts
@@ -386,7 +396,7 @@ New `Chat` props: `intro?: string`, `view?: ChatView`, `views?: ChatView[]`, `on
 - **Dividers:** none in `"page"` view, as today. In `"activity"` and `"sequence"` view, while mapping visible turns, a turn whose `pageId` is defined and whose `activityId` or `pageId` differs from the previous visible turn's (or is the first) is preceded by `<h3 className="chat-page-divider" data-cy="chat-page-divider">{dividerLabel(turn, view === "sequence" && (first || turn.activityId !== previous.activityId))}</h3>`.
 - **View control:** in the header actions, `<div role="group" aria-label="Show messages from" data-cy="chat-view-control">` with one `<button aria-pressed={v === view}>` per entry of `views`, labeled "This page", "This activity" and "Whole sequence".
 - **Reply text:** an assistant bubble renders `userText` through `textBoldSegments(text)`, which splits on paired `**` markers into `{text, bold}` segments; bold segments render as `<strong>`, the rest as text, and an unpaired `**` stays as typed. React text nodes only, never `dangerouslySetInnerHTML`; newlines already survive (`chat.scss` `pre-wrap`). The copied transcript keeps the markers as typed.
-- **Highlights:** after an assistant bubble with `highlights`, a visually hidden "Tutor points to:" and `<ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">` with one `<li>` per label; plain text. The live region reads the reply followed by "Tutor points to:" and the labels.
+- **Highlights:** after an assistant bubble with `highlights`, a visually hidden "Tutor points to:" and `<ul className="chat-highlights" data-cy="chat-highlights">` with one `<li>` per label; plain text. The live region reads the reply followed by "Tutor points to:" and the labels.
 - **System turns:** `className="chat-row system"`, visually hidden prefix "Delivery notice:", excluded from `lastAssistantText` (the live region) and copied as `**Delivery notice:**`.
 - **Intro:** `<div className="chat-intro" data-cy="chat-intro">{intro}</div>` at the top of the message list; when there is an intro the empty-state text is not shown. Not in the live region or the copy.
 - **Recovery row:** inside an always-mounted `<div role="status" data-cy="chat-recovery-status">` (a live region inserted together with its text is not reliably announced), when `state.recoveryOffered && state.delivery`:
@@ -465,7 +475,7 @@ export const ChatSidebar: React.FC<IProps> = (props) => {
 
 ```tsx
 const { fullWidth, activity, page, hints, identity, outline, debugMode, match } = props;
-const { source, key, activityUrl, learner } = identity;
+const { source, runKey, activityUrl, learner } = identity;
 const { run_key, platform_user_id, platform_id, context_id, resource_link_id } = identity.ownerFields;
 const uid = learner?.uid;
 const offeringId = learner?.offeringId;
@@ -481,21 +491,23 @@ live.current = { page, hints, pageVisitId: visit.current.id, open };
 
 const isLive = debugMode === "off" && !!activityUrl && typeof activityId === "number";
 // A learner has one conversation for the offering; anonymous runs, the dry run and the fake are per page.
-const offeringConversation = isLive && !!uid && !!offeringId;
+const offeringConversation = isLive && !!learner;
 const pageScopedId = offeringConversation ? undefined : page.id;
 
 const transport: ChatTransport = useMemo(() => {
   const getLive = () => ({ pageId: live.current.page.id, pageVisitId: live.current.pageVisitId,
     hints: live.current.hints, panelOpen: live.current.open });
   if (debugMode === "fake") return new FakeAssistantTransport();   // fake's step
-  if (!isLive) return new DebugTransport({ activity, page: live.current.page, hints: live.current.hints });
+  const path: ChatPath | undefined = !isLive || typeof activityId !== "number" ? undefined
+    : uid && offeringId ? { kind: "learner", source, uid, offeringId }
+    : runKey ? { kind: "anonymous", source, key: runKey, activityId, pageId: pageScopedId as number }
+    : undefined;
+  if (!path || typeof activityId !== "number") {
+    return new DebugTransport({ activity, page: live.current.page, hints: live.current.hints });
+  }
   const ownerFields = { run_key, platform_user_id, platform_id, context_id, resource_link_id };
-  if (typeof activityId !== "number") return new DebugTransport({ activity, page: live.current.page, hints: live.current.hints });
-  const path: ChatPath = uid && offeringId
-    ? { kind: "learner", source, uid, offeringId }
-    : { kind: "anonymous", source, key, activityId, pageId: pageScopedId as number };
   return new FirestoreTransport({ path, activityId, ownerFields, activityUrl, getLive });
-}, [debugMode, isLive, activity, source, key, uid, offeringId, activityId, pageScopedId, activityUrl,
+}, [debugMode, isLive, activity, source, runKey, uid, offeringId, activityId, pageScopedId, activityUrl,
     run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 ```
 
