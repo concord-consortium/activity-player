@@ -202,9 +202,12 @@ const DebugTurn: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
 const kPointsTo = "Tutor points to:";
 
 // A reply as the live region reads it, with the labels it points to.
-const announcement = (turn: ChatTurn) => turn.highlights
-  ? `Tutor said: ${turn.text} ${kPointsTo} ${turn.highlights.map(h => h.label).join(", ")}`
-  : `Tutor said: ${turn.text}`;
+const announcement = (turn: ChatTurn) => {
+  const text = textBoldSegments(turn.text).map(seg => seg.text).join("");
+  return turn.highlights
+    ? `Tutor said: ${text} ${kPointsTo} ${turn.highlights.map(h => h.label).join(", ")}`
+    : `Tutor said: ${text}`;
+};
 
 const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
   const attribution = turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;

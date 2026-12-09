@@ -100,6 +100,12 @@ describe("Chat component", () => {
     expect(live).toHaveTextContent("Tutor said: Here is a hint.");
   });
 
+  it("announces a bold reply without its asterisks", () => {
+    const turns: ChatTurn[] = [{ id: "a1", sender: "assistant", text: "Open **Terrain Setup** now." }];
+    render(<Chat chat={makeChat({ turns, pending: false })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("Tutor said: Open Terrain Setup now.");
+  });
+
   it("surfaces an error row instead of spinning forever", () => {
     render(<Chat chat={makeChat({ status: "error", error: "The tutor is currently unavailable. Please try again." })} />);
     const err = screen.getByTestId("chat-error");
