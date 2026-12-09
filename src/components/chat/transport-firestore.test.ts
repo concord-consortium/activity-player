@@ -1,9 +1,8 @@
 import {
-  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kRecoveryUnavailable, kResubscribeBaseMs, kReplyTimeoutMs,
-  kSendWhileRecoveryOffered,
+  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs,
 } from "./transport-firestore";
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
-import { ChatPath, DeliveryState, noticeText } from "./chat-contract";
+import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
@@ -812,6 +811,20 @@ describe("FirestoreTransport", () => {
       open();
       transport.presentationChanged();
       expect(statuses()).toEqual(["reserved"]);
+      transport.dispose();
+    });
+
+    it("holds a reply to a log-started turn without the typing indicator", () => {
+      const log = { id: "l1", data: { kind: "log", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([log, reply({ sourceMessageId: "l1" })]);
+      expect(lastTurns()).toEqual([]);
+      expect(lastStatus()).toBe("idle");
+      open();
+      transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastStatus()).toBe("idle");
       transport.dispose();
     });
 

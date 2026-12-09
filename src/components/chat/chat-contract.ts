@@ -38,6 +38,9 @@ export type ChatPath =
   | { kind: "anonymous"; source: string; key: string; activityId: number; pageId: number };
 
 export const kClientTimeoutCode = "CLIENT_TIMEOUT";
+
+export const kSendWhileRecoveryOffered = "Resolve the saved message before sending another one.";
+export const kRecoveryUnavailable = "This recovery action is no longer available.";
 export const kClientReadFailedCode = "CLIENT_READ_FAILED";
 
 const kDeliveryStates: readonly DeliveryState[] = ["retryable", "unknown", "blocked", "failed", "closed"];

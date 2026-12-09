@@ -1,8 +1,10 @@
 // An assistant with no backend, for `?chatDebug=fake`: canned replies, highlights, error codes
 // and every delivery state, driven by the message text so tests can reach each one, through the
 // same ChatTurn and ChatConversationState shapes the live transport emits.
-import { ChatConversationState, ChatTransport, ChatTurn } from "./transport";
-import { ChatDelivery, DeliveryState, noticeText, recoveryAction, RecoveryAction } from "./chat-contract";
+import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
+import {
+  ChatDelivery, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
+} from "./chat-contract";
 
 // Every reply and state change after a send or recovery arrives in a later task, as a real
 // backend's would.
@@ -15,7 +17,7 @@ const kFakeCodes: Record<DeliveryState, string> = {
 
 export class FakeAssistantTransport implements ChatTransport {
   private turns: ChatTurn[] = [];
-  private state: ChatConversationState = { status: "idle", recoveryOffered: false };
+  private state: ChatConversationState = kIdleState;
   private seq = 0;
   private onTurns?: (turns: ChatTurn[]) => void;
   private onState?: (state: ChatConversationState) => void;
@@ -26,11 +28,10 @@ export class FakeAssistantTransport implements ChatTransport {
     return () => { this.onTurns = undefined; this.onState = undefined; };
   }
 
-  // The fake does not take interactive logs.
   setLogForwarding() { /* no logs */ }
 
   async sendUserMessage(text: string) {
-    if (this.state.recoveryOffered) throw new Error("Resolve the saved message before sending another one.");
+    if (this.state.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
     const userId = this.push({ sender: "user", text });
     this.setState({ status: "generating", recoveryOffered: false });
     await nextTask();
@@ -52,14 +53,14 @@ export class FakeAssistantTransport implements ChatTransport {
         text: highlight ? "Look at the wind controls and the terrain map." : `You said: "${text}". What do you notice?`,
         ...(highlight ? { highlights: [{ label: "Wind speed" }, { label: "Terrain map" }] } : {}),
       });
-      this.setState({ status: "idle", recoveryOffered: false });
+      this.setState(kIdleState);
     }
   }
 
   async recover(action: RecoveryAction) {
     const delivery = this.state.delivery;
     if (!delivery || recoveryAction(delivery.state) !== action) {
-      throw new Error("This recovery action is no longer available.");
+      throw new Error(kRecoveryUnavailable);
     }
     await nextTask();
     if (action === "retry") {
@@ -70,7 +71,7 @@ export class FakeAssistantTransport implements ChatTransport {
     } else {
       this.push({ sender: "system", text: noticeText("new_session", undefined) });
     }
-    this.setState({ status: "idle", recoveryOffered: false });
+    this.setState(kIdleState);
   }
 
   private push(turn: Omit<ChatTurn, "id">): string {

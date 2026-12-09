@@ -63,7 +63,7 @@ export interface ChatTransport {
   // subscription stays alive while the panel is closed (the launcher's pending dot needs it), while
   // logs are forwarded only when the panel is open or the assistant asks for them while closed.
   setLogForwarding(enabled: boolean): void;
-  // Ask the backend to act on the current delivery (live path only).
+  // Ask the backend to act on the current delivery; absent on the dry run.
   recover?(action: RecoveryAction): Promise<void>;
   // Tells the transport the panel opened or closed or the page visit changed (live path only).
   presentationChanged?(): void;

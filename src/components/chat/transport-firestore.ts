@@ -18,8 +18,8 @@ import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./tr
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import {
-  ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, noticeText, readChatDelivery,
-  readErrorCode, readHighlights, recoveryAction
+  ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kRecoveryUnavailable,
+  kSendWhileRecoveryOffered, noticeText, readChatDelivery, readErrorCode, readHighlights, recoveryAction
 } from "./chat-contract";
 
 export interface ChatLiveContext {
@@ -38,9 +38,6 @@ export interface FirestoreTransportOptions {
   // Read at write time, so one transport serves every page of the activity.
   getLive: () => ChatLiveContext;
 }
-
-export const kSendWhileRecoveryOffered = "Resolve the saved message before sending another one.";
-export const kRecoveryUnavailable = "This recovery action is no longer available.";
 
 interface MessageDoc {
   id: string;
@@ -121,10 +118,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
 
   private emitStatus() {
     // The typing indicator means "the tutor is preparing a reply to the student's message", driven by
-    // an outstanding user turn or a held reply, NOT by the parent `status` field on its own. The
-    // function also flips status→"generating" while SILENTLY processing forwarded interactive logs
-    // (e.g. "scrolled out of view" telemetry) that yield a `userText:null` non-reply; keying the
-    // indicator off that made "..." flash on open with no question asked. `error` stays authoritative.
+    // an outstanding user turn or a held reply to one, NOT by the parent `status` field on its own,
+    // which also reads "generating" while the backend silently processes forwarded logs. `error`
+    // stays authoritative.
     //
     // A failed read and a timed-out wait are both surfaced as `error` rather than left as a healthy
     // -looking idle/generating: a chat that will never render anything, and a wait that will never
@@ -268,7 +264,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         };
         const shown = this.presentation(doc, receipts.get(doc.id), byId, live, toWrite);
         if (shown === "held") {
-          holding = true;
+          // Only a reply to the student's own message keeps the typing indicator on.
+          if (byId.get(d.sourceMessageId)?.kind === "user") holding = true;
         } else {
           turns.push(shown === "quiet" ? { ...turn, quiet: true } : turn);
         }

@@ -144,7 +144,7 @@
       margin: 8px 0 0;
       padding-bottom: 2px;
       border-bottom: 1px solid $cc-charcoal-light2;
-      color: $cc-charcoal-hint;
+      color: $medium-font-color;
       font-size: 12px;
       font-weight: 600;
     }
@@ -361,7 +361,7 @@
     font-size: 13px;
 
     p { margin: 0; }
-    .chat-recovery-code { color: $cc-charcoal-hint; }
+    .chat-recovery-code { color: $medium-font-color; }
 
     button {
       padding: 6px 12px;
