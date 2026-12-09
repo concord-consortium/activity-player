@@ -116,8 +116,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private reserveFailed = new Set<string>();
   // A reservation still waiting for its grant when this fires is given up as `unavailable`.
   private reserveTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  // Other tabs' page visits this transport waits on before deciding their replies' receipts.
+  // Page visits this transport has been on: their replies' receipts are written at once.
   private ownVisits = new Set<string>();
+  // Other tabs' page visits waited on before deciding their replies' receipts.
   private watchedVisits = new Set<string>();
   private watchAbort = new AbortController();
 
@@ -442,7 +443,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         if (!this.disposed && this.onTurns) this.update();
       }, kVisitEndSettleMs);
       this.retryTimers.add(timer);
-    }, () => this.watchedVisits.delete(pageVisitId));
+    }, () => undefined);
   }
 
   private clearReserveTimer(id: string) {
@@ -645,6 +646,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.reserveTimers.forEach(t => clearTimeout(t));
     this.reserveTimers.clear();
     this.watchAbort.abort();
+    this.watchedVisits.clear();
     if (this.replyTimer) {
       clearTimeout(this.replyTimer);
       this.replyTimer = undefined;

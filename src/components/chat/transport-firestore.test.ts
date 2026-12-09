@@ -960,6 +960,24 @@ describe("FirestoreTransport", () => {
         transport.dispose();
       });
 
+      it("leaves an unknown receipt to the other tab while it holds the visit", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["unknown"]);
+        transport.dispose();
+      });
+
       it("stops waiting on the other tab when disposed", async () => {
         jest.useFakeTimers();
         const releaseOther = holdVisitLock("visit-1");
