@@ -262,17 +262,21 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const answered = (sourceIdx: number) => { lastAnsweredIdx = Math.max(lastAnsweredIdx, sourceIdx); };
     let closedSourceIdx: number | undefined;
     let lastUserId: string | undefined;
+    const userIdxs: number[] = [];
     let holding = false;
     docs.forEach((doc, idx) => {
       const d = doc.data;
       if (d.kind === "user") {
         lastUserIdx = idx;
         lastUserId = doc.id;
+        userIdxs.push(idx);
         turns.push({ id: doc.id, sender: "user", text: d.text ?? "", pending: doc.pending, ...placeFields(d) });
       } else if (d.kind === "assistant") {
         // Every reply ends the wait for its source and what came before it, including a silent one
         // (userText null), which renders nothing, creates no delivery obligation and is never reserved.
-        answered(indexById.get(d.sourceMessageId) ?? idx);
+        const prevAnsweredIdx = lastAnsweredIdx;
+        const sourceIdx = indexById.get(d.sourceMessageId) ?? idx;
+        answered(sourceIdx);
         if (d.userText == null) return;
         const highlights = readHighlights(d.highlights);
         const turn: ChatTurn = {
@@ -280,8 +284,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         };
         const shown = this.presentation(doc, receipts.get(doc.id), byId, live, toWrite);
         if (shown === "held") {
-          // Only a reply to the student's own message keeps the typing indicator on.
-          if (byId.get(d.sourceMessageId)?.kind === "user") holding = true;
+          // Only a reply whose turn includes the student's own message keeps the typing indicator on.
+          if (userIdxs.some(u => u > prevAnsweredIdx && u <= sourceIdx)) holding = true;
         } else {
           turns.push(shown === "quiet" ? { ...turn, quiet: true } : turn);
         }

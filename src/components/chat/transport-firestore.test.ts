@@ -895,6 +895,32 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
+    it("keeps the typing indicator for a held reply whose turn took in the student's message and a later log", () => {
+      const log = { id: "l1", data: { kind: "log", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, log, reply({ sourceMessageId: "l1" })]);
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastStatus()).toBe("generating");
+      emitMessages([user, log, reply({ sourceMessageId: "l1" }), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1" });
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
+    it("holds a reply to a log turn after an answered message without the typing indicator", () => {
+      const answeredReply = { id: "a0", data: { kind: "assistant", userText: "earlier", sourceMessageId: "u1" } };
+      const log = { id: "l1", data: { kind: "log", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, answeredReply, log, reply({ sourceMessageId: "l1" })]);
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
     it("reports unavailable on unsubscribe for a reservation still waiting", () => {
       open();
       const transport = makeLearnerTransport();
