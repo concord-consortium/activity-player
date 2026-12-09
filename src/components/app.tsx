@@ -640,6 +640,7 @@ export class App extends React.PureComponent<IProps, IState> {
             page={currentPageObj}
             hints={chatHints}
             identity={chatIdentity}
+            outline={(sequence?.activities ?? [activity]).map(a => ({ id: a.id, name: a.name, pages: this.getVisiblePages(a) }))}
           />
         }
         {/* Last child, so the page footer is last in the reading and Tab order. */}

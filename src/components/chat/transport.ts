@@ -8,7 +8,7 @@ import { assemblePageContext, renderPageContext, OrientationHints } from "../../
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { ChatDelivery, ChatHighlight, RecoveryAction } from "./chat-contract";
 
-// Authoritative per-conversation status, mirrored from the per-page parent doc in the live path.
+// Authoritative per-conversation status, mirrored from the parent doc in the live path.
 export type ChatStatus = "idle" | "generating" | "error";
 
 // A segment of a debug turn's body: `note` is explanatory wrapper text; `payload` is the verbatim
@@ -57,10 +57,9 @@ export interface ChatTransport {
   subscribe(onTurns: (turns: ChatTurn[]) => void, onState: (state: ChatConversationState) => void): () => void;
   // Write a user message (live path) / render what would be sent (debug path).
   sendUserMessage(text: string): Promise<void>;
-  // Start/stop forwarding interactive logs into THIS conversation. Deliberately separate from
-  // subscribe(): the sidebar keeps the subscription alive while closed (the launcher's pending dot
-  // needs it) but must NOT forward logs then — a closed panel that still wrote a log doc per
-  // interactive log billed an OpenAI turn for a conversation nobody was reading.
+  // Start/stop forwarding interactive logs into THIS conversation. Separate from subscribe(): the
+  // subscription stays alive while the panel is closed (the launcher's pending dot needs it), while
+  // logs are forwarded only when the panel is open or the assistant asks for them while closed.
   setLogForwarding(enabled: boolean): void;
   // Ask the backend to act on the current delivery (live path only).
   recover?(action: RecoveryAction): Promise<void>;
@@ -149,8 +148,8 @@ export class DebugTransport implements ChatTransport, ChatLogSink {
     };
   }
 
-  // Registered only while the panel is open, so the dry-run view surfaces the would-be log payload
-  // exactly when the live path would actually write one.
+  // Driven by the sidebar exactly as for the live path, so the dry-run view surfaces the would-be log
+  // payload exactly when the live path would write one.
   setLogForwarding(enabled: boolean): void {
     if (enabled) {
       registerChatLogSink(this);

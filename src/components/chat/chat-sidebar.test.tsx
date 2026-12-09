@@ -1,18 +1,56 @@
 import React from "react";
 import { act, configure, fireEvent, render, screen } from "@testing-library/react";
-import { ChatSidebar } from "./chat-sidebar";
+import { ChatOutlineActivity, ChatSidebar, outlineDividerLabel } from "./chat-sidebar";
 import { ChatIdentity } from "./chat-eligibility";
-import { getChatLogSink } from "./chat-log-forwarder";
+import { getChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import { AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
+import { FirestoreTransport, FirestoreTransportOptions } from "./transport-firestore";
+import { ChatConversationState, ChatTurn } from "./transport";
 import { Activity } from "../../types";
 import { getVisiblePages } from "../../utilities/page-walk";
 import _activity from "../../data/version-2/sample-new-sections-activity-1.json";
 
 configure({ testIdAttribute: "data-cy" });
 
+jest.mock("./assistant-lookup", () => ({
+  ...jest.requireActual("./assistant-lookup"),
+  matchAssistant: jest.fn(),
+}));
+
+// A stand-in for the live transport that records how it was built and drives the log sink as the
+// real one does, with no Firestore.
+const constructed: FirestoreTransportOptions[] = [];
+const forwardingCalls: boolean[] = [];
+jest.mock("./transport-firestore", () => {
+  const forwarder = jest.requireActual("./chat-log-forwarder");
+  return {
+    FirestoreTransport: jest.fn().mockImplementation((opts: FirestoreTransportOptions) => {
+      constructed.push(opts);
+      const transport: any = {
+        subscribe: (onTurns: (t: ChatTurn[]) => void, onState: (s: ChatConversationState) => void) => {
+          onTurns([]); onState({ status: "idle", recoveryOffered: false });
+          return () => forwarder.unregisterChatLogSink(transport);
+        },
+        sendUserMessage: async () => undefined,
+        forwardLog: () => undefined,
+        setLogForwarding: (enabled: boolean) => {
+          forwardingCalls.push(enabled);
+          if (enabled) forwarder.registerChatLogSink(transport); else forwarder.unregisterChatLogSink(transport);
+        },
+      };
+      return transport;
+    }),
+  };
+});
+
+const mockMatch = matchAssistant as jest.Mock;
+
 const activity = _activity as unknown as Activity;
 const page = getVisiblePages(activity)[1];
 // No activityUrl → the sidebar uses the no-backend DebugTransport (no Firebase in these tests).
 const identity: ChatIdentity = { source: "s", key: "k", ownerFields: { run_key: "k" } };
+
+const outline: ChatOutlineActivity[] = [{ id: activity.id, name: activity.name, pages: getVisiblePages(activity) }];
 
 const renderSidebar = (fullWidth: boolean) =>
   render(
@@ -22,6 +60,7 @@ const renderSidebar = (fullWidth: boolean) =>
       page={page}
       hints={{ activityTitle: activity.name, pageNumber: 2, pageCount: 5 }}
       identity={identity}
+      outline={outline}
     />
   );
 
@@ -89,8 +128,6 @@ describe("ChatSidebar", () => {
     expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
   });
 
-  // Forwarding interactive logs while the panel is CLOSED wrote a Firestore doc and billed an OpenAI
-  // turn per log for a conversation nobody was reading — and the panel re-closes on every page nav.
   it("registers the log sink only while the panel is open", () => {
     renderSidebar(false);
     expect(getChatLogSink()).toBeNull();
@@ -100,5 +137,302 @@ describe("ChatSidebar", () => {
 
     act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
     expect(getChatLogSink()).toBeNull();
+  });
+});
+
+const liveActivity = { ...activity, id: 9, name: "Wildfire" } as Activity;
+const [page1, page2, page3] = getVisiblePages(liveActivity);
+const kActivityUrl = "https://authoring.concord.org/activities/9";
+const learnerIdentity: ChatIdentity = {
+  source: "s", key: "learner-key", activityUrl: kActivityUrl, learner: { uid: "uid-1", offeringId: "77" },
+  ownerFields: { platform_id: "p", platform_user_id: "555", context_id: "c", resource_link_id: "77" },
+};
+const anonymousIdentity: ChatIdentity = {
+  source: "s", key: "run-key-123456", activityUrl: kActivityUrl, ownerFields: { run_key: "run-key-123456" },
+};
+const liveOutline: ChatOutlineActivity[] = [{ id: 9, name: "Wildfire", pages: [page1, page2, page3] }];
+const match = (overrides: Partial<AssistantMatch> = {}): AssistantMatch => ({
+  provider: "foreverlearning", view: "page", studentCanChooseView: false, forwardLogsWhileClosed: false, ...overrides,
+});
+
+interface ILiveProps {
+  p?: typeof page;
+  identity?: ChatIdentity;
+  hints?: object;
+  fullWidth?: boolean;
+  outline?: ChatOutlineActivity[];
+  activity?: Activity;
+}
+const liveSidebar = ({ p = page1, identity: id = learnerIdentity, hints = { activityTitle: "Wildfire" },
+    fullWidth = false, outline: o = liveOutline, activity: a = liveActivity }: ILiveProps = {}) =>
+  <ChatSidebar fullWidth={fullWidth} activity={a} page={p} hints={hints} identity={id} outline={o} />;
+
+const settle = () => act(async () => { await Promise.resolve(); });
+
+describe("ChatSidebar on the live path", () => {
+  beforeEach(() => {
+    constructed.length = 0;
+    forwardingCalls.length = 0;
+    mockMatch.mockReset();
+    (FirestoreTransport as unknown as jest.Mock).mockClear();
+  });
+  afterEach(() => {
+    const sink = getChatLogSink();
+    if (sink) unregisterChatLogSink(sink);
+    document.body.classList.remove("ap-chat-open", "ap-chat-push-open");
+  });
+
+  it("renders nothing for a learner until the lookup answers", async () => {
+    let answer: (m: AssistantMatch | null) => void = () => undefined;
+    mockMatch.mockReturnValue(new Promise(resolve => { answer = resolve; }));
+    render(liveSidebar());
+    expect(screen.queryByTestId("chat-launcher")).toBeNull();
+    await act(async () => { answer(match()); });
+    expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
+  });
+
+  it("renders nothing when the lookup fails", async () => {
+    mockMatch.mockResolvedValue(kLookupFailed);
+    render(liveSidebar());
+    await settle();
+    expect(screen.queryByTestId("chat-launcher")).toBeNull();
+  });
+
+  it("asks once for a learner and never for an anonymous run", async () => {
+    mockMatch.mockResolvedValue(null);
+    const { rerender } = render(liveSidebar());
+    await settle();
+    rerender(liveSidebar({ p: page2 }));
+    await settle();
+    expect(mockMatch).toHaveBeenCalledTimes(1);
+    expect(mockMatch).toHaveBeenCalledWith(kActivityUrl);
+    mockMatch.mockClear();
+    render(liveSidebar({ identity: anonymousIdentity }));
+    await settle();
+    expect(mockMatch).not.toHaveBeenCalled();
+  });
+
+  it("shows the chat only on the assistant's pages", async () => {
+    mockMatch.mockResolvedValue(match({ pageIds: [page2.id], forwardLogsWhileClosed: true }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    expect(screen.queryByTestId("chat-launcher")).toBeNull();
+    rerender(liveSidebar({ p: page2 }));
+    expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
+    expect(getChatLogSink()).not.toBeNull();
+    rerender(liveSidebar({ p: page1 }));
+    expect(screen.queryByTestId("chat-launcher")).toBeNull();
+    expect(getChatLogSink()).toBeNull();
+  });
+
+  it.each(["page", "activity"] as const)(
+    "keeps one transport across a learner's pages in the %s view, on the offering path", async view => {
+      mockMatch.mockResolvedValue(match({ view }));
+      const { rerender } = render(liveSidebar({ p: page1 }));
+      await settle();
+      rerender(liveSidebar({ p: page2 }));
+      expect(constructed).toHaveLength(1);
+      expect(constructed[0].path).toEqual({ kind: "learner", source: "s", uid: "uid-1", offeringId: "77" });
+      expect(constructed[0].activityId).toBe(9);
+      expect(constructed[0].getLive().pageId).toBe(page2.id);
+    });
+
+  it("builds a new transport per page for an anonymous run", async () => {
+    const { rerender } = render(liveSidebar({ identity: anonymousIdentity, p: page1 }));
+    await settle();
+    rerender(liveSidebar({ identity: anonymousIdentity, p: page2 }));
+    expect(constructed.map(c => c.path)).toEqual([
+      { kind: "anonymous", source: "s", key: "run-key-123456", activityId: 9, pageId: page1.id },
+      { kind: "anonymous", source: "s", key: "run-key-123456", activityId: 9, pageId: page2.id },
+    ]);
+  });
+
+  it("builds the next activity's transport on the same offering path", async () => {
+    mockMatch.mockResolvedValue(match());
+    const { unmount } = render(liveSidebar());
+    await settle();
+    unmount();
+    const next = { ...liveActivity, id: 10 } as Activity;
+    render(liveSidebar({ activity: next, outline: [...liveOutline, { id: 10, name: "Next", pages: [page1] }] }));
+    await settle();
+    expect(constructed).toHaveLength(2);
+    expect(constructed[1].path).toEqual(constructed[0].path);
+    expect(constructed[1].activityId).toBe(10);
+  });
+
+  it("reads new hints at write time without rebuilding the transport", async () => {
+    mockMatch.mockResolvedValue(match());
+    const { rerender } = render(liveSidebar({ hints: { activityTitle: "Wildfire" } }));
+    await settle();
+    rerender(liveSidebar({ hints: { activityTitle: "Wildfire", sequenceTitle: "Fire" } }));
+    expect(constructed).toHaveLength(1);
+    expect(constructed[0].getLive().hints).toEqual({ activityTitle: "Wildfire", sequenceTitle: "Fire" });
+  });
+
+  it("reports a new page visit after a page change and after returning to a page", async () => {
+    mockMatch.mockResolvedValue(match({ view: "activity" }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    const first = constructed[0].getLive().pageVisitId;
+    rerender(liveSidebar({ p: page2 }));
+    const second = constructed[0].getLive().pageVisitId;
+    rerender(liveSidebar({ p: page1 }));
+    const third = constructed[0].getLive().pageVisitId;
+    expect(new Set([first, second, third]).size).toBe(3);
+  });
+
+  describe("open state", () => {
+    const openOn = async (props: ILiveProps) => {
+      const result = render(liveSidebar(props));
+      await settle();
+      openChat();
+      return result;
+    };
+
+    it.each([["a page-view match", match()], ["no match", null]])("closes on a page change for %s", async (_, m) => {
+      mockMatch.mockResolvedValue(m);
+      const { rerender } = await openOn({ p: page1 });
+      rerender(liveSidebar({ p: page2 }));
+      expect(screen.queryByTestId("chat-sidebar")).toBeNull();
+    });
+
+    it("stays open in the activity view across a page change, a layout change and a view switch", async () => {
+      mockMatch.mockResolvedValue(match({ view: "activity", studentCanChooseView: true }));
+      const { rerender } = await openOn({ p: page1 });
+      rerender(liveSidebar({ p: page2 }));
+      expect(screen.getByTestId("chat-sidebar")).toBeInTheDocument();
+      rerender(liveSidebar({ p: page2, fullWidth: true }));
+      expect(screen.getByTestId("chat-sidebar")).toBeInTheDocument();
+      act(() => { fireEvent.click(screen.getByRole("button", { name: "This page" })); });
+      expect(screen.getByTestId("chat-sidebar")).toBeInTheDocument();
+    });
+
+    it("closes on a page change for an anonymous run", async () => {
+      const { rerender } = await openOn({ identity: anonymousIdentity, p: page1 });
+      rerender(liveSidebar({ identity: anonymousIdentity, p: page2 }));
+      expect(screen.queryByTestId("chat-sidebar")).toBeNull();
+    });
+  });
+
+  describe("view", () => {
+    const pressed = () => screen.getByTestId("chat-view-control").querySelector("[aria-pressed=true]")?.textContent;
+    const choices = () => screen.getByTestId("chat-view-control").querySelectorAll("button").length;
+    const sequenceOutline = [...liveOutline, { id: 10, name: "Next", pages: [page1] }];
+
+    it("opens in the match's view", async () => {
+      mockMatch.mockResolvedValue(match({ view: "activity", studentCanChooseView: true }));
+      render(liveSidebar());
+      await settle();
+      openChat();
+      expect(pressed()).toBe("This activity");
+      expect(choices()).toBe(2);
+    });
+
+    it("opens in the page view with no control for a null match", async () => {
+      mockMatch.mockResolvedValue(null);
+      render(liveSidebar());
+      await settle();
+      openChat();
+      expect(screen.queryByTestId("chat-view-control")).toBeNull();
+      expect(screen.getByTestId("chat-empty")).toHaveTextContent("this page");
+    });
+
+    it("shows the sequence view as the activity view in a one-activity offering", async () => {
+      mockMatch.mockResolvedValue(match({ view: "sequence" }));
+      render(liveSidebar());
+      await settle();
+      openChat();
+      expect(screen.queryByTestId("chat-view-control")).toBeNull();
+      expect(screen.getByTestId("chat-empty")).toHaveTextContent("this activity");
+    });
+
+    it("offers three views in a multi-activity offering", async () => {
+      mockMatch.mockResolvedValue(match({ view: "sequence", studentCanChooseView: true }));
+      render(liveSidebar({ outline: sequenceOutline }));
+      await settle();
+      openChat();
+      expect(pressed()).toBe("Whole sequence");
+      expect(choices()).toBe(3);
+    });
+
+    const copyWith = async (m: AssistantMatch, props: ILiveProps) => {
+      const writeText = jest.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      mockMatch.mockResolvedValue(m);
+      (FirestoreTransport as unknown as jest.Mock).mockImplementationOnce((opts: FirestoreTransportOptions) => {
+        constructed.push(opts);
+        return {
+          subscribe: (onTurns: (t: ChatTurn[]) => void, onState: (s: ChatConversationState) => void) => {
+            onTurns([{ id: "u1", sender: "user", text: "hi", activityId: 9, pageId: page1.id }]);
+            onState({ status: "idle", recoveryOffered: false });
+            return () => undefined;
+          },
+          sendUserMessage: async () => undefined,
+          setLogForwarding: () => undefined,
+        };
+      });
+      const { unmount } = render(liveSidebar(props));
+      await settle();
+      openChat();
+      await act(async () => { fireEvent.click(screen.getByTestId("chat-copy")); });
+      unmount();
+      return writeText.mock.calls[0][0] as string;
+    };
+    const titled = { hints: { activityTitle: "Wildfire", sequenceTitle: "Fire", pageNumber: 1 } };
+
+    it("titles the copied transcript for the view", async () => {
+      expect(await copyWith(match(), titled)).toMatch(/^### Tutor chat — Wildfire, Page 1\n/);
+      expect(await copyWith(match({ view: "activity" }), titled)).toMatch(/^### Tutor chat — Wildfire\n\n#### Page 1/);
+      expect(await copyWith(match({ view: "sequence" }), { ...titled, outline: sequenceOutline }))
+        .toMatch(/^### Tutor chat — Fire\n/);
+    });
+  });
+
+  describe("log forwarding", () => {
+    it("registers the sink only while open for an assistant that does not forward while closed", async () => {
+      mockMatch.mockResolvedValue(match({ forwardLogsWhileClosed: false }));
+      render(liveSidebar());
+      await settle();
+      expect(getChatLogSink()).toBeNull();
+      openChat();
+      expect(getChatLogSink()).not.toBeNull();
+      act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+      expect(getChatLogSink()).toBeNull();
+    });
+
+    it("keeps the sink registered while closed, across opening and closing, when the assistant asks", async () => {
+      mockMatch.mockResolvedValue(match({ provider: "openai", forwardLogsWhileClosed: true }));
+      render(liveSidebar());
+      await settle();
+      expect(getChatLogSink()).not.toBeNull();
+      openChat();
+      act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+      expect(getChatLogSink()).not.toBeNull();
+      expect(forwardingCalls).toEqual([true]);
+    });
+  });
+});
+
+describe("outlineDividerLabel", () => {
+  const named = { ...page, id: 2, name: "Fire spread" } as typeof page;
+  const unnamed = { ...page, id: 3, name: undefined } as unknown as typeof page;
+  const first = { ...page, id: 1, name: "Intro" } as typeof page;
+  const label = outlineDividerLabel([
+    { id: 1, name: "Basics", pages: [first] },
+    { id: 9, name: "Fire behavior", pages: [first, named, unnamed] },
+  ]);
+
+  it("names the page by its number and name", () => {
+    expect(label({ activityId: 9, pageId: 2 }, false)).toBe("Page 2: Fire spread");
+    expect(label({ activityId: 9, pageId: 3 }, false)).toBe("Page 3");
+  });
+
+  it("names the activity too when asked", () => {
+    expect(label({ activityId: 9, pageId: 1 }, true)).toBe("Activity 2: Fire behavior, page 1: Intro");
+  });
+
+  it("labels a page or activity not in the outline as an earlier page", () => {
+    expect(label({ activityId: 9, pageId: 99 }, false)).toBe("Earlier page");
+    expect(label({ activityId: 5, pageId: 1 }, true)).toBe("Earlier page");
   });
 });

@@ -22,7 +22,7 @@ export interface UseChatResult {
 
 export interface UseChatOptions {
   transport: ChatTransport;
-  // "Chat about: Page N — <title>" — makes the per-page scoping legible.
+  // The panel title, e.g. "Ask the Tutor".
   header: string;
 }
 

@@ -1,9 +1,10 @@
-// Cross-component bridge for forwarding interactive logs into the active page chat.
+// Cross-component bridge for forwarding interactive logs into the active chat.
 //
 // `managed-interactive`'s `handleLog` lives in a different subtree from the ChatSidebar, so the
-// mounted transport registers itself here as the single "active log sink" for the current page.
+// mounted transport registers itself here as the single "active log sink" while it forwards logs.
 // handleLog builds an (MC-enriched, spam-filtered) payload and hands it to the sink. When no chat
-// is mounted (flag off, unsupported page, etc.) there is no sink and forwarding is a no-op.
+// is forwarding (flag off, unsupported page, panel closed, etc.) there is no sink and forwarding is
+// a no-op.
 
 export interface ChatLogPayload {
   interactive_id: string;

@@ -304,10 +304,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     return () => this.dispose();
   }
 
-  // Registered only while the panel is OPEN (driven by the sidebar), never merely because we are
-  // subscribed. The subscription stays alive while closed so the launcher's pending dot works, but a
-  // closed panel that also forwarded logs wrote a Firestore doc and billed an OpenAI turn per
-  // interactive log, for a conversation nobody was reading.
+  // Driven by the sidebar: on while the panel is open, or always for an assistant that forwards logs
+  // while closed. Each forwarded log is a Firestore write and a backend turn.
   setLogForwarding(enabled: boolean): void {
     if (enabled) {
       registerChatLogSink(this);
