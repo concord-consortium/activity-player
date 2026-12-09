@@ -499,9 +499,9 @@ const transport: ChatTransport = useMemo(() => {
     run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 ```
 
-The `FakeAssistantTransport` line arrives with the fake's step; until then `"fake"` falls through to the dry run. `pageScopedId` is `undefined` exactly when the conversation is the offering's, so a learner's transport is kept across the activity's pages and an anonymous, dry-run or fake one is rebuilt on navigation.
+`pageScopedId` is `undefined` exactly when the conversation is the offering's, so a learner's transport is kept across the activity's pages and an anonymous, dry-run or fake one is rebuilt on navigation.
 
-- **No fallback activity id.** The transport step deleted `hashString` and the `url-`/`"standalone"` fallback: the contract's `activityId` is a number equal to the path segment. The bundled samples have no `id` but do have an `activityUrl` (`getResourceUrl()` returns the sample name, as `cypress/e2e/chat.test.ts:12-15` notes), so without `?chatDebug` they took the live transport under a `url-` hash id; they now take the dry run, as C1 requires. The second `typeof` check narrows the type inside the memo.
+- **No fallback activity id.** The transport step deleted `hashString` and the `url-`/`"standalone"` fallback: the contract's `activityId` is a number equal to the path segment. The bundled samples have no `id` but do have an `activityUrl` (`getResourceUrl()` returns the sample name, `src/utilities/lara-api.ts:6-15`), so without `?chatDebug` they took the live transport under a `url-` hash id; they now take the dry run, as C1 requires. The second `typeof` check narrows the type inside the memo.
 - **Comments.** Comments that describe the per-page, open-only contract are updated or deleted: `transport.ts:45-48` and `:135-136`, `chat-log-forwarder.ts:3-6`, `use-chat.ts:35-36`, `transport-firestore.ts:266-269`, and the sidebar's own header and memo comments.
 - **Hints no longer rebuild the transport.** They are read through `getLive` at send time, so a sequence title that loads late reaches the next message without dropping the subscription. This is what removes the reason for the old disable comment.
 - **Lookup:** `const forwardLogsWhileClosed = !!match?.forwardLogsWhileClosed;` and `const intro = match?.intro;`. `ChatPanel` receives only `AssistantMatch | null`; a failed lookup never reaches it.
@@ -588,8 +588,7 @@ import { ChatConversationState, ChatTransport, ChatTurn } from "./transport";
 import { ChatDelivery, DeliveryState, noticeText, recoveryAction, RecoveryAction } from "./chat-contract";
 
 // Every reply and state change after a send or recovery arrives in a later task, as a real
-// backend's would. Interactive-started turns (AP-157) depend on it: the host's AiManager accepts
-// a reply only after it has learned the turn, which happens after the send returns.
+// backend's would.
 const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 const kFakeCodes: Record<DeliveryState, string> = {
@@ -743,7 +742,7 @@ The step kept today's `activityId = activity.id ?? "url-…"` (`chat-sidebar.tsx
 ### Senior Engineer
 
 #### RESOLVED: the samples were said to have no `activityUrl`
-The sidebar step said id-less activities already took the dry run because the bundled samples have no `activityUrl`. `getResourceUrl()` returns the sample name (`lara-api.ts:6-15`, noted at `cypress/e2e/chat.test.ts:12-15`), so they took the live transport under a hash id. The bullet now states the behavior change, and the Cypress step rewrites that test's header comment.
+The sidebar step said id-less activities already took the dry run because the bundled samples have no `activityUrl`. `getResourceUrl()` returns the sample name (`src/utilities/lara-api.ts:6-15`), so they took the live transport under a hash id. The bullet now states the behavior change, and the Cypress step rewrites that test's header comment.
 
 #### RESOLVED: comments describing the old contract were left out of the plan
 `transport.ts:45-48,135-136`, `chat-log-forwarder.ts:3-6`, `use-chat.ts:35-36`, `transport-firestore.ts:4-6,266-269` describe per-page conversations, client parent creation or open-only forwarding, which this story changes. The transport and sidebar steps now list them.

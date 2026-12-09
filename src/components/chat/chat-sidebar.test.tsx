@@ -432,6 +432,29 @@ describe("ChatSidebar on the live path", () => {
   });
 });
 
+describe("ChatSidebar with the fake assistant", () => {
+  beforeEach(() => {
+    constructed.length = 0;
+    mockMatch.mockReset();
+    window.history.replaceState(null, "", "/?chatDebug=fake");
+  });
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+    document.body.classList.remove("ap-chat-open", "ap-chat-push-open");
+  });
+
+  it("answers from the fake for a learner, with no lookup and no live transport", async () => {
+    render(liveSidebar({ p: page1 }));
+    await settle();
+    openChat();
+    fireEvent.change(screen.getByTestId("chat-input"), { target: { value: "hi" } });
+    fireEvent.submit(screen.getByTestId("chat-composer"));
+    expect(await screen.findByText('You said: "hi". What do you notice?')).toBeInTheDocument();
+    expect(mockMatch).not.toHaveBeenCalled();
+    expect(constructed).toHaveLength(0);
+  });
+});
+
 describe("outlineDividerLabel", () => {
   const named = { ...page, id: 2, name: "Fire spread" } as typeof page;
   const unnamed = { ...page, id: 3, name: undefined } as unknown as typeof page;

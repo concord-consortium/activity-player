@@ -14,7 +14,8 @@
 // assumes it is mounted only when appropriate, so `page.id` and identity are defined. ChatSidebar
 // asks which assistant matches the activity first, since that decides the pages the chat shows on,
 // its initial view and log forwarding; ChatPanel builds one transport per conversation: a learner's
-// offering conversation spans the activity's pages, while anonymous runs and the dry run are per page.
+// offering conversation spans the activity's pages, while anonymous runs, the dry run and the fake
+// are per page.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Page } from "../../types";
 import { OrientationHints } from "../../utilities/chat-context";
@@ -22,6 +23,7 @@ import { ChatDebugMode, resolveChatDebugMode } from "../../utilities/chat-flag";
 import { Chat, ChatDividerLabel } from "./chat";
 import { useChat } from "./use-chat";
 import { ChatTransport, DebugTransport } from "./transport";
+import { FakeAssistantTransport } from "./transport-fake";
 import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
@@ -107,7 +109,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   // Chat requires a real URL-based activity with a numeric id, fetchable server-side; the bundled
   // sample activities aren't, so they take the dry run.
   const isLive = debugMode === "off" && !!activityUrl && typeof activityId === "number";
-  // A learner has one conversation for the offering; anonymous runs and the dry run are per page.
+  // A learner has one conversation for the offering; anonymous runs, the dry run and the fake are per page.
   const offeringConversation = isLive && !!uid && !!offeringId;
   const pageScopedId = offeringConversation ? undefined : page.id;
 
@@ -116,6 +118,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
       pageId: live.current.page.id, pageVisitId: live.current.pageVisitId, hints: live.current.hints,
       panelOpen: live.current.open,
     });
+    if (debugMode === "fake") return new FakeAssistantTransport();
     if (!isLive || typeof activityId !== "number") {
       return new DebugTransport({ activity, page: live.current.page, hints: live.current.hints });
     }
@@ -127,7 +130,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     // host and the doc's activityId rather than fetching what a learner-writable doc says. Do not
     // "normalize" it into something the server's allowed authoring hosts would reject.
     return new FirestoreTransport({ path, activityId, ownerFields, activityUrl, getLive });
-  }, [isLive, activity, source, key, uid, offeringId, activityId, pageScopedId, activityUrl,
+  }, [debugMode, isLive, activity, source, key, uid, offeringId, activityId, pageScopedId, activityUrl,
       run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 
   // The transport reads the open state and the page visit to decide when a held reply may show.

@@ -9,10 +9,10 @@ const chat = new Chat;
 // EXT-2 (no chat on single-page activities) and EXT-7 (no chat on the completion page) had none.
 //
 // Two flags matter here and both are deliberate:
-//   - `chatDebug` forces the no-backend DebugTransport. WITHOUT it a bundled sample takes the LIVE
-//     transport, because the debug fallback keys off `!identity.activityUrl` and getResourceUrl()
-//     returns the sample NAME (truthy, not empty). A live run would write real chat docs to
-//     report-service-dev and bill an OpenAI turn per forwarded log, from CI.
+//   - `chatDebug` forces the no-backend DebugTransport, whose seeded "what would be sent" turn the
+//     tests below assert. A bundled sample has no numeric activity id, so it never takes the live
+//     transport, but the flag keeps that from depending on the sample data. `chatDebug=fake` swaps
+//     in the fake assistant, also with no backend.
 //   - `preview` is NOT used. Anonymous preview runs resolve to no chat identity at all (the run key is
 //     literally "preview", which getChatIdentity rejects), so the gate would be off for the wrong
 //     reason and every assertion below would pass vacuously.
@@ -106,6 +106,39 @@ context("Chat tutor sidebar gate", () => {
       chat.getLauncher().click();
       chat.getUserRows().should("not.exist");        // the page-two message did not follow us
       chat.getDebugToggle().should("be.visible");    // a fresh conversation, freshly seeded
+    });
+  });
+
+  describe("fake assistant", () => {
+    beforeEach(() => {
+      cy.visit("?activity=sample-activity-1&chat=true&chatDebug=fake");
+      activityPage.getPage(2).click();
+      chat.getLauncher().click();
+    });
+
+    it("answers a plain message with the canned reply", () => {
+      chat.getInput().type("what is wind?{enter}");
+      chat.getAssistantRows().should("contain", 'You said: "what is wind?". What do you notice?');
+    });
+
+    it("shows the labels the tutor points to", () => {
+      chat.getInput().type("/highlight{enter}");
+      chat.getHighlights().should("contain", "Wind speed").and("contain", "Terrain map");
+    });
+
+    it("offers to continue after a failed message, then returns focus to the composer", () => {
+      chat.getInput().type("/failed{enter}");
+      chat.getRecoveryAction().should("have.text", "Continue conversation");
+      chat.getInput().should("have.attr", "aria-disabled", "true");
+      chat.getRecoveryAction().click();
+      chat.getRecovery().should("not.exist");
+      chat.getInput().should("not.have.attr", "aria-disabled", "true").and("have.focus");
+    });
+
+    it("says support is required for a blocked message, with no action", () => {
+      chat.getInput().type("/blocked{enter}");
+      chat.getRecovery().should("contain", "support required");
+      chat.getRecoveryAction().should("not.exist");
     });
   });
 });
