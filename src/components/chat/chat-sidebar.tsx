@@ -130,6 +130,12 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   }, [isLive, activity, source, key, uid, offeringId, activityId, pageScopedId, activityUrl,
       run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 
+  // The transport reads the open state and the page visit to decide when a held reply may show.
+  const pageVisitId = visit.current.id;
+  useEffect(() => {
+    transport.presentationChanged?.();
+  }, [transport, open, pageVisitId]);
+
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });
 

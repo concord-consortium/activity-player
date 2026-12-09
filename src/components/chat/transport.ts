@@ -28,6 +28,8 @@ export interface ChatTurn {
   activityId?: number;
   pageId?: number;
   highlights?: ChatHighlight[];
+  // A past message that is never a new arrival: it neither scrolls the panel nor is announced.
+  quiet?: boolean;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
   // renders these as a distinct diagnostic panel rather than a tutor bubble, and excludes them from
   // the "Tutor said:" live-region announcement. Absent on all live-path turns.
@@ -63,6 +65,8 @@ export interface ChatTransport {
   setLogForwarding(enabled: boolean): void;
   // Ask the backend to act on the current delivery (live path only).
   recover?(action: RecoveryAction): Promise<void>;
+  // Tells the transport the panel opened or closed or the page visit changed (live path only).
+  presentationChanged?(): void;
 }
 
 export interface DebugTransportOptions {

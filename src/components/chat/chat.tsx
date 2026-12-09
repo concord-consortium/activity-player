@@ -276,12 +276,19 @@ export const Chat: React.FC<IProps> = (props) => {
     }
   };
 
-  // Auto-scroll to the newest content.
+  // Auto-scroll to the newest content, and on a view switch. A quiet turn is a past message, so it
+  // never scrolls the list.
+  const lastArrivalId = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (!turns[i].quiet) return turns[i].id;
+    }
+    return undefined;
+  }, [turns]);
   useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [turns, pending]);
+  }, [lastArrivalId, view, pending]);
 
   // Autofocus the composer when the chat opens (this component mounts only on a user-initiated open)
   // so a keyboard/SR user lands in the input ready to type, inside the labeled complementary region.
@@ -324,7 +331,8 @@ export const Chat: React.FC<IProps> = (props) => {
   // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
   const lastAssistantText = useMemo(() => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
-      if (allTurns[i].sender === "assistant" && allTurns[i].variant !== "debug") return allTurns[i].text;
+      const turn = allTurns[i];
+      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet) return turn.text;
     }
     return "";
   }, [allTurns]);

@@ -454,3 +454,36 @@ describe("Chat recovery row", () => {
     expect(screen.getByTestId("elsewhere")).toHaveFocus();
   });
 });
+
+describe("Chat quiet turns", () => {
+  it("shows a quiet reply without announcing it or scrolling, and an ordinary one after it does both", () => {
+    const earlier: ChatTurn[] = [{ id: "a0", sender: "assistant", text: "Earlier reply" }];
+    const { rerender } = render(<Chat chat={makeChat({ turns: earlier })} />);
+    const list = screen.getByTestId("chat-messages");
+    let scrolls = 0;
+    Object.defineProperty(list, "scrollTop", { configurable: true, get: () => 0, set: () => { scrolls++; } });
+    const withQuiet: ChatTurn[] = [...earlier, { id: "a1", sender: "assistant", text: "Past reply", quiet: true }];
+    rerender(<Chat chat={makeChat({ turns: withQuiet })} />);
+    expect(screen.getByText("Past reply")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-live")).toHaveTextContent("Tutor said: Earlier reply");
+    expect(scrolls).toBe(0);
+    rerender(<Chat chat={makeChat({ turns: [...withQuiet, { id: "a2", sender: "assistant", text: "New reply" }] })} />);
+    expect(screen.getByTestId("chat-live")).toHaveTextContent("Tutor said: New reply");
+    expect(scrolls).toBe(1);
+  });
+
+  it("scrolls to the newest message when the view widens", () => {
+    const turns: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "Earlier page", activityId: 1, pageId: 1 },
+      { id: "u2", sender: "user", text: "This page", activityId: 1, pageId: 2 },
+    ];
+    const current = { activityId: 1, pageId: 2 };
+    const { rerender } = render(<Chat chat={makeChat({ turns })} view="page" current={current} />);
+    const list = screen.getByTestId("chat-messages");
+    let scrolls = 0;
+    Object.defineProperty(list, "scrollTop", { configurable: true, get: () => 0, set: () => { scrolls++; } });
+    rerender(<Chat chat={makeChat({ turns })} view="activity" current={current} />);
+    expect(screen.getByText("Earlier page")).toBeInTheDocument();
+    expect(scrolls).toBe(1);
+  });
+});

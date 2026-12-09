@@ -530,20 +530,22 @@ Tests (`chat-sidebar.test.tsx`, which already renders with the dry run; add a mo
 
 **Files affected**:
 - `src/components/chat/transport.ts`: optional `ChatTransport.presentationChanged?(): void`; `ChatTurn.quiet?: boolean`, a past message that is never a new arrival.
-- `src/components/chat/chat.tsx`, `chat.test.tsx`: `lastAssistantText` (the live region) skips quiet turns, and the auto-scroll effect depends on the id of the last turn that is not quiet, instead of `turns`, so a quiet turn neither scrolls nor is announced.
+- `src/components/chat/chat.tsx`, `chat.test.tsx`: `lastAssistantText` (the live region) skips quiet turns, and the auto-scroll effect depends on the id of the last turn that is not quiet and on the view, instead of `turns`, so a quiet turn neither scrolls nor is announced while a view switch still scrolls to the newest message.
 - `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`
 - `src/components/chat/chat-sidebar.tsx`, `chat-sidebar.test.tsx`: an effect on `[transport, open, pageVisitId]` (with `const pageVisitId = visit.current.id;`, since a ref's `.current` is not a valid dependency) calls `transport.presentationChanged?.()`.
 
 **Estimated diff size**: ~400 lines (about two thirds tests).
 
 - **Reading receipts:** the messages snapshot collects `receipt` docs by `sourceMessageId` (status, and `mayPresent` on the `reserved` one). They are never turns.
-- **Which replies are held:** an `assistant` doc with non-null `userText`, `needsReservation: true` and no decision yet (no receipt, or a `reserved` one still waiting for `mayPresent`) is not a turn. It becomes an ordinary turn when this transport reserved it and `mayPresent` is `true`, or when it has a `rendered` receipt. It becomes a quiet turn (`quiet: true`) when it is `historyOnly: true`, when `mayPresent` is `false`, or when its final receipt is `stale`, `unavailable` or `unknown`. Every other `assistant` doc maps as before, including a silent one (`userText: null`), which ends the wait and gets no receipt even with `needsReservation: true` (requirements R28: AP never reserves a silent reply, in the panel or in an interactive). A held reply still ends the wait for the reply timeout, so it is not reported as `CLIENT_TIMEOUT`, and `status` stays `"generating"` while its reservation is pending.
-- **The reply's visit:** the `pageVisitId` (and `activityId`, `pageId`) of the doc named by its `sourceMessageId`; a reply whose source doc carries none gets `unknown`.
+- **Which replies are held:** an `assistant` doc with non-null `userText`, `needsReservation: true` and no decision yet (no receipt, or a `reserved` one still waiting for `mayPresent`) is not a turn. It becomes an ordinary turn when this transport reserved it and `mayPresent` is `true`, or when it has a `rendered` receipt. It becomes a quiet turn (`quiet: true`) when it is `historyOnly: true`, when `mayPresent` is `false`, or when its final receipt is `stale`, `unavailable` or `unknown`. Every other `assistant` doc maps as before, including a silent one (`userText: null`), which ends the wait and gets no receipt even with `needsReservation: true` (requirements R28: AP never reserves a silent reply, in the panel or in an interactive). A held reply still ends the wait for the reply timeout, so it is not reported as `CLIENT_TIMEOUT`, and `status` stays `"generating"` while its reservation is pending, up to the reply timeout.
+- **The reply's visit:** the `pageVisitId` (and `activityId`, `pageId`) of the doc named by its `sourceMessageId`; a reply whose source doc carries none gets `unknown`, written with the current visit, activity and page, since a receipt's `pageVisitId` is required.
 - **Decisions, run after each snapshot and each `presentationChanged()`**, for each held reply, writing each receipt at most once (a `Set` of `sourceMessageId:status` keys, so a snapshot that arrives before the write lands does not write it again):
   - no receipt, the reply's visit is the current one and `panelOpen`: write `reserved`.
   - no receipt and the reply's visit is not the current one: write `stale`.
-  - `reserved` by this transport with no `mayPresent` yet: `stale` if the visit changed, `unavailable` if the panel closed.
-  - `reserved` by this transport, `mayPresent: true`, no final receipt: emit it as a turn, then write `rendered`.
+  - reserved by this transport, not refused and with no final receipt: write `stale` if the reply's visit is not the current one; otherwise write `unavailable` if the panel is closed; otherwise, with `mayPresent: true` and no final receipt, emit it as a turn and write `rendered`.
+  - `reserved` by another load with no `mayPresent`: write `stale` if the reply's visit is not the current one (a reservation found on load always belongs to an earlier visit).
+  - a reservation this transport made that has no `mayPresent` after the reply timeout (`kReplyTimeoutMs`): write `unavailable`, so the wait ends.
+  - a `reserved` write the rules reject: the reply can never be granted, so it maps as a quiet turn and ends the wait.
   - `reserved` with `mayPresent: true` and no final receipt, not reserved by this transport (found on load): write `unknown`.
   - `mayPresent: false`, or a final receipt: no receipt; the reply maps as above.
 - **Unsubscribe:** a reservation this transport made that has no final receipt is reported `unavailable`, best effort.

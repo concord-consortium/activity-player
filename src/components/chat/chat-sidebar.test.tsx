@@ -21,6 +21,7 @@ jest.mock("./assistant-lookup", () => ({
 // real one does, with no Firestore.
 const constructed: FirestoreTransportOptions[] = [];
 const forwardingCalls: boolean[] = [];
+let presentationChanges = 0;
 jest.mock("./transport-firestore", () => {
   const forwarder = jest.requireActual("./chat-log-forwarder");
   return {
@@ -33,6 +34,7 @@ jest.mock("./transport-firestore", () => {
         },
         sendUserMessage: async () => undefined,
         forwardLog: () => undefined,
+        presentationChanged: () => { presentationChanges++; },
         setLogForwarding: (enabled: boolean) => {
           forwardingCalls.push(enabled);
           if (enabled) forwarder.registerChatLogSink(transport); else forwarder.unregisterChatLogSink(transport);
@@ -173,6 +175,7 @@ describe("ChatSidebar on the live path", () => {
   beforeEach(() => {
     constructed.length = 0;
     forwardingCalls.length = 0;
+    presentationChanges = 0;
     mockMatch.mockReset();
     (FirestoreTransport as unknown as jest.Mock).mockClear();
   });
@@ -279,6 +282,22 @@ describe("ChatSidebar on the live path", () => {
     rerender(liveSidebar({ p: page1 }));
     const third = constructed[0].getLive().pageVisitId;
     expect(new Set([first, second, third]).size).toBe(3);
+  });
+
+  it("tells the transport when the panel opens or closes and when the page changes", async () => {
+    mockMatch.mockResolvedValue(match({ view: "activity" }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    const before = presentationChanges;
+    expect(constructed[0].getLive().panelOpen).toBe(false);
+    openChat();
+    expect(presentationChanges).toBe(before + 1);
+    expect(constructed[0].getLive().panelOpen).toBe(true);
+    rerender(liveSidebar({ p: page2 }));
+    expect(presentationChanges).toBe(before + 2);
+    act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+    expect(presentationChanges).toBe(before + 3);
+    expect(constructed[0].getLive().panelOpen).toBe(false);
   });
 
   describe("open state", () => {
