@@ -9,6 +9,7 @@ import React, { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 import { UseChatResult } from "./use-chat";
 import { ChatTurn } from "./transport";
+import { ChatView, DeliveryState, deliveryMessage, recoveryAction, recoveryButtonLabel } from "./chat-contract";
 
 import "./chat.scss";
 
@@ -20,22 +21,113 @@ interface IProps {
   // Optional scope line ("<Activity>, Page N: <title>") prepended as a heading to the copied
   // transcript so a pasted conversation is self-describing. Purely for the copy output.
   transcriptTitle?: string;
+  // Assistant-provided text shown at the top of the conversation.
+  intro?: string;
+  // Which turns show: "page" the current page's, "activity" the current activity's, "sequence" all.
+  // Without a view and the current location every turn shows.
+  view?: ChatView;
+  // The views the student may switch among; the control shows only with more than one.
+  views?: ChatView[];
+  onViewChange?: (view: ChatView) => void;
+  current?: ChatLocation;
+  dividerLabel?: ChatDividerLabel;
 }
+
+export interface ChatLocation {
+  activityId?: number;
+  pageId: number;
+}
+
+export type ChatDividerLabel = (at: ChatLocation, withActivity: boolean) => string;
+
+const kEmptyText: Record<ChatView, string> = {
+  page: "Ask the tutor about this page.",
+  activity: "Ask the tutor about this activity.",
+  sequence: "Ask the tutor about this sequence.",
+};
+
+const kViewLabels: Record<ChatView, string> = {
+  page: "This page",
+  activity: "This activity",
+  sequence: "Whole sequence",
+};
+
+export const visibleChatTurns = (turns: ChatTurn[], view?: ChatView, current?: ChatLocation): ChatTurn[] => {
+  if (!view || !current || view === "sequence") return turns;
+  return turns.filter(t => t.activityId === current.activityId && (view === "activity" || t.pageId === current.pageId));
+};
+
+// The divider label before each turn, or undefined where none goes: in the activity and sequence
+// views, wherever a turn's page or activity differs from the previous turn's.
+export const chatTurnDividers = (
+  turns: ChatTurn[], view?: ChatView, dividerLabel?: ChatDividerLabel
+): (string | undefined)[] => {
+  if (!dividerLabel || (view !== "activity" && view !== "sequence")) return turns.map(() => undefined);
+  return turns.map((turn, i) => {
+    const previous = i > 0 ? turns[i - 1] : undefined;
+    if (turn.pageId == null) return undefined;
+    if (previous && previous.activityId === turn.activityId && previous.pageId === turn.pageId) return undefined;
+    const withActivity = view === "sequence" && (!previous || turn.activityId !== previous.activityId);
+    return dividerLabel({ activityId: turn.activityId, pageId: turn.pageId }, withActivity);
+  });
+};
+
+export interface TextSegment {
+  text: string;
+  bold: boolean;
+}
+
+// Splits reply text on paired `**` markers; an unpaired marker stays as typed.
+export const textBoldSegments = (text: string): TextSegment[] => {
+  const parts = text.split("**");
+  const segments: TextSegment[] = [];
+  const push = (segment: TextSegment) => {
+    if (!segment.text) return;
+    const last = segments[segments.length - 1];
+    if (last && last.bold === segment.bold) {
+      last.text += segment.text;
+    } else {
+      segments.push(segment);
+    }
+  };
+  parts.forEach((part, i) => {
+    const odd = i % 2 === 1;
+    // An odd part is bold only when a closing marker follows it.
+    if (odd && i === parts.length - 1) {
+      push({ text: `**${part}`, bold: false });
+    } else {
+      push({ text: part, bold: odd });
+    }
+  });
+  return segments;
+};
+
+const kSenderLabels: Record<ChatTurn["sender"], string> = {
+  user: "You",
+  assistant: "Tutor",
+  system: "Delivery notice",
+};
 
 // Build a plain-markdown transcript of the visible conversation for copy-to-clipboard: an optional
 // scope heading (which page/activity this conversation is about) followed by each real turn labeled
-// by speaker. Debug dry-run turns and empty turns are excluded; message bodies are copied verbatim so
+// by speaker, with a `####` heading at each page or activity divider in the activity and sequence
+// views. Debug dry-run turns and empty turns are excluded; message bodies are copied verbatim so
 // any formatting the tutor emits is preserved and the text still reads cleanly where markdown isn't
 // rendered.
-export const buildChatTranscript = (turns: ChatTurn[], title?: string): string => {
+export const buildChatTranscript = (
+  turns: ChatTurn[], title?: string, dividerLabel?: ChatDividerLabel,
+  view?: ChatView
+): string => {
   const lines: string[] = [];
   if (title) lines.push(`### Tutor chat — ${title}`, "");
-  for (const turn of turns) {
-    if (turn.variant === "debug") continue;
+  const dividers = chatTurnDividers(turns, view, dividerLabel);
+  turns.forEach((turn, i) => {
+    if (turn.variant === "debug") return;
     const text = turn.text.trim();
-    if (!text) continue;
-    lines.push(`**${turn.sender === "user" ? "You" : "Tutor"}:** ${text}`, "");
-  }
+    if (!text) return;
+    if (dividers[i]) lines.push(`#### ${dividers[i]}`, "");
+    lines.push(`**${kSenderLabels[turn.sender]}:** ${text}`, "");
+  });
   return lines.join("\n").trimEnd();
 };
 
@@ -106,11 +198,57 @@ const DebugTurn: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
   );
 };
 
-export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTitle }) => {
-  const { turns, error, pending, sendMessage, header } = chat;
+const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
+  const attribution = turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;
+  return (
+    <>
+      <div className={`chat-row ${turn.sender}`} data-cy={`chat-row-${turn.sender}`}>
+        <span className="visually-hidden">{attribution}</span>
+        <div className={`chat-bubble ${turn.pending ? "pending" : ""}`}>
+          {turn.sender === "assistant"
+            ? textBoldSegments(turn.text).map((seg, i) => seg.bold ? <strong key={i}>{seg.text}</strong> : seg.text)
+            : turn.text}
+        </div>
+      </div>
+      {turn.sender === "assistant" && turn.highlights &&
+        <ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">
+          {turn.highlights.map((h, i) => <li key={i}>{h.label}</li>)}
+        </ul>}
+    </>
+  );
+};
+
+interface IRecoveryRowProps {
+  state: DeliveryState;
+  code: string;
+  recovering: boolean;
+  onRecover?: () => void;
+}
+
+// Never moves focus when it appears, so a student typing in the composer keeps their place.
+const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, recovering, onRecover }) => {
+  const label = recoveryButtonLabel(state);
+  return (
+    <div className="chat-recovery" role="status" data-cy="chat-recovery">
+      <p>{deliveryMessage(state)} <span className="chat-recovery-code">(Code: {code})</span></p>
+      {label && onRecover &&
+        <button type="button" disabled={recovering} onClick={onRecover} data-cy="chat-recovery-action">
+          {label}
+        </button>}
+    </div>
+  );
+};
+
+export const Chat: React.FC<IProps> = (props) => {
+  const { chat, onClose, closeLabel, transcriptTitle, intro, view, views, onViewChange, current, dividerLabel } = props;
+  const { turns: allTurns, error, pending, sendMessage, header, state, recover } = chat;
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [copied, setCopied] = useState(false);
+  const turns = useMemo(() => visibleChatTurns(allTurns, view, current), [allTurns, view, current]);
+  const dividers = useMemo(() => chatTurnDividers(turns, view, dividerLabel), [turns, view, dividerLabel]);
+  const recoveryOffered = state.recoveryOffered && !!state.delivery;
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   // Unique id so a <label htmlFor> stays valid even if two chat instances ever coexist.
@@ -128,7 +266,7 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
   }, [copied]);
 
   const handleCopy = async () => {
-    const transcript = buildChatTranscript(turns, transcriptTitle);
+    const transcript = buildChatTranscript(turns, transcriptTitle, dividerLabel, view);
     if (!transcript) return;
     try {
       await navigator.clipboard.writeText(transcript);
@@ -159,19 +297,42 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
     prevSending.current = sending;
   }, [sending]);
 
+  // Return focus to the composer when the recovery row clears after an action taken here. A row the
+  // backend clears on its own leaves focus where it is.
+  const recoveredHere = useRef(false);
+  const prevRecoveryOffered = useRef(recoveryOffered);
+  useEffect(() => {
+    if (prevRecoveryOffered.current && !recoveryOffered && recoveredHere.current) inputRef.current?.focus();
+    if (!recoveryOffered) recoveredHere.current = false;
+    prevRecoveryOffered.current = recoveryOffered;
+  }, [recoveryOffered]);
+
+  const runRecovery = async () => {
+    const action = state.delivery && recoveryAction(state.delivery.state);
+    if (!action || !recover) return;
+    recoveredHere.current = true;
+    setRecovering(true);
+    try {
+      await recover(action);
+    } finally {
+      setRecovering(false);
+    }
+  };
+
   // Latest completed assistant reply, for the polite live-region announcement. Debug dry-run turns
   // are diagnostics, not tutor speech, so they're excluded from the "Tutor said:" announcement.
+  // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
   const lastAssistantText = useMemo(() => {
-    for (let i = turns.length - 1; i >= 0; i--) {
-      if (turns[i].sender === "assistant" && turns[i].variant !== "debug") return turns[i].text;
+    for (let i = allTurns.length - 1; i >= 0; i--) {
+      if (allTurns[i].sender === "assistant" && allTurns[i].variant !== "debug") return allTurns[i].text;
     }
     return "";
-  }, [turns]);
+  }, [allTurns]);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const text = input.trim();
-    if (!text || sending) return;
+    if (!text || sending || recoveryOffered) return;
     setSending(true);
     setInput("");
     try {
@@ -186,11 +347,20 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
   return (
     <section className="chat" data-cy="chat" aria-label="Activity tutor chat">
       <header className="chat-header" data-cy="chat-header">
-        <span className="chat-header-title">
+        <h2 className="chat-header-title">
           <span className="chat-header-icon" aria-hidden="true">💬</span>
           {header}
-        </span>
+        </h2>
         <span className="chat-header-actions">
+          {view && views && views.length > 1 && onViewChange &&
+            <div className="chat-view-control" role="group" aria-label="Show messages from" data-cy="chat-view-control">
+              {views.map(v => (
+                <button key={v} type="button" aria-pressed={v === view} onClick={() => onViewChange(v)}
+                  data-cy={`chat-view-${v}`}>
+                  {kViewLabels[v]}
+                </button>
+              ))}
+            </div>}
           {hasCopyableTurns &&
             <button
               type="button"
@@ -222,16 +392,16 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
       </header>
 
       <div className="chat-messages" ref={listRef} data-cy="chat-messages">
-        {turns.length === 0 &&
-          <div className="chat-empty" data-cy="chat-empty">Ask the tutor about this page.</div>}
-        {turns.map(turn => (
-          turn.variant === "debug"
-            ? <DebugTurn key={turn.id} turn={turn} />
-            : <div key={turn.id} className={`chat-row ${turn.sender}`} data-cy={`chat-row-${turn.sender}`}>
-                {/* per-turn sender attribution in the DOM (the lifted UI conveyed sender by position+color only) */}
-                <span className="visually-hidden">{turn.sender === "user" ? "You said:" : "Tutor said:"}</span>
-                <div className={`chat-bubble ${turn.pending ? "pending" : ""}`}>{turn.text}</div>
-              </div>
+        {intro && <div className="chat-intro" data-cy="chat-intro">{intro}</div>}
+        {turns.length === 0 && !intro &&
+          <div className="chat-empty" data-cy="chat-empty">{kEmptyText[view ?? "page"]}</div>}
+        {turns.map((turn, i) => (
+          <React.Fragment key={turn.id}>
+            {dividers[i] && <h3 className="chat-page-divider" data-cy="chat-page-divider">{dividers[i]}</h3>}
+            {turn.variant === "debug"
+              ? <DebugTurn turn={turn} />
+              : <ChatTurnRow turn={turn} />}
+          </React.Fragment>
         ))}
         {(pending || sending) &&
           <div className="chat-row assistant" data-cy="chat-row-typing">
@@ -252,6 +422,10 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
 
       {error && <div className="chat-error" role="alert" data-cy="chat-error">{error}</div>}
 
+      {recoveryOffered && state.delivery &&
+        <RecoveryRow state={state.delivery.state} code={state.delivery.code} recovering={recovering}
+          onRecover={recover ? runRecovery : undefined} />}
+
       <form className="chat-composer" onSubmit={onSubmit} data-cy="chat-composer">
         <label htmlFor={inputId} className="visually-hidden">Message the tutor</label>
         <input
@@ -262,6 +436,7 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
           onChange={e => setInput(e.target.value)}
           placeholder="Message the tutor…"
           disabled={sending}
+          aria-disabled={recoveryOffered || undefined}
           autoComplete="off"
           data-cy="chat-input"
         />
@@ -269,6 +444,7 @@ export const Chat: React.FC<IProps> = ({ chat, onClose, closeLabel, transcriptTi
           type="submit"
           className="chat-send"
           disabled={sending || !input.trim()}
+          aria-disabled={recoveryOffered || undefined}
           data-cy="chat-send"
         >
           Send

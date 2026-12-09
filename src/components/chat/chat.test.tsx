@@ -1,8 +1,9 @@
 import React from "react";
 import { act, configure, fireEvent, render, screen } from "@testing-library/react";
-import { Chat, buildChatTranscript } from "./chat";
+import { Chat, ChatLocation, buildChatTranscript, textBoldSegments } from "./chat";
 import { UseChatResult } from "./use-chat";
-import { ChatTurn } from "./transport";
+import { ChatConversationState, ChatTurn } from "./transport";
+import { ChatDelivery, DeliveryState, unavailableMessage } from "./chat-contract";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -21,6 +22,7 @@ describe("Chat component", () => {
   it("renders the page-scope header and empty state", () => {
     render(<Chat chat={makeChat()} />);
     expect(screen.getByTestId("chat-header")).toHaveTextContent("Chat about: Page 2 — Photosynthesis");
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Chat about: Page 2");
     expect(screen.getByTestId("chat-empty")).toBeInTheDocument();
   });
 
@@ -179,5 +181,276 @@ describe("buildChatTranscript", () => {
 
   it("omits the heading when no title is given", () => {
     expect(buildChatTranscript([{ id: "u1", sender: "user", text: "hi" }])).toBe("**You:** hi");
+  });
+});
+
+const kA = 1;
+const kB = 2;
+const label = (at: ChatLocation, withActivity: boolean) =>
+  `${withActivity ? `Activity ${at.activityId}, page` : "Page"} ${at.pageId}`;
+
+describe("Chat views and dividers", () => {
+  const turns: ChatTurn[] = [
+    { id: "u1", sender: "user", text: "one", activityId: kA, pageId: 1 },
+    { id: "a1", sender: "assistant", text: "reply one", activityId: kA, pageId: 1 },
+    { id: "u2", sender: "user", text: "two", activityId: kA, pageId: 2 },
+    { id: "u3", sender: "user", text: "other activity", activityId: kB, pageId: 1 },
+  ];
+
+  it("puts a heading before each page in the activity view", () => {
+    render(<Chat chat={makeChat({ turns: turns.slice(0, 3) })} view="activity" current={{ activityId: kA, pageId: 2 }}
+      dividerLabel={label} />);
+    const dividers = screen.getAllByTestId("chat-page-divider");
+    expect(dividers.map(d => d.tagName)).toEqual(["H3", "H3"]);
+    expect(dividers.map(d => d.textContent)).toEqual(["Page 1", "Page 2"]);
+  });
+
+  it("shows only the current page's turns, with no divider, in the page view", () => {
+    render(<Chat chat={makeChat({ turns })} view="page" current={{ activityId: kA, pageId: 2 }} dividerLabel={label} />);
+    expect(screen.getAllByTestId("chat-row-user").map(r => r.textContent)).toEqual(["You said:two"]);
+    expect(screen.queryByTestId("chat-page-divider")).not.toBeInTheDocument();
+  });
+
+  it("hides another activity's turns in the activity view and shows them in the sequence view", () => {
+    const { rerender } = render(<Chat chat={makeChat({ turns })} view="activity"
+      current={{ activityId: kA, pageId: 2 }} dividerLabel={label} />);
+    expect(screen.queryByText("other activity")).not.toBeInTheDocument();
+    rerender(<Chat chat={makeChat({ turns })} view="sequence" current={{ activityId: kA, pageId: 2 }}
+      dividerLabel={label} />);
+    expect(screen.getByText("other activity")).toBeInTheDocument();
+    expect(screen.getAllByTestId("chat-page-divider").map(d => d.textContent))
+      .toEqual(["Activity 1, page 1", "Page 2", "Activity 2, page 1"]);
+  });
+
+  it("tells the same page id apart across activities in the page view", () => {
+    const shared: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "in A", activityId: kA, pageId: 1000 },
+      { id: "u2", sender: "user", text: "in B", activityId: kB, pageId: 1000 },
+    ];
+    render(<Chat chat={makeChat({ turns: shared })} view="page" current={{ activityId: kB, pageId: 1000 }} />);
+    expect(screen.queryByText("in A")).not.toBeInTheDocument();
+    expect(screen.getByText("in B")).toBeInTheDocument();
+  });
+
+  it("shows every turn without a view", () => {
+    render(<Chat chat={makeChat({ turns })} />);
+    expect(screen.getAllByTestId("chat-row-user")).toHaveLength(3);
+  });
+
+  it("offers a view control with one button per view, and none with a single view", () => {
+    const onViewChange = jest.fn();
+    const { rerender } = render(<Chat chat={makeChat()} view="page" views={["page", "activity", "sequence"]}
+      onViewChange={onViewChange} current={{ activityId: kA, pageId: 1 }} />);
+    const group = screen.getByTestId("chat-view-control");
+    expect(group).toHaveAttribute("role", "group");
+    expect(group).toHaveAttribute("aria-label", "Show messages from");
+    const buttons = screen.getAllByRole("button", { pressed: false }).concat(screen.getAllByRole("button", { pressed: true }));
+    expect(buttons.map(b => b.textContent).sort()).toEqual(["This activity", "This page", "Whole sequence"]);
+    expect(screen.getByRole("button", { name: "This page" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "This activity" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByRole("button", { name: "This activity" }));
+    expect(onViewChange).toHaveBeenCalledWith("activity");
+    rerender(<Chat chat={makeChat()} view="page" views={["page"]} onViewChange={onViewChange}
+      current={{ activityId: kA, pageId: 1 }} />);
+    expect(screen.queryByTestId("chat-view-control")).not.toBeInTheDocument();
+  });
+
+  it("puts no divider before a turn with no page", () => {
+    const dividerLabel = jest.fn(label);
+    const mixed: ChatTurn[] = [
+      { id: "d1", sender: "assistant", text: "debug", variant: "debug" },
+      { id: "u1", sender: "user", text: "one", activityId: kA, pageId: 1 },
+    ];
+    render(<Chat chat={makeChat({ turns: mixed })} view="sequence" current={{ activityId: kA, pageId: 1 }}
+      dividerLabel={dividerLabel} />);
+    expect(screen.getAllByTestId("chat-page-divider")).toHaveLength(1);
+    expect(dividerLabel).toHaveBeenCalledTimes(1);
+    expect(dividerLabel).toHaveBeenCalledWith({ activityId: kA, pageId: 1 }, true);
+  });
+
+  it("never re-announces a reply when the view changes", () => {
+    const replies: ChatTurn[] = [
+      { id: "a1", sender: "assistant", text: "reply on page one", activityId: kA, pageId: 1 },
+      { id: "u2", sender: "user", text: "two", activityId: kA, pageId: 2 },
+    ];
+    const at = { activityId: kA, pageId: 2 };
+    const { rerender } = render(<Chat chat={makeChat({ turns: replies })} view="activity" current={at} />);
+    const live = screen.getByTestId("chat-live");
+    expect(live).toHaveTextContent("Tutor said: reply on page one");
+    rerender(<Chat chat={makeChat({ turns: replies })} view="page" current={at} />);
+    expect(live).toHaveTextContent("Tutor said: reply on page one");
+  });
+
+  it("words the empty state for the view", () => {
+    const { rerender } = render(<Chat chat={makeChat()} view="activity" current={{ activityId: kA, pageId: 1 }} />);
+    expect(screen.getByTestId("chat-empty")).toHaveTextContent("Ask the tutor about this activity.");
+    rerender(<Chat chat={makeChat()} />);
+    expect(screen.getByTestId("chat-empty")).toHaveTextContent("Ask the tutor about this page.");
+  });
+
+  it("copies the visible turns with page headings from the header", async () => {
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(<Chat chat={makeChat({ turns })} view="activity" current={{ activityId: kA, pageId: 2 }}
+      dividerLabel={label} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("chat-copy")); });
+    expect(writeText).toHaveBeenCalledWith(
+      "#### Page 1\n\n**You:** one\n\n**Tutor:** reply one\n\n#### Page 2\n\n**You:** two");
+  });
+
+  it("copies page headings in the transcript", () => {
+    expect(buildChatTranscript(turns.slice(0, 3), "Wildfire", label, "activity")).toBe(
+      "### Tutor chat — Wildfire\n\n#### Page 1\n\n**You:** one\n\n**Tutor:** reply one\n\n" +
+      "#### Page 2\n\n**You:** two");
+  });
+});
+
+describe("textBoldSegments", () => {
+  it("bolds paired markers and keeps an unpaired one", () => {
+    expect(textBoldSegments("a **b** c")).toEqual([
+      { text: "a ", bold: false }, { text: "b", bold: true }, { text: " c", bold: false },
+    ]);
+    expect(textBoldSegments("a **b")).toEqual([{ text: "a **b", bold: false }]);
+    expect(textBoldSegments("**a** **b**").filter(seg => seg.bold)).toHaveLength(2);
+    expect(textBoldSegments("**a **b** c**")).toEqual([
+      { text: "a ", bold: true }, { text: "b", bold: false }, { text: " c", bold: true },
+    ]);
+  });
+
+  it("renders bold as strong and markup as literal text", () => {
+    const turns: ChatTurn[] = [
+      { id: "a1", sender: "assistant", text: "Look at **the wind** now" },
+      { id: "a2", sender: "assistant", text: "<b>x</b>" },
+    ];
+    render(<Chat chat={makeChat({ turns })} />);
+    const [first, second] = screen.getAllByTestId("chat-row-assistant");
+    expect(first.querySelector("strong")).toHaveTextContent("the wind");
+    expect(second.querySelector("b")).toBeNull();
+    expect(second).toHaveTextContent("<b>x</b>");
+  });
+
+  it("copies the markers as typed", () => {
+    expect(buildChatTranscript([{ id: "a1", sender: "assistant", text: "a **b**" }])).toBe("**Tutor:** a **b**");
+  });
+});
+
+describe("Chat replies, notices and intro", () => {
+  it("shows the error code in the error row", () => {
+    render(<Chat chat={makeChat({ status: "error", error: unavailableMessage("PROVIDER_ERROR") })} />);
+    expect(screen.getByTestId("chat-error")).toHaveTextContent("(Error code: PROVIDER_ERROR)");
+  });
+
+  it("lists a reply's highlights after it, and none without them", () => {
+    const turns: ChatTurn[] = [
+      { id: "a1", sender: "assistant", text: "Look here", highlights: [{ label: "Wind control" }, { label: "Graph" }] },
+      { id: "a2", sender: "assistant", text: "No pointers" },
+    ];
+    render(<Chat chat={makeChat({ turns })} />);
+    const lists = screen.getAllByTestId("chat-highlights");
+    expect(lists).toHaveLength(1);
+    expect(lists[0]).toHaveAttribute("aria-label", "Tutor points to");
+    expect(Array.from(lists[0].querySelectorAll("li")).map(li => li.textContent)).toEqual(["Wind control", "Graph"]);
+    expect(screen.getAllByTestId("chat-row-assistant")[0].nextElementSibling).toBe(lists[0]);
+  });
+
+  it("attributes a delivery notice and keeps it out of the live region", () => {
+    const turns: ChatTurn[] = [
+      { id: "a1", sender: "assistant", text: "Earlier reply" },
+      { id: "n1", sender: "system", text: "This conversation is closed." },
+    ];
+    render(<Chat chat={makeChat({ turns })} />);
+    expect(screen.getByTestId("chat-row-system")).toHaveTextContent("Delivery notice:This conversation is closed.");
+    expect(screen.getByTestId("chat-live")).toHaveTextContent("Tutor said: Earlier reply");
+    expect(buildChatTranscript(turns)).toBe("**Tutor:** Earlier reply\n\n**Delivery notice:** This conversation is closed.");
+  });
+
+  it("shows the intro in place of the empty state, without announcing or copying it", async () => {
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const turns: ChatTurn[] = [{ id: "u1", sender: "user", text: "hi" }];
+    const { rerender } = render(<Chat chat={makeChat()} intro="I can help with this activity." />);
+    expect(screen.getByTestId("chat-intro")).toHaveTextContent("I can help with this activity.");
+    expect(screen.queryByTestId("chat-empty")).not.toBeInTheDocument();
+    rerender(<Chat chat={makeChat({ turns })} intro="I can help with this activity." />);
+    expect(screen.getByTestId("chat-live")).not.toHaveTextContent("I can help");
+    await act(async () => { fireEvent.click(screen.getByTestId("chat-copy")); });
+    expect(writeText).toHaveBeenCalledWith("**You:** hi");
+  });
+});
+
+describe("Chat recovery row", () => {
+  const delivery = (state: DeliveryState): ChatDelivery => ({ id: "d1", messageId: "u1", state, code: "SOME_CODE" });
+  const offered = (state: DeliveryState): ChatConversationState =>
+    ({ status: "error", delivery: delivery(state), recoveryOffered: true });
+
+  it.each([
+    ["retryable", "Retry saved message", "retry"],
+    ["unknown", "Check for reply", "retry"],
+    ["failed", "Continue conversation", "continue"],
+    ["closed", "Start a new conversation", "new_session"],
+  ] as [DeliveryState, string, string][])("offers the %s action", async (state, buttonLabel, action) => {
+    let settle: () => void = () => undefined;
+    const recover = jest.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    render(<Chat chat={makeChat({ state: offered(state), recover })} />);
+    const row = screen.getByTestId("chat-recovery");
+    expect(row).toHaveAttribute("role", "status");
+    expect(row).toHaveTextContent("(Code: SOME_CODE)");
+    const button = screen.getByTestId("chat-recovery-action");
+    expect(button).toHaveTextContent(buttonLabel);
+    await act(async () => { fireEvent.click(button); });
+    expect(recover).toHaveBeenCalledWith(action);
+    expect(button).toBeDisabled();
+    await act(async () => { settle(); });
+    expect(button).not.toBeDisabled();
+  });
+
+  it("offers no button when the transport cannot recover", () => {
+    render(<Chat chat={makeChat({ state: offered("failed") })} />);
+    expect(screen.getByTestId("chat-recovery")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
+  });
+
+  it("offers no button for a blocked delivery", () => {
+    render(<Chat chat={makeChat({ state: offered("blocked"), recover: jest.fn() })} />);
+    expect(screen.getByTestId("chat-recovery")).toHaveTextContent("support required");
+    expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
+  });
+
+  it("shows no row unless recovery is offered", () => {
+    render(<Chat chat={makeChat({ state: { status: "generating", delivery: delivery("unknown"), recoveryOffered: false } })} />);
+    expect(screen.queryByTestId("chat-recovery")).not.toBeInTheDocument();
+  });
+
+  it("marks the composer unavailable without disabling it, keeps focus and refuses Enter", async () => {
+    const sendMessage = jest.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<Chat chat={makeChat({ sendMessage })} />);
+    const input = screen.getByTestId("chat-input");
+    input.focus();
+    fireEvent.change(input, { target: { value: "hello" } });
+    rerender(<Chat chat={makeChat({ sendMessage, state: offered("failed"), recover: jest.fn() })} />);
+    expect(input).toHaveAttribute("aria-disabled", "true");
+    expect(input).not.toBeDisabled();
+    expect(screen.getByTestId("chat-send")).toHaveAttribute("aria-disabled", "true");
+    expect(input).toHaveFocus();
+    await act(async () => { fireEvent.submit(screen.getByTestId("chat-composer")); });
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("returns focus to the composer when the row clears after an action here", async () => {
+    const recover = jest.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<Chat chat={makeChat({ state: offered("failed"), recover })} />);
+    const button = screen.getByTestId("chat-recovery-action");
+    button.focus();
+    await act(async () => { fireEvent.click(button); });
+    rerender(<Chat chat={makeChat({ recover })} />);
+    expect(screen.getByTestId("chat-input")).toHaveFocus();
+  });
+
+  it("leaves focus alone when the backend clears the row with no action taken", () => {
+    const { rerender } = render(
+      <><Chat chat={makeChat({ state: offered("unknown"), recover: jest.fn() })} /><button data-cy="elsewhere">x</button></>);
+    screen.getByTestId("elsewhere").focus();
+    rerender(<><Chat chat={makeChat({ recover: jest.fn() })} /><button data-cy="elsewhere">x</button></>);
+    expect(screen.getByTestId("elsewhere")).toHaveFocus();
   });
 });
