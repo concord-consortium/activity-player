@@ -34,14 +34,11 @@ describe("FakeAssistantTransport", () => {
     expect(state).toEqual({ status: "idle", recoveryOffered: false });
   });
 
-  it("replies only in a later task", async () => {
-    const sent = transport.sendUserMessage("hello");
+  it("resolves the send before the reply, which arrives in a later task", async () => {
+    await transport.sendUserMessage("hello");
     expect(texts()).toEqual(["user: hello"]);
     expect(state.status).toBe("generating");
-    await Promise.resolve();
-    expect(texts()).toEqual(["user: hello"]);
     jest.runAllTimers();
-    await sent;
     expect(texts()).toEqual(["user: hello", 'assistant: You said: "hello". What do you notice?']);
     expect(state).toEqual({ status: "idle", recoveryOffered: false });
   });
@@ -79,11 +76,9 @@ describe("FakeAssistantTransport", () => {
 
   it("retries a saved message with a recovered notice and a reply, in a later task", async () => {
     await send("/retryable");
-    const recovered = transport.recover("retry");
-    await Promise.resolve();
+    await transport.recover("retry");
     expect(turns).toHaveLength(2);
     jest.runAllTimers();
-    await recovered;
     expect(texts().slice(2)).toEqual([
       `system: ${noticeText("retryable", "recovered")}`,
       "assistant: Here is the reply to your saved message.",

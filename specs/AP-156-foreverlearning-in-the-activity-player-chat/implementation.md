@@ -386,13 +386,13 @@ New `Chat` props: `intro?: string`, `view?: ChatView`, `views?: ChatView[]`, `on
 - **Dividers:** none in `"page"` view, as today. In `"activity"` and `"sequence"` view, while mapping visible turns, a turn whose `pageId` is defined and whose `activityId` or `pageId` differs from the previous visible turn's (or is the first) is preceded by `<h3 className="chat-page-divider" data-cy="chat-page-divider">{dividerLabel(turn, view === "sequence" && (first || turn.activityId !== previous.activityId))}</h3>`.
 - **View control:** in the header actions, `<div role="group" aria-label="Show messages from" data-cy="chat-view-control">` with one `<button aria-pressed={v === view}>` per entry of `views`, labeled "This page", "This activity" and "Whole sequence".
 - **Reply text:** an assistant bubble renders `userText` through `textBoldSegments(text)`, which splits on paired `**` markers into `{text, bold}` segments; bold segments render as `<strong>`, the rest as text, and an unpaired `**` stays as typed. React text nodes only, never `dangerouslySetInnerHTML`; newlines already survive (`chat.scss` `pre-wrap`). The copied transcript keeps the markers as typed.
-- **Highlights:** after an assistant bubble with `highlights`, `<ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">` with one `<li>` per label; plain text.
+- **Highlights:** after an assistant bubble with `highlights`, a visually hidden "Tutor points to:" and `<ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">` with one `<li>` per label; plain text. The live region reads the reply followed by "Tutor points to:" and the labels.
 - **System turns:** `className="chat-row system"`, visually hidden prefix "Delivery notice:", excluded from `lastAssistantText` (the live region) and copied as `**Delivery notice:**`.
 - **Intro:** `<div className="chat-intro" data-cy="chat-intro">{intro}</div>` at the top of the message list; when there is an intro the empty-state text is not shown. Not in the live region or the copy.
-- **Recovery row:** when `state.recoveryOffered && state.delivery`:
+- **Recovery row:** inside an always-mounted `<div role="status" data-cy="chat-recovery-status">` (a live region inserted together with its text is not reliably announced), when `state.recoveryOffered && state.delivery`:
 
 ```tsx
-<div className="chat-recovery" role="status" data-cy="chat-recovery">
+<div className="chat-recovery" data-cy="chat-recovery">
   <p>{deliveryMessage(delivery.state)} <span className="chat-recovery-code">(Code: {delivery.code})</span></p>
   {label && action && recover &&
     <button type="button" disabled={recovering} data-cy="chat-recovery-action"
@@ -584,12 +584,10 @@ Tests (`transport-firestore.test.ts`, feeding snapshots through the existing moc
 // An assistant with no backend, for `?chatDebug=fake`: canned replies, highlights, error codes
 // and every delivery state, driven by the message text so tests can reach each one, through the
 // same ChatTurn and ChatConversationState shapes the live transport emits.
-import { ChatConversationState, ChatTransport, ChatTurn } from "./transport";
-import { ChatDelivery, DeliveryState, noticeText, recoveryAction, RecoveryAction } from "./chat-contract";
-
-// Every reply and state change after a send or recovery arrives in a later task, as a real
-// backend's would.
-const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
+import {
+  ChatDelivery, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
+} from "./chat-contract";
 
 const kFakeCodes: Record<DeliveryState, string> = {
   retryable: "HTTP_429", unknown: "DELIVERY_UNCONFIRMED", failed: "FAKE_TURN_FAILED",
@@ -598,7 +596,7 @@ const kFakeCodes: Record<DeliveryState, string> = {
 
 export class FakeAssistantTransport implements ChatTransport {
   private turns: ChatTurn[] = [];
-  private state: ChatConversationState = { status: "idle", recoveryOffered: false };
+  private state: ChatConversationState = kIdleState;
   private seq = 0;
   private onTurns?: (turns: ChatTurn[]) => void;
   private onState?: (state: ChatConversationState) => void;
@@ -609,46 +607,58 @@ export class FakeAssistantTransport implements ChatTransport {
     return () => { this.onTurns = undefined; this.onState = undefined; };
   }
 
-  // The fake does not take interactive logs.
   setLogForwarding() { /* no logs */ }
 
+  // Resolves once the message is recorded; the reply follows in a later task, as a real backend's would.
   async sendUserMessage(text: string) {
-    if (this.state.recoveryOffered) throw new Error("Resolve the saved message before sending another one.");
+    if (this.state.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
     const userId = this.push({ sender: "user", text });
     this.setState({ status: "generating", recoveryOffered: false });
-    await nextTask();
+    setTimeout(() => this.reply(text, userId), 0);
+  }
+
+  // Resolves once the action is accepted; its outcome follows in a later task.
+  async recover(action: RecoveryAction) {
+    const delivery = this.state.delivery;
+    if (!delivery || recoveryAction(delivery.state) !== action) {
+      throw new Error(kRecoveryUnavailable);
+    }
+    setTimeout(() => this.recovered(action, delivery.state), 0);
+  }
+
+  private reply(text: string, userId: string) {
     const command = text.trim().toLowerCase();
     const failure = (["retryable", "unknown", "failed", "blocked", "closed"] as DeliveryState[])
       .find(s => command === `/${s}`);
     if (failure) {
       this.push({ sender: "system", text: noticeText(failure, undefined) });
-      const delivery: ChatDelivery = { id: `fake-delivery-${this.seq++}`, messageId: userId, state: failure, code: kFakeCodes[failure] };
+      const delivery: ChatDelivery = {
+        id: `fake-delivery-${this.seq++}`, messageId: userId, state: failure, code: kFakeCodes[failure],
+      };
       this.setState({ status: failure === "closed" ? "idle" : "error", delivery, recoveryOffered: true });
     } else if (command === "/error") {
       this.setState({ status: "error", errorCode: "FAKE_ERROR", recoveryOffered: false });
     } else {
+      const highlight = command === "/highlight";
       this.push({
         sender: "assistant",
-        text: command === "/highlight" ? "Look at the wind controls and the terrain map." : `You said: "${text}". What do you notice?`,
-        ...(command === "/highlight" ? { highlights: [{ label: "Wind speed" }, { label: "Terrain map" }] } : {}),
+        text: highlight ? "Look at the wind controls and the terrain map." : `You said: "${text}". What do you notice?`,
+        ...(highlight ? { highlights: [{ label: "Wind speed" }, { label: "Terrain map" }] } : {}),
       });
-      this.setState({ status: "idle", recoveryOffered: false });
+      this.setState(kIdleState);
     }
   }
 
-  async recover(action: RecoveryAction) {
-    const delivery = this.state.delivery;
-    if (!delivery || recoveryAction(delivery.state) !== action) throw new Error("This recovery action is no longer available.");
-    await nextTask();
+  private recovered(action: RecoveryAction, state: DeliveryState) {
     if (action === "retry") {
-      this.push({ sender: "system", text: noticeText(delivery.state, "recovered") });
+      this.push({ sender: "system", text: noticeText(state, "recovered") });
       this.push({ sender: "assistant", text: "Here is the reply to your saved message." });
     } else if (action === "continue") {
-      this.push({ sender: "system", text: noticeText(delivery.state, "continued") });
+      this.push({ sender: "system", text: noticeText(state, "continued") });
     } else {
       this.push({ sender: "system", text: noticeText("new_session", undefined) });
     }
-    this.setState({ status: "idle", recoveryOffered: false });
+    this.setState(kIdleState);
   }
 
   private push(turn: Omit<ChatTurn, "id">): string {
@@ -664,7 +674,7 @@ export class FakeAssistantTransport implements ChatTransport {
 }
 ```
 
-Unit tests (jest fake timers): a send or `recover` adds no reply or state change before the next task, and the reply arrives after `jest.runAllTimers()`; each command's turns and state; `recover` per action, including refusing a stale or mismatched action; a send refused while offered.
+Unit tests (jest fake timers): a send or `recover` resolves with no reply or outcome yet, and the reply arrives after `jest.runAllTimers()`; each command's turns and state; `recover` per action, including refusing a stale or mismatched action; a send refused while offered.
 
 Cypress (`chat.test.ts`, a new `describe("fake assistant")` with `?activity=sample-activity-1&chat=true&chatDebug=fake`):
 - a plain message gets the canned reply.

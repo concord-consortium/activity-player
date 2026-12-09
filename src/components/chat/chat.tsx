@@ -18,8 +18,7 @@ interface IProps {
   // Optional close/collapse affordance rendered in the header (wired by the wrapper).
   onClose?: () => void;
   closeLabel?: string;
-  // Optional scope line ("<Activity>, Page N: <title>") prepended as a heading to the copied
-  // transcript so a pasted conversation is self-describing. Purely for the copy output.
+  // Heading prepended to the copied transcript, naming what the visible conversation covers.
   transcriptTitle?: string;
   // Assistant-provided text shown at the top of the conversation.
   intro?: string;
@@ -198,6 +197,13 @@ const DebugTurn: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
   );
 };
 
+const kPointsTo = "Tutor points to:";
+
+// A reply as the live region reads it, with the labels it points to.
+const announcement = (turn: ChatTurn) => turn.highlights
+  ? `Tutor said: ${turn.text} ${kPointsTo} ${turn.highlights.map(h => h.label).join(", ")}`
+  : `Tutor said: ${turn.text}`;
+
 const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
   const attribution = turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;
   return (
@@ -211,9 +217,12 @@ const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
         </div>
       </div>
       {turn.sender === "assistant" && turn.highlights &&
-        <ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">
-          {turn.highlights.map((h, i) => <li key={i}>{h.label}</li>)}
-        </ul>}
+        <>
+          <span className="visually-hidden">{kPointsTo}</span>
+          <ul className="chat-highlights" aria-label="Tutor points to" data-cy="chat-highlights">
+            {turn.highlights.map((h, i) => <li key={i}>{h.label}</li>)}
+          </ul>
+        </>}
     </>
   );
 };
@@ -229,7 +238,7 @@ interface IRecoveryRowProps {
 const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, recovering, onRecover }) => {
   const label = recoveryButtonLabel(state);
   return (
-    <div className="chat-recovery" role="status" data-cy="chat-recovery">
+    <div className="chat-recovery" data-cy="chat-recovery">
       <p>{deliveryMessage(state)} <span className="chat-recovery-code">(Code: {code})</span></p>
       {label && onRecover &&
         <button type="button" disabled={recovering} onClick={onRecover} data-cy="chat-recovery-action">
@@ -332,7 +341,7 @@ export const Chat: React.FC<IProps> = (props) => {
   const lastAssistantText = useMemo(() => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
       const turn = allTurns[i];
-      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet) return turn.text;
+      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet) return announcement(turn);
     }
     return "";
   }, [allTurns]);
@@ -425,14 +434,17 @@ export const Chat: React.FC<IProps> = (props) => {
 
       {/* single polite live region announcing the completed assistant reply */}
       <div className="visually-hidden" aria-live="polite" data-cy="chat-live">
-        {!pending && lastAssistantText ? `Tutor said: ${lastAssistantText}` : ""}
+        {!pending ? lastAssistantText : ""}
       </div>
 
       {error && <div className="chat-error" role="alert" data-cy="chat-error">{error}</div>}
 
-      {recoveryOffered && state.delivery &&
-        <RecoveryRow state={state.delivery.state} code={state.delivery.code} recovering={recovering}
-          onRecover={recover ? runRecovery : undefined} />}
+      {/* always mounted, so a row appearing inside it is announced */}
+      <div role="status" data-cy="chat-recovery-status">
+        {recoveryOffered && state.delivery &&
+          <RecoveryRow state={state.delivery.state} code={state.delivery.code} recovering={recovering}
+            onRecover={recover ? runRecovery : undefined} />}
+      </div>
 
       <form className="chat-composer" onSubmit={onSubmit} data-cy="chat-composer">
         <label htmlFor={inputId} className="visually-hidden">Message the tutor</label>

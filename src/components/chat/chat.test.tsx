@@ -349,8 +349,17 @@ describe("Chat replies, notices and intro", () => {
     const lists = screen.getAllByTestId("chat-highlights");
     expect(lists).toHaveLength(1);
     expect(lists[0]).toHaveAttribute("aria-label", "Tutor points to");
+    expect(lists[0].previousElementSibling).toHaveTextContent("Tutor points to:");
     expect(Array.from(lists[0].querySelectorAll("li")).map(li => li.textContent)).toEqual(["Wind control", "Graph"]);
-    expect(screen.getAllByTestId("chat-row-assistant")[0].nextElementSibling).toBe(lists[0]);
+    expect(screen.getAllByTestId("chat-row-assistant")[0].nextElementSibling?.nextElementSibling).toBe(lists[0]);
+  });
+
+  it("announces a reply with the labels it points to", () => {
+    const turns: ChatTurn[] = [
+      { id: "a1", sender: "assistant", text: "Look here", highlights: [{ label: "Wind control" }, { label: "Graph" }] },
+    ];
+    render(<Chat chat={makeChat({ turns })} />);
+    expect(screen.getByTestId("chat-live")).toHaveTextContent("Tutor said: Look here Tutor points to: Wind control, Graph");
   });
 
   it("attributes a delivery notice and keeps it out of the live region", () => {
@@ -393,7 +402,7 @@ describe("Chat recovery row", () => {
     const recover = jest.fn(() => new Promise<void>(resolve => { settle = resolve; }));
     render(<Chat chat={makeChat({ state: offered(state), recover })} />);
     const row = screen.getByTestId("chat-recovery");
-    expect(row).toHaveAttribute("role", "status");
+    expect(row.parentElement).toBe(screen.getByTestId("chat-recovery-status"));
     expect(row).toHaveTextContent("(Code: SOME_CODE)");
     const button = screen.getByTestId("chat-recovery-action");
     expect(button).toHaveTextContent(buttonLabel);
@@ -416,9 +425,12 @@ describe("Chat recovery row", () => {
     expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
   });
 
-  it("shows no row unless recovery is offered", () => {
+  it("shows no row unless recovery is offered, inside a status region mounted before it", () => {
     render(<Chat chat={makeChat({ state: { status: "generating", delivery: delivery("unknown"), recoveryOffered: false } })} />);
     expect(screen.queryByTestId("chat-recovery")).not.toBeInTheDocument();
+    const region = screen.getByTestId("chat-recovery-status");
+    expect(region).toHaveAttribute("role", "status");
+    expect(region).toBeEmptyDOMElement();
   });
 
   it("marks the composer unavailable without disabling it, keeps focus and refuses Enter", async () => {

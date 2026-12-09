@@ -6,10 +6,6 @@ import {
   ChatDelivery, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 
-// Every reply and state change after a send or recovery arrives in a later task, as a real
-// backend's would.
-const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-
 const kFakeCodes: Record<DeliveryState, string> = {
   retryable: "HTTP_429", unknown: "DELIVERY_UNCONFIRMED", failed: "FAKE_TURN_FAILED",
   blocked: "FAKE_IDEMPOTENCY_CONFLICT", closed: "FAKE_SESSION_ENDED",
@@ -30,11 +26,24 @@ export class FakeAssistantTransport implements ChatTransport {
 
   setLogForwarding() { /* no logs */ }
 
+  // Resolves once the message is recorded; the reply follows in a later task, as a real backend's would.
   async sendUserMessage(text: string) {
     if (this.state.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
     const userId = this.push({ sender: "user", text });
     this.setState({ status: "generating", recoveryOffered: false });
-    await nextTask();
+    setTimeout(() => this.reply(text, userId), 0);
+  }
+
+  // Resolves once the action is accepted; its outcome follows in a later task.
+  async recover(action: RecoveryAction) {
+    const delivery = this.state.delivery;
+    if (!delivery || recoveryAction(delivery.state) !== action) {
+      throw new Error(kRecoveryUnavailable);
+    }
+    setTimeout(() => this.recovered(action, delivery.state), 0);
+  }
+
+  private reply(text: string, userId: string) {
     const command = text.trim().toLowerCase();
     const failure = (["retryable", "unknown", "failed", "blocked", "closed"] as DeliveryState[])
       .find(s => command === `/${s}`);
@@ -57,17 +66,12 @@ export class FakeAssistantTransport implements ChatTransport {
     }
   }
 
-  async recover(action: RecoveryAction) {
-    const delivery = this.state.delivery;
-    if (!delivery || recoveryAction(delivery.state) !== action) {
-      throw new Error(kRecoveryUnavailable);
-    }
-    await nextTask();
+  private recovered(action: RecoveryAction, state: DeliveryState) {
     if (action === "retry") {
-      this.push({ sender: "system", text: noticeText(delivery.state, "recovered") });
+      this.push({ sender: "system", text: noticeText(state, "recovered") });
       this.push({ sender: "assistant", text: "Here is the reply to your saved message." });
     } else if (action === "continue") {
-      this.push({ sender: "system", text: noticeText(delivery.state, "continued") });
+      this.push({ sender: "system", text: noticeText(state, "continued") });
     } else {
       this.push({ sender: "system", text: noticeText("new_session", undefined) });
     }
