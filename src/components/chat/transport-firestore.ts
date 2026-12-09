@@ -57,6 +57,9 @@ interface ReplyReceipts {
 }
 
 const receiptKey = (replyId: string, status: ReceiptStatus) => `${replyId}:${status}`;
+// A reply's final receipt is written at one fixed id, so only the first tab to decide records it: the
+// rules refuse any later write to that id as an update, and that refusal means it is already recorded.
+export const finalReceiptId = (replyId: string) => `${replyId}-final`;
 const splitReceiptKey = (key: string) => {
   const at = key.lastIndexOf(":");
   return [key.slice(0, at), key.slice(at + 1)];
@@ -399,7 +402,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const live = this.opts.getLive();
     const visit = this.replyVisit(reply.data, byId)
       ?? { pageVisitId: live.pageVisitId, activityId: this.opts.activityId, pageId: live.pageId };
-    this.messagesRef().add({
+    const receipt = {
       kind: "receipt",
       createdAt: chatServerTimestamp(),
       sourceMessageId: reply.id,
@@ -410,7 +413,12 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       activityId: visit.activityId ?? this.opts.activityId,
       pageId: visit.pageId ?? live.pageId,
       ...this.opts.ownerFields,
-    }).catch((e: Error) => {
+    };
+    const write = status === "reserved"
+      ? this.messagesRef().add(receipt)
+      : this.messagesRef().doc(finalReceiptId(reply.id)).set(receipt);
+    write.catch((e: { code?: string, message?: string }) => {
+      if (status !== "reserved" && e?.code === "permission-denied") return;
       console.warn(`[chat] ${status} receipt failed:`, e?.message);
       if (status !== "reserved") return;
       this.clearReserveTimer(reply.id);

@@ -1,5 +1,6 @@
 import {
   FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs, kVisitEndSettleMs,
+  finalReceiptId,
 } from "./transport-firestore";
 import { holdVisitLock } from "./visit-locks";
 import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
@@ -11,6 +12,9 @@ import { ChatOwnerFields } from "./chat-eligibility";
 const messageAdds: any[] = [];
 // The paths the ref helpers were called with, so a test can assert which conversation is read.
 const refPaths: ChatPath[] = [];
+// The ids of docs written with `doc(id).set`; a second write to one is refused, as the rules refuse
+// every client update to a message.
+const messageSetIds: string[] = [];
 // Returns true for a doc whose `add` should reject, as a rules rejection would.
 let rejectAdd: ((doc: any) => boolean) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
@@ -39,10 +43,21 @@ jest.mock("../../firebase-db", () => {
   return {
     getChatMessagesRef: (path: ChatPath) => {
       refPaths.push(path);
-      return { ...query, add: async (doc: any) => {
-        if (rejectAdd?.(doc)) throw new Error("permission-denied");
-        messageAdds.push(doc);
-      } };
+      const denied = () => Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" });
+      return {
+        ...query,
+        add: async (doc: any) => {
+          if (rejectAdd?.(doc)) throw denied();
+          messageAdds.push(doc);
+        },
+        doc: (id: string) => ({
+          set: async (doc: any) => {
+            if (rejectAdd?.(doc) || messageSetIds.includes(id)) throw denied();
+            messageSetIds.push(id);
+            messageAdds.push(doc);
+          },
+        }),
+      };
     },
     getChatParentRef: (path: ChatPath) => {
       refPaths.push(path);
@@ -116,6 +131,7 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 describe("FirestoreTransport", () => {
   beforeEach(() => {
     messageAdds.length = 0;
+    messageSetIds.length = 0;
     rejectAdd = undefined;
     refPaths.length = 0;
     live = { pageId: 2000, pageVisitId: "visit-1", hints: kHints };
@@ -903,6 +919,32 @@ describe("FirestoreTransport", () => {
       expect(lastStatus()).toBe("idle");
       transport.dispose();
       expect(receipts()).toHaveLength(0);
+      warn.mockRestore();
+    });
+
+    it("writes a reply's final receipt at its fixed id and its reservation at a new one", async () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await flush();
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+      expect(messageSetIds).toEqual([finalReceiptId("a1")]);
+      transport.dispose();
+    });
+
+    it("takes a refused final receipt as already recorded by another tab", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push(finalReceiptId("a1"));
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      expect(warn).not.toHaveBeenCalled();
+      transport.dispose();
       warn.mockRestore();
     });
 
