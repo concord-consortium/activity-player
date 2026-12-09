@@ -58,8 +58,9 @@ interface ReplyReceipts {
 
 const receiptKey = (replyId: string, status: ReceiptStatus) => `${replyId}:${status}`;
 // A reply's final receipt is written at one fixed id, so only the first tab to decide records it: the
-// rules refuse any later write to that id as an update, and that refusal means it is already recorded.
-export const finalReceiptId = (replyId: string) => `${replyId}-final`;
+// rules refuse any later write to that id as an update. A refusal is reported only when no final receipt
+// for the reply arrives soon after, since then something else refused it.
+const finalReceiptId = (replyId: string) => `${replyId}-final`;
 const splitReceiptKey = (key: string) => {
   const at = key.lastIndexOf(":");
   return [key.slice(0, at), key.slice(at + 1)];
@@ -418,7 +419,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       ? this.messagesRef().add(receipt)
       : this.messagesRef().doc(finalReceiptId(reply.id)).set(receipt);
     write.catch((e: { code?: string, message?: string }) => {
-      if (status !== "reserved" && e?.code === "permission-denied") return;
+      if (status !== "reserved" && e?.code === "permission-denied") {
+        this.warnUnlessRecorded(reply.id, status, e.message);
+        return;
+      }
       console.warn(`[chat] ${status} receipt failed:`, e?.message);
       if (status !== "reserved") return;
       this.clearReserveTimer(reply.id);
@@ -426,6 +430,15 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       this.reserveFailed.add(reply.id);
       if (!this.disposed && this.onTurns) this.update();
     });
+  }
+
+  private warnUnlessRecorded(replyId: string, status: ReceiptStatus, message?: string) {
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      if (this.docs.some(doc => doc.id === finalReceiptId(replyId))) return;
+      console.warn(`[chat] ${status} receipt failed:`, message);
+    }, kVisitEndSettleMs);
+    this.retryTimers.add(timer);
   }
 
   // Writes a receipt for a reply bound to another page visit at once when the visit was this tab's,

@@ -1,6 +1,5 @@
 import {
   FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs, kVisitEndSettleMs,
-  finalReceiptId,
 } from "./transport-firestore";
 import { holdVisitLock } from "./visit-locks";
 import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
@@ -930,22 +929,46 @@ describe("FirestoreTransport", () => {
       emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
       await flush();
       expect(statuses()).toEqual(["reserved", "rendered"]);
-      expect(messageSetIds).toEqual([finalReceiptId("a1")]);
+      expect(messageSetIds).toEqual(["a1-final"]);
       transport.dispose();
     });
 
-    it("takes a refused final receipt as already recorded by another tab", async () => {
+    it("takes a refused final receipt as already recorded when another tab's final arrives", async () => {
+      jest.useFakeTimers();
       const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
-      messageSetIds.push(finalReceiptId("a1"));
+      messageSetIds.push("a1-final");
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
       await settle();
+      await settle();
       expect(receipts()).toHaveLength(0);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("a1-final", "unknown")]);
+      jest.advanceTimersByTime(kVisitEndSettleMs);
       expect(warn).not.toHaveBeenCalled();
       transport.dispose();
       warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("reports a refused final receipt when no final for the reply arrives", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "receipt" && doc.status === "unknown";
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await settle();
+      await settle();
+      expect(statuses()).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      expect(warn).toHaveBeenCalledWith("[chat] unknown receipt failed:", "Missing or insufficient permissions.");
+      transport.dispose();
+      warn.mockRestore();
+      jest.useRealTimers();
     });
 
     describe("with another tab on the conversation", () => {
