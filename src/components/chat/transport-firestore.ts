@@ -86,14 +86,11 @@ export const kVisitEndSettleMs = 2000;
 export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private unsubMessages?: () => void;
   private unsubParent?: () => void;
-  // Combined status inputs: the authoritative parent `status`, plus an optimistic check on the RAW
-  // doc stream (the student's last `user` doc not yet answered by a reply or resolved notice). Using
-  // the raw stream, not the filtered render list, means a `userText:null` reply clears "awaiting" even
-  // though it renders nothing, so the typing indicator can't spin forever.
   private parentStatus: ChatStatus = "idle";
   private parentErrorCode?: string;
   private delivery?: ChatDelivery;
   private recoveryOffered = false;
+  // The student's last `user` doc is not yet answered by a reply or resolved notice.
   private awaitingReply = false;
   private onState?: (state: ChatConversationState) => void;
   private onTurns?: (turns: ChatTurn[]) => void;
@@ -128,16 +125,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
 
+  private docsById() {
+    return new Map(this.docs.map(doc => [doc.id, doc.data]));
+  }
+
   private emitStatus() {
-    // The typing indicator means "the tutor is preparing a reply to the student's message", driven by
-    // an outstanding user turn or a held reply to one, NOT by the parent `status` field on its own,
-    // which also reads "generating" while the backend silently processes forwarded logs. `error`
-    // stays authoritative.
-    //
-    // A failed read and a timed-out wait are both surfaced as `error` rather than left as a healthy
-    // -looking idle/generating: a chat that will never render anything, and a wait that will never
-    // end, are both tutor failures from the student's point of view. A delivery takes over from the
-    // timeout once the turn is no longer in progress: the recovery row explains it instead.
+    // Typing follows the student's unanswered message or a held reply to it, not the parent's
+    // `generating` (log turns set it too). Read failures are always errors; a timed-out wait is one
+    // unless a delivery's recovery row explains it.
     const delivery = this.delivery;
     const inProgress = this.parentStatus === "generating" && !this.replyTimedOut;
     const recoveryOffered = !!delivery && !inProgress;
@@ -250,7 +245,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // Maps the messages snapshot to turns and the wait, and decides each held reply's receipts.
   private update() {
     const docs = this.docs;
-    const byId = new Map(docs.map(doc => [doc.id, doc.data]));
+    const byId = this.docsById();
     const receipts = this.readReceipts(docs);
     const live = this.opts.getLive();
     this.ownVisits.add(live.pageVisitId);
@@ -459,7 +454,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       return;
     }
     if (this.disposed || this.readReceipts(this.docs).get(reply.id)?.final) return;
-    this.writeReceipt(reply, status, new Map(this.docs.map(doc => [doc.id, doc.data])));
+    this.writeReceipt(reply, status, this.docsById());
   }
 
   private watchVisit(pageVisitId: string) {
@@ -487,7 +482,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const reply = this.docs.find(doc => doc.id === id);
     const found = this.readReceipts(this.docs).get(id);
     if (!reply || found?.final || found?.mayPresent !== undefined) return;
-    this.writeReceipt(reply, "unavailable", new Map(this.docs.map(doc => [doc.id, doc.data])));
+    this.writeReceipt(reply, "unavailable", this.docsById());
     if (this.onTurns) this.update();
   }
 
@@ -656,7 +651,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     // Best effort: a reservation still waiting on its outcome was never shown here. A refused one
     // needs no further receipt.
     if (!this.disposed) {
-      const byId = new Map(this.docs.map(doc => [doc.id, doc.data]));
+      const byId = this.docsById();
       const receipts = this.readReceipts(this.docs);
       this.docs.forEach(doc => {
         const found = receipts.get(doc.id);

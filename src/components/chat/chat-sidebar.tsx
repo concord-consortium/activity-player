@@ -100,7 +100,6 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const [open, setOpen] = useState(false);
   const launcherRef = useRef<HTMLButtonElement>(null);
 
-  // A new page visit id each time the student enters a page.
   const visit = useRef<{ pageId: number; id: string }>();
   if (visit.current?.pageId !== page.id) visit.current = { pageId: page.id, id: newPageVisitId() };
   // The latest page, visit, hints and open state, read by the transport when it writes.

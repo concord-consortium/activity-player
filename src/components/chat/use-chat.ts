@@ -23,7 +23,6 @@ export interface UseChatResult {
 
 export interface UseChatOptions {
   transport: ChatTransport;
-  // The panel title, e.g. "Ask the Tutor".
   header: string;
 }
 
