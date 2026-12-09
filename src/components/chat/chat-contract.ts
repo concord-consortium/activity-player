@@ -1,6 +1,6 @@
-// Client side of the chat Firestore contract shared with report-service: the delivery states and
-// recovery actions, the student-facing wording for them, and the readers that validate backend-written
-// fields with constrained values.
+// Client side of the chat Firestore contract shared with report-service (docs/chat-firestore-contract.md):
+// the delivery states and recovery actions, the student-facing wording for them, and the readers that
+// validate backend-written fields with constrained values.
 import { v4 as uuidv4 } from "uuid";
 
 export type DeliveryState = "retryable" | "unknown" | "blocked" | "failed" | "closed";

@@ -1,0 +1,258 @@
+# Chat Firestore contract
+
+The documents the Activity Player chat panel and report-service's chat functions exchange in Firestore, and who writes each field. report-service implements the backend side (REPORT-213, REPORT-214), and later work extends it by addition. "AP" means the Activity Player client; "backend" means report-service's chat functions (Admin SDK). The rules referred to are report-service's `firestore.rules`.
+
+### C1. Paths
+
+All paths are under `sources/{source}`, where `{source}` is AP's `database.sourceKey`, the same value answers docs use (for learners the host of the offering's launch URL, `portal-api.ts:413`; for anonymous runs AP's canonical hostname, `portal-api.ts:480`).
+
+| Conversation | Parent doc | Messages |
+|---|---|---|
+| Learner (new, both providers) | `sources/{source}/chats/{uid}/offerings/{offeringId}` | `.../offerings/{offeringId}/messages/{messageId}` |
+| Anonymous (unchanged) | `sources/{source}/chats/{runKey}/activities/{activityId}/pages/{pageId}` | `.../pages/{pageId}/messages/{messageId}` |
+| Learner (old, read by no new code) | `sources/{source}/chats/{learnerKey}/activities/{activityId}/pages/{pageId}` | kept for older AP builds until a later cleanup |
+
+- `{uid}`: the signed-in Firebase user's uid (`request.auth.uid`), which rigse issues as `MD5(portal-qualified user URL)`.
+- `{offeringId}`: the portal offering id as a decimal string, the same value AP writes as `resource_link_id` (`portalData.resourceLinkId`, `portal-api.ts:428`); the rules compare it with `string(request.auth.token.offering_id)`.
+- `{activityId}`, `{pageId}` (anonymous path only): the activity's and page's `id`s from the activity JSON, as decimal strings. An activity without an `id` never uses a live path; AP gives it the dry run.
+- `{runKey}`: the anonymous run key.
+
+A learner has one conversation per offering. It spans every activity in the offering (a sequence offering covers all of its activities) and has one parent, `status`, `delivery` and cursor. Provider state follows REPORT-213: OpenAI's is per conversation, and the ForeverLearning session is per student per class, shared by the class's offerings (C3). Every `user`, `log`, `recovery` and `receipt` doc carries integer `activityId` and `pageId` fields saying where the student was and the `pageVisitId` of that visit, and the backend copies `activityId` and `pageId` onto the `assistant` and `delivery` docs it writes; the path says nothing about activity or page. What the provider remembers of the conversation is the backend's and the provider's business; how much of it AP shows is a display setting (C9 `view`).
+
+### C2. Owner fields
+
+| Field | Type | On | Written by |
+|---|---|---|---|
+| `platform_id` | string | learner docs | AP on its docs; backend copies onto parent, assistant and delivery docs |
+| `platform_user_id` | string | learner docs | same |
+| `context_id` | string (class hash) | learner docs | same |
+| `resource_link_id` | string (offering id) | learner docs | same |
+| `run_key` | string (more than 10 characters) | anonymous docs | AP on its docs; backend copies onto parent and assistant docs |
+
+A doc never carries both `run_key` and `platform_id`. Every doc in a learner messages collection carries `platform_id` and `platform_user_id`, so AP's query (C8) sees every kind.
+
+### C3. Parent document
+
+Created and written only by the backend; AP only reads it.
+
+| Field | Type | Meaning |
+|---|---|---|
+| owner fields (C2) | | copied from the first message |
+| `status` | `"idle"` \| `"generating"` \| `"error"` | the conversation's state; `generating` while a turn is being answered |
+| `errorCode` | string (C6) | why the last turn failed; meaningful only with `status:"error"`; deleted when the status settles to `idle` |
+| `error` | string | diagnostic message for logs and support; not shown to students |
+| `delivery` | map, absent when there is nothing to recover | the current ForeverLearning delivery record, below |
+| other fields | any | the backend's lock and cursor; AP ignores them. Provider state (model conversation ids, provider session and trace ids, turn numbers) never goes on the parent or a message, since the student can read them. It lives in REPORT-213's server-only docs: OpenAI's in the conversation's session doc (`{parentPath}/server/session`), and the ForeverLearning session, one per student per class and shared by the class's offerings, in the learner class doc (`sources/{source}/chats/{uid}/classes/{context_id}`) |
+
+`delivery` map (ForeverLearning only; OpenAI turns never write it):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string, at most 80 characters | server-issued recovery id; changes with every new outcome, so a delayed or repeated click is stale |
+| `messageId` | string | id of the source `user` doc whose delivery this describes, or of the source `interactive` doc (REPORT-216) for an interactive's turn answered in the chat |
+| `state` | `"retryable"` \| `"unknown"` \| `"blocked"` \| `"failed"` \| `"closed"` | C5 |
+| `code` | string (C6) | the delivery code shown in the recovery row |
+| `requestId` | string, optional | the provider request id, for support |
+
+AP treats a `delivery` value missing any of `id`, `messageId`, `state` (from the list) or `code` as absent.
+
+The parent's `delivery` map is request recovery: whether the backend's request to the provider reached it and what to do if it didn't. It is unrelated to ForeverLearning's delivery receipts, which report whether a reply was shown (`kind:"receipt"`, C4 and C11).
+
+### C4. Message documents
+
+Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
+
+**`kind: "user"`**: a typed message. Written by AP.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"user"` | |
+| `text` | string | trimmed, non-empty |
+| `createdAt` | server timestamp | |
+| `activityId` | number | the current activity's `id` (on the anonymous path it also equals the path's `{activityId}`) |
+| `pageId` | number | the current page's `id` |
+| `pageVisitId` | string, 1 to 64 characters | the current page visit: a uuid AP mints each time the student enters a page |
+| `activityUrl` | string | `getResourceUrl()`; host-only use on the server; required on learner docs |
+| `sequenceTitle`, `activityTitle` | string, optional | display-only orientation hints; the other `OrientationHints` fields (`pageNumber`, `pageCount`) are never written |
+| `activityIndex`, `activityCount` | number, optional | the activity's place in a sequence |
+| owner fields | | C2; learners also `resource_link_id` |
+
+**`kind: "log"`**: a forwarded interactive log. Written by AP.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"log"` | |
+| `createdAt` | server timestamp | |
+| `activityId` | number | activity of the interactive that emitted the log |
+| `pageId` | number | page of the interactive that emitted the log |
+| `pageVisitId` | string, 1 to 64 characters | the page visit of the interactive that emitted the log |
+| `activityUrl` | string | `getResourceUrl()`, the same value as on `user` docs; required on learner docs. The backend routes a conversation whose first units are logs by this host plus the doc's `activityId` |
+| `interactive_id`, `interactive_url`, `action` | string | from the interactive's log |
+| `value`, `data` | any, optional | from the interactive's log |
+| owner fields | | C2; learners also `resource_link_id` |
+
+**`kind: "recovery"`**: a recovery control, learner paths only. Written by AP; never reaches the model.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"recovery"` | |
+| `createdAt` | server timestamp | |
+| `action` | `"retry"` \| `"continue"` \| `"new_session"` | must match C5 for the current state |
+| `recoveryId` | string, at most 80 characters | the parent's current `delivery.id` |
+| `activityId`, `pageId` | number | the activity and page the student was on |
+| `pageVisitId` | string, 1 to 64 characters | the page visit the student was on |
+| owner fields | | C2 including `resource_link_id` |
+| `processedAt` | timestamp | backend-only, set once when consumed |
+| `disposition` | `"accepted"` \| `"stale_or_invalid"` | backend-only |
+
+**`kind: "assistant"`**: a tutor reply. Written by the backend.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"assistant"` | |
+| `createdAt` | server timestamp | |
+| `userText` | string \| null | `null` is a silent reply: it ends the wait and is not shown, and AP never reserves it or writes a receipt for it, in the panel or in an interactive |
+| `activityId`, `pageId` | number | the activity and page of the source docs it answers (a turn never mixes pages) |
+| `sourceMessageId` | string | id of the last source doc answered; always present, and the reply-to marker REPORT-216 routes by |
+| `highlights` | array (C7), optional | ForeverLearning only; omitted when empty |
+| `needsReservation` | boolean, optional | true when the reply may be shown only after a granted reservation (C11); ForeverLearning replies |
+| `historyOnly` | boolean, optional | true only when ForeverLearning's `delivery.surface` is `"none"` (the reply it sends when a session ends), never from `delivery.fallback`, which `ap.response.v1` fixes as `"history_only"` on every reply (decided 2026-12-04); AP never shows it as a new message |
+| owner fields | | C2, copied from the source docs |
+
+**`kind: "receipt"`**: a delivery receipt for a reply, learner paths only. Written by AP; relayed to ForeverLearning by the backend (C11); never shown.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"receipt"` | |
+| `createdAt` | server timestamp | |
+| `sourceMessageId` | string | id of the `assistant` doc the receipt is about |
+| `component` | string | `"message"` for the reply itself; AP-157 adds directive receipts, whose `component` is the directive's id |
+| `stepId` | string | `""` for a message |
+| `status` | `"reserved"` \| `"rendered"` \| `"stale"` \| `"unavailable"` \| `"unknown"` | C11 |
+| `pageVisitId` | string, 1 to 64 characters | the page visit the reply is bound to |
+| `activityId`, `pageId` | number | the activity and page of that visit |
+| owner fields | | C2 including `resource_link_id` |
+| `mayPresent` | boolean | backend-only, on a `reserved` receipt: ForeverLearning's answer (`may_present`) |
+| `relayedAt` | timestamp | backend-only, set once when relayed |
+
+**`kind: "delivery"`**: a delivery notice kept in the transcript. Written by the backend (ForeverLearning only), one per `delivery.id`: a retry that fails again gets a new notice, and the latest notice for a source message is its current one.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"delivery"` | |
+| `createdAt` | server timestamp | |
+| `notice` | `"retryable"` \| `"unknown"` \| `"blocked"` \| `"failed"` \| `"closed"` \| `"new_session"` | what happened; AP owns the wording |
+| `sourceMessageId` | string, optional | the `user` doc it is about, or the `interactive` doc (REPORT-216) for an interactive's turn answered in the chat (absent for `new_session`) |
+| `code` | string, optional | C6 |
+| `resolved` | boolean | true once recovered, continued, or for `new_session` |
+| `resolution` | `"recovered"` \| `"continued"`, optional | set by the backend when resolved |
+| `activityId`, `pageId` | number | activity and page of the source message, or of the recovery control for `new_session` |
+| owner fields | | C2 |
+
+The backend writes no student-facing text on any doc except `assistant.userText`; every other string the student sees is AP's.
+
+### C5. Delivery states and recovery
+
+| `delivery.state` | Meaning | AP offers | `action` | Backend on a valid control |
+|---|---|---|---|---|
+| `retryable` | the provider refused the request before accepting it, so sending it again can work | "Retry saved message" | `retry` | send the saved message again under a new idempotency key (`learn-guide-recovery.md`: a request refused at the door was never accepted) |
+| `unknown` | outcome not confirmed (in flight, stream lost, unclassified failure) | "Check for reply" | `retry` | resend the same reserved request (the provider replays or reports it); never a new identity |
+| `failed` | the provider confirmed the turn failed | "Continue conversation" | `continue` | consume the failed turn, advance the cursor, mark the notice `continued`, drain queued work |
+| `blocked` | conflicting identity, damaged reservation, or a refusal that resending can't fix | "support required" message, no button | none | nothing; support resolves it |
+| `closed` | the provider ended the session | "Start a new conversation" | `new_session` | clear the provider session, write a `new_session` notice, resume queued work under a new session. The ForeverLearning session is per class, so when it closes every conversation in that class gets `closed` ("Start a new conversation") when next used by a typed turn, not only the one that hit it; a quiet turn (REPORT-216) instead moves the conversation to the class's open session with no notice |
+
+- The backend sets `delivery.state` from ForeverLearning's error `code`, not from the HTTP status (`learn-guide-errors.md`):
+
+| ForeverLearning `code` | `delivery.state` |
+|---|---|
+| `DEVELOPER_POLICY_BLOCKED` (403) | `failed`: a refused message the student continues past |
+| `DEVELOPER_INVALID_REQUEST` (400) | `failed`: resending the same body can never succeed, so the student continues past it (decided 2026-12-04) |
+| `DEVELOPER_OPERATION_REFUSED` (403) | never resent. ForeverLearning returns it alike for a closed session and for an unknown session or request id, so the backend checks the session (`GET /v1/session/status`, REPORT-214): `closed` when the session is closed; `blocked` when it is still active or the check fails |
+| `DEVELOPER_WORKLOAD_REVIEW_REQUIRED` (403), `REQUEST_FAILED` (409), other refusals before acceptance | `retryable` |
+| `REQUEST_IN_PROGRESS` (409), `DEVELOPER_UNAVAILABLE` (503) | `unknown` |
+| `DEVELOPER_WORKSPACE_NOT_READY` (503), `IDEMPOTENCY_KEY_REUSED` (422), 402 | `blocked` |
+| any other code, or none | `unknown` |
+
+- A control is valid only if its owner fields match the parent's, its `recoveryId` equals the current `delivery.id` and its `action` is the one offered for the current state; otherwise the backend marks it `stale_or_invalid` and changes no `delivery`, cursor or provider state, then drains as usual.
+- While a turn is dispatched the backend may hold `delivery.state:"unknown"` (code `REQUEST_PENDING`) with `status:"generating"`; AP shows the recovery row only once the status leaves `generating` or AP's reply timeout elapses. The typing indicator shows only while the student's own message is unanswered, so a turn started by logs alone shows neither.
+- On success the backend deletes `delivery` in the same write as the reply.
+- While a failure `delivery` exists (any state except an in-flight `unknown` with `status:"generating"`), the backend leaves newer `user` and `log` docs queued and unprocessed until the delivery is resolved, then drains them in order; they are never sent ahead of the failed turn.
+
+### C6. Error and delivery codes
+
+Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim and never branches on its value (recovery follows `delivery.state`, not `code`), so the backend may add codes without an AP release.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `REQUEST_PENDING` | `delivery.code` | request dispatched, outcome not yet known (`unknown`) |
+| `DELIVERY_UNCONFIRMED` | `delivery.code` | outcome could not be confirmed (`unknown`, or `blocked` without a reservation) |
+| ForeverLearning's error codes | `delivery.code` | passed through as sent (for example `DEVELOPER_POLICY_BLOCKED`); C5 maps them to states |
+| `HTTP_<status>` | `delivery.code` | an HTTP failure with no ForeverLearning code (`unknown`) |
+| `ACTIVITY_FETCH_FAILED` | `errorCode` | the activity could not be fetched, parsed or allowed (`fetch-activity.ts` failures) |
+| `PAGE_NOT_FOUND` | `errorCode` | the message's `pageId` matches no visible page (`findPage`) |
+| `PROVIDER_UNAVAILABLE` | `errorCode` | the matched assistant entry names a provider this deploy lacks; AP shows the generic error with the code |
+| `PAGE_NOT_ENABLED` | `errorCode` | a `user` doc's `pageId` is not in the assistant's `pageIds` (C9) |
+| `PROVIDER_ERROR` | `errorCode` | the provider call failed outside the delivery states (both providers) |
+| `SESSION_BUSY` | `errorCode` | the class's ForeverLearning session was busy with another turn too long, so nothing was sent (REPORT-214) |
+| `INTERNAL_ERROR` | `errorCode` | anything else, including the drain's turn limit |
+| `CLIENT_TIMEOUT` | AP only, never stored | no reply within AP's 75-second reply timeout |
+| `CLIENT_READ_FAILED` | AP only, never stored | AP could not read the conversation |
+| `FAKE_ERROR`, other `FAKE_` codes | fake assistant only | the fake's `/error` command, and the fake's `failed`, `blocked` and `closed` delivery codes (its other states use `HTTP_429` and `DELIVERY_UNCONFIRMED`) |
+
+### C7. Highlights
+
+`highlights` on an `assistant` doc is an array of maps. Each entry is `{label: string, op: "highlight" | "focus"}`: a non-empty label of at most 256 characters, shown as a label, and ForeverLearning's directive `op`, kept as sent (ForeverLearning does not relabel `focus` as `highlight`). AP keeps a missing or unknown `op` as absent. REPORT-216 adds optional `interactiveId` and `targetId` strings to entries; AP-156 ignores them, and AP-157 acts on them. These name the guidance API in LARA-235's spec (its "Message Shapes" section): `interactiveId` is the interactive's `ref_id` and `targetId` is the `id` of one of that interactive's `guidanceTargets`, so the shape extends without a rename. Guidance for the stories that act on targets (REPORT-216, AP-157), not an AP-156 requirement: target ids are stable only while their control exists, and across reloads only for fixed UI (LARA-235), so a stored `targetId` may name nothing when a reply is shown again after a reload; a consumer that acts on targets treats an unknown `targetId` as absent and still shows the label. Entries are written only by the backend.
+
+### C8. What AP relies on from the rules
+
+- A learner may create `user`, `log`, `recovery` and `receipt` docs only under their own learner path (path `{uid}` equals `request.auth.uid`, path `{offeringId}` and `resource_link_id` equal `string(request.auth.token.offering_id)`, owner fields pinned to the token), with only the C4 fields for that kind.
+- A learner may read their own parent doc whether or not it exists yet (so the status listener attaches before the first message), and their messages through the query `where("platform_user_id","==",…).where("platform_id","==",…).orderBy("createdAt")`.
+- No client may create or update a parent doc, create `assistant` or `delivery` docs, or update or delete any message (so only the backend sets `mayPresent`).
+- Anonymous paths keep their rules (run key of more than 10 characters, owner field pinned); their field whitelist already includes `activityId` and `pageId` for both `user` and `log` docs (`firestore.rules:208-212`), and REPORT-213 adds `pageVisitId` to both.
+
+### C9. `matchAssistant` callable
+
+- Firebase HTTPS callable named `matchAssistant` in the project AP uses (`report-service-dev` or `report-service-pro`, region `us-central1`), called through the Firebase SDK so the signed-in user's ID token is attached; unauthenticated calls are refused.
+- Request: `{resourceUrl: string}`, AP's `getResourceUrl()` unchanged.
+- Response: `{provider: string, intro: string | null, view: "sequence" | "activity" | "page", studentCanChooseView: boolean, forwardLogsWhileClosed: boolean, pageIds?: number[]}` for a matching enabled assistant, or `null`. `provider` (`"foreverlearning"` or `"openai"` today) is for diagnostics only; AP's behavior follows the settings, so a new provider needs no AP release.
+- `forwardLogsWhileClosed` is a setting on the assistant entry: true for an assistant that reads logs between turns, even while the student has the panel closed, false where each forwarded log is a cost nobody reads (OpenAI today). AP treats a missing or non-boolean value as false. The server normalizes the URL and expands sequences; AP does neither.
+- `view` is a setting on the assistant entry: what the panel shows by default, `"page"` (the current page's messages), `"activity"` (the current activity's) or `"sequence"` (the whole conversation; AP offers it only when the offering is a sequence with more than one activity, and shows `"activity"` otherwise). AP treats a missing or unknown value and a `null` result as `"page"`, so an activity with no assistant entry shows one page at a time, as today.
+- `studentCanChooseView` is a setting on the assistant entry: when true, AP shows a control so the student can switch among the views that apply. AP treats a missing or non-boolean value as false.
+- The view changes only what AP shows and copies. It never changes what is stored, subscribed to, sent to the backend, or used for the typing indicator, so the backend ignores it.
+- The Wildfire entries (sequences 855 and 856) are seeded with `view: "page"` and `studentCanChooseView: false`.
+- A call that fails (rejects) is retried twice; if it still fails, AP shows no chat for that page load. AP never guesses settings after a failure.
+- `pageIds` is an optional setting on the assistant entry: a non-empty array of page `id`s (numbers, from the activity JSON) on which the chat appears, for an assistant that works only on designated pages (the Wildfire simulation pages). Absent means every content page. AP treats any other value (an empty array, or one holding a non-number) as absent. The backend answers only from listed pages: it skips `log` docs from other pages without sending them to the provider, and a `user` doc from another page (which AP never writes) settles the turn with `status:"error"` and `errorCode: "PAGE_NOT_ENABLED"`. The rules do not check `pageIds`.
+
+### C10. Compatibility
+
+AP ignores unknown fields on any doc and unknown `kind` values, and shows unknown codes verbatim. Additions that keep these shapes need no AP change; renaming or retyping a field listed here, or a new `delivery.state`, is a contract change for both repos. Later stories extend the contract by addition: a new client-written field or kind is added to that kind's field whitelist in the rules (REPORT-216's originating interactive, reply surface and context snapshot on interactive turns, written by AP-157), and new backend fields need no rules change. The rules check fields per kind, so an addition touches one whitelist, not the rest of the chat rules.
+
+### C11. Delivery receipts
+
+- REPORT-213's rules let a learner create `receipt` docs (C8), and REPORT-214 relays them.
+- AP writes a `receipt` doc (C4) for each step of showing a `needsReservation` reply: `reserved` first, then one of `rendered`, `stale`, `unavailable` or `unknown`. A reply AP never reserved can get a final receipt with no `reserved` before it: `stale` when it arrives after its page visit ended, `unknown` when its source doc carries no page visit. The backend relays these the same way. The backend relays each new receipt to ForeverLearning (`POST /v1/activity-player/sessions/{id}/delivery`, REPORT-214) with the reply's ForeverLearning request id, `component`, `step_id`, `status` and a binding of the receipt's `pageVisitId`, and writes ForeverLearning's `may_present` onto a `reserved` receipt as `mayPresent`.
+- A plain message's receipt uses `component: "message"` and `stepId: ""`. Reserving again after `rendered` returns `may_present: false`, so AP reserves each reply once. A directive can be reserved only after its message receipt is `rendered` (AP-157).
+- `unknown` is the right report when the panel can't tell what happened. On a reply to the student's own text or Help it never holds back ForeverLearning's event help; only an unresolved receipt for an automatic reply does (REPORT-214).
+- AP-157 adds directive and tour-step receipts by addition (`component` set to the directive's id, a `stepId`, and `dismissed`), with no change to this shape. For a reply shown inside an interactive, AP-157 maps the interactive's `aiReplyStatus` to the receipt: `shown: true` is `rendered` and `shown: false` is `unavailable`; `unknown` is only for an interactive that never reports.
+
+
+## How AP uses the contract
+
+The code is in `src/components/chat/`. These are the rules it follows that the code alone does not explain.
+
+- **Which conversation:** a signed-in learner in an offering gets the learner path, keyed on the Firebase uid (taken from the signed-in user, never recomputed) and the offering. An anonymous run with a run key of more than 10 characters gets the per-page anonymous path. Teachers, researchers and `preview` runs get no chat. A live conversation also needs an activity URL and a numeric activity id; an activity without one takes the dry run.
+- **One transport per conversation:** a learner's transport lives across the activity's pages and reads the current page, page visit and hints when it writes, so a page change neither rebuilds it nor drops its subscription. `App` remounts the sidebar on an activity change, and the new transport subscribes to the same offering conversation. Anonymous runs, the dry run and the fake are per page.
+- **Page visits:** each page entry mints a new `pageVisitId`, including a return to a page. A forwarded log keeps the page and visit of the interactive that emitted it, since the forwarder can hold a log for up to 3 s and flush it after a page change.
+- **The lookup:** `matchAssistant` is asked once per page load for a learner (cached per resource URL, retried at 1 s and 4 s). A failure hides the chat for the page load; AP never guesses settings. Anonymous runs skip it.
+- **Typing indicator:** it shows only while the student's own message is unanswered, or while a held reply to it waits. A turn started by logs alone shows none, even though the parent reads `generating`. A reply timeout of 75 s turns an endless wait into `CLIENT_TIMEOUT`.
+- **Receipts** (C11), decided after each snapshot and whenever the panel opens or closes or the page visit changes, each written at most once:
+  - A `needsReservation` reply is reserved when it would first appear in the open panel on its own page visit, and shown once `mayPresent: true` arrives; then `rendered` is written.
+  - `stale` when the reply's visit is not the current one, `unavailable` when the panel closes before the grant or no grant arrives within the reply timeout, and `unknown` when a load finds a granted reservation with no final receipt, or a reply whose source carries no visit.
+  - A rejected `reserved` write, a refusal, `historyOnly`, and any final receipt but `rendered` make the reply a quiet turn: it stays in the history, but never scrolls the panel and is never announced. A silent reply (`userText: null`) is never reserved.
+  - Known limitation: AP cannot tell an earlier load from a second tab or device on the same offering, so two live loads mark each other's held replies `stale` and each shows them quietly. Treating unknown visits as live instead would leave every reply interrupted by a reload unresolved until the backend expires it.
+- **Accessibility:** the live region announces only a reply after the student's last message, with its highlight labels ("Tutor points to: ..."). The recovery row appears inside an always-mounted status region, never moves focus when it appears, and returns focus to the composer only when it clears after an action the student took. Delivery notices are a past-tense record; the recovery row says what to do.
+- **The fake** (`?chatDebug=fake`): no backend, per page, with no lookup. Its send and recover calls resolve before the reply or outcome arrives, as a real backend's do, so a caller that learns a turn when the send resolves never misses its reply.
+
+- **Release order:** the learner path works only once report-service's rules, indexes and functions for it are deployed to the matching Firebase project, so an AP release that uses it follows that deploy. Nothing changes for a student until an assistant entry matches their activity.
+
+Out of scope here: the rules, trigger, providers and relay (report-service); acting on highlights and turns started by interactives (AP-157, REPORT-216); showing or migrating the old per-page learner conversations; teacher and report views of conversations; ForeverLearning for anonymous runs; opening the panel automatically.
