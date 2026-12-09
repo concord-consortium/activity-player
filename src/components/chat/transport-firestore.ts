@@ -117,6 +117,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // A reservation still waiting for its grant when this fires is given up as `unavailable`.
   private reserveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // Other tabs' page visits this transport waits on before deciding their replies' receipts.
+  private ownVisits = new Set<string>();
   private watchedVisits = new Set<string>();
   private watchAbort = new AbortController();
 
@@ -247,6 +248,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const byId = new Map(docs.map(doc => [doc.id, doc.data]));
     const receipts = this.readReceipts(docs);
     const live = this.opts.getLive();
+    this.ownVisits.add(live.pageVisitId);
     const turns: ChatTurn[] = [];
     const toWrite: Array<[MessageDoc, ReceiptStatus, string?]> = [];
     let lastUserIdx = -1;
@@ -323,8 +325,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   }
 
   // Whether a reply shows as a new arrival, as a quiet past message, or not yet, queuing any receipt
-  // the decision needs. A receipt about a page visit this transport is not on carries that visit, and
-  // is written only once no tab still holds it.
+  // the decision needs. A receipt about another page visit carries that visit, so it can wait for the
+  // tab still on it.
   private presentation(
     reply: MessageDoc, receipts: ReplyReceipts | undefined, byId: Map<string, any>, live: ChatLiveContext,
     toWrite: Array<[MessageDoc, ReceiptStatus, string?]>
@@ -417,11 +419,12 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     });
   }
 
-  // Writes a receipt for a reply bound to another page visit only once no tab holds that visit, so a
-  // second tab open on the conversation leaves the reply to the tab the student asked from.
+  // Writes a receipt for a reply bound to another page visit at once when the visit was this tab's,
+  // and otherwise only once no tab holds it, so a second tab open on the conversation leaves the reply
+  // to the tab the student asked from.
   private async writeIfVisitEnded(reply: MessageDoc, status: ReceiptStatus, pageVisitId: string) {
     if (this.receiptsWritten.has(receiptKey(reply.id, status))) return;
-    if (await isVisitLive(pageVisitId)) {
+    if (!this.ownVisits.has(pageVisitId) && await isVisitLive(pageVisitId)) {
       this.watchVisit(pageVisitId);
       return;
     }
@@ -439,7 +442,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         if (!this.disposed && this.onTurns) this.update();
       }, kVisitEndSettleMs);
       this.retryTimers.add(timer);
-    }, () => undefined);
+    }, () => this.watchedVisits.delete(pageVisitId));
   }
 
   private clearReserveTimer(id: string) {
@@ -508,6 +511,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.onState = onState;
     this.onTurns = onTurns;
     this.disposed = false;
+    this.watchAbort = new AbortController();
     // Emit the reset current state synchronously (per the ChatTransport contract) so a subscriber
     // that swapped from another conversation doesn't briefly show the previous one's status.
     this.parentStatus = "idle";

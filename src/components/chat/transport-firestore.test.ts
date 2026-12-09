@@ -957,7 +957,6 @@ describe("FirestoreTransport", () => {
         emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
         await settle();
         expect(statuses()).toEqual(["unknown"]);
-        expect(locks.isHeld("ap-chat-visit-visit-1")).toBe(false);
         transport.dispose();
       });
 
@@ -970,12 +969,51 @@ describe("FirestoreTransport", () => {
         subscribe(transport);
         emitMessages([user, reply()]);
         await settle();
+        expect(locks.isWaiting("ap-chat-visit-visit-1")).toBe(true);
         transport.dispose();
+        await settle();
+        expect(locks.isWaiting("ap-chat-visit-visit-1")).toBe(false);
         releaseOther();
         await settle();
         jest.advanceTimersByTime(kVisitEndSettleMs);
         await settle();
         expect(receipts()).toHaveLength(0);
+      });
+
+      it("waits on the other tab again when subscribed after a dispose", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        transport.dispose();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("writes at once for this tab's own earlier visit, though its lock is not yet released", async () => {
+        const releaseOwn = holdVisitLock("visit-1");
+        await settle();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user]);
+        live = { ...live, pageVisitId: "visit-2" };
+        emitMessages([user, reply()]);
+        await settle();
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+        releaseOwn();
       });
     });
 

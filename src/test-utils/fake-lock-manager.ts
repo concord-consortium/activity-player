@@ -7,6 +7,7 @@ export class FakeLockManager {
   private queues = new Map<string, Array<() => void>>();
 
   async request(name: string, options: { signal?: AbortSignal }, callback: Callback) {
+    if (options.signal?.aborted) throw new Error("aborted");
     if (this.held.has(name)) {
       await new Promise<void>((resolve, reject) => {
         const queue = this.queues.get(name) ?? [];
@@ -34,6 +35,10 @@ export class FakeLockManager {
 
   isHeld(name: string) {
     return this.held.has(name);
+  }
+
+  isWaiting(name: string) {
+    return (this.queues.get(name) ?? []).length > 0;
   }
 }
 
