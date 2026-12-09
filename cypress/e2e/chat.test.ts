@@ -10,9 +10,9 @@ const chat = new Chat;
 //
 // Two flags matter here and both are deliberate:
 //   - `chatDebug` forces the no-backend DebugTransport, whose seeded "what would be sent" turn the
-//     tests below assert. A bundled sample has no numeric activity id, so it never takes the live
-//     transport, but the flag keeps that from depending on the sample data. `chatDebug=fake` swaps
-//     in the fake assistant, also with no backend.
+//     tests below assert. Without it, a bundled sample WITH a numeric activity id (the sample
+//     sequences, for one) takes the live transport and writes real chat docs to
+//     report-service-dev from CI. `chatDebug=fake` swaps in the fake assistant, also with no backend.
 //   - `preview` is NOT used. Anonymous preview runs resolve to no chat identity at all (the run key is
 //     literally "preview", which getChatIdentity rejects), so the gate would be off for the wrong
 //     reason and every assertion below would pass vacuously.

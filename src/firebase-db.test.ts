@@ -1,5 +1,5 @@
 import { IRuntimeMetadata } from "@concord-consortium/lara-interactive-api";
-import { setPortalData, setAnonymousPortalData, createOrUpdateAnswer, initializeDB, signInWithToken, setLearnerPluginState, getLearnerPluginStateDocId, getLearnerPluginState, getLegacyLinkedRefIds, getLegacyLinkedInteractiveInfo, utcString, getApRun, createOrUpdateApRun, watchActivityLevelFeedback, watchQuestionLevelFeedback, chatParentPath, getChatParentRef, getChatMessagesRef } from "./firebase-db";
+import { setPortalData, setAnonymousPortalData, createOrUpdateAnswer, initializeDB, signInWithToken, setLearnerPluginState, getLearnerPluginStateDocId, getLearnerPluginState, getLegacyLinkedRefIds, getLegacyLinkedInteractiveInfo, utcString, getApRun, createOrUpdateApRun, watchActivityLevelFeedback, watchQuestionLevelFeedback, chatParentPath, getChatParentRef, getChatMessagesRef, callMatchAssistant } from "./firebase-db";
 import { DefaultManagedInteractive, DefaultTestActivity, DefaultTestPage, DefaultTestSection } from "./test-utils/model-for-tests";
 import { getAnswerWithMetadata, LegacyLinkedRefMap } from "./utilities/embeddable-utils";
 import { IExportableAnswerMetadata } from "./types";
@@ -669,5 +669,41 @@ describe("chatParentPath", () => {
   it("builds the learner per-offering path", () => {
     expect(chatParentPath({ kind: "learner", source: "learn.concord.org", uid: "uid-1", offeringId: "123" }))
       .toBe("sources/learn.concord.org/chats/uid-1/offerings/123");
+  });
+});
+
+describe("matchAssistant callable", () => {
+  let functionsMock: any;
+  let firestoreMock: any;
+  let callable: jest.Mock;
+
+  beforeEach(() => {
+    callable = jest.fn(async () => ({ data: { provider: "foreverlearning" } }));
+    functionsMock = { useEmulator: jest.fn(), httpsCallable: jest.fn(() => callable) };
+    firestoreMock = { settings: jest.fn(), useEmulator: jest.fn() };
+    const app: any = { firestore: () => firestoreMock, functions: () => functionsMock, auth: jest.fn() };
+    jest.spyOn(firebase, "initializeApp").mockImplementation(jest.fn(() => app));
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+    jest.restoreAllMocks();
+  });
+
+  it("sends only the resource URL and returns the result's data", async () => {
+    await initializeDB({ name: "report-service-dev", preview: false });
+    await expect(callMatchAssistant("https://authoring.concord.org/sequences/3")).resolves
+      .toEqual({ provider: "foreverlearning" });
+    expect(functionsMock.httpsCallable).toHaveBeenCalledWith("matchAssistant");
+    expect(callable).toHaveBeenCalledWith({ resourceUrl: "https://authoring.concord.org/sequences/3" });
+    expect(functionsMock.useEmulator).not.toHaveBeenCalled();
+  });
+
+  it("targets the Functions emulator with ?emulator=true", async () => {
+    window.history.replaceState(null, "", "/?emulator=true");
+    await initializeDB({ name: "report-service-dev", preview: false });
+    expect(functionsMock.useEmulator).toHaveBeenCalledWith("localhost", 5001);
+    expect(firestoreMock.useEmulator).toHaveBeenCalledWith("localhost", 9090);
   });
 });

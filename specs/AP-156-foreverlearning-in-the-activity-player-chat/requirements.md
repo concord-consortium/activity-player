@@ -277,7 +277,7 @@ The backend writes no student-facing text on any doc except `assistant.userText`
 | any other code, or none | `unknown` |
 
 - A control is valid only if its owner fields match the parent's, its `recoveryId` equals the current `delivery.id` and its `action` is the one offered for the current state; otherwise the backend marks it `stale_or_invalid` and changes no `delivery`, cursor or provider state, then drains as usual.
-- While a turn is dispatched the backend may hold `delivery.state:"unknown"` (code `REQUEST_PENDING`) with `status:"generating"`; AP shows the typing indicator, not the recovery row, until the status leaves `generating` or AP's reply timeout elapses.
+- While a turn is dispatched the backend may hold `delivery.state:"unknown"` (code `REQUEST_PENDING`) with `status:"generating"`; AP shows the recovery row only once the status leaves `generating` or AP's reply timeout elapses. The typing indicator shows only while the student's own message is unanswered, so a turn started by logs alone shows neither.
 - On success the backend deletes `delivery` in the same write as the reply.
 - While a failure `delivery` exists (any state except an in-flight `unknown` with `status:"generating"`), the backend leaves newer `user` and `log` docs queued and unprocessed until the delivery is resolved, then drains them in order; they are never sent ahead of the failed turn.
 

@@ -1,9 +1,10 @@
 // Identity gate + path inputs for live chat.
 //
-// The conversation `{key}` is `learnerKey ?? runKey`. `learnerKey` is populated only for
-// authenticated learners; teachers/researchers have no valid `{key}` and every chat write is
-// rejected by both rule branches. Anonymous PREVIEW runs go offline (disableNetwork()) so the
-// trigger never fires — and "preview" is too short for the anonymous rules (`run_key` > 10 chars).
+// A learner's conversation is keyed on the Firebase uid and the offering; an anonymous run's on its
+// run key. `learnerKey` is populated only for authenticated learners, so teachers/researchers get
+// no identity, and every chat write from them would be rejected by the rules anyway. Anonymous
+// PREVIEW runs go offline (disableNetwork()) so the trigger never fires, and "preview" is too short
+// for the anonymous rules (`run_key` > 10 chars).
 // So live chat is for authenticated learners and real online anonymous runs ONLY.
 import { IPortalData, IAnonymousPortalData } from "../../portal-types";
 
@@ -20,9 +21,9 @@ export interface ChatOwnerFields {
 
 export interface ChatIdentity {
   source: string;              // {source} = database.sourceKey
-  key: string;                 // {key} = learnerKey ?? runKey
+  key: string;                 // learnerKey ?? runKey; an anonymous run's {key}
   ownerFields: ChatOwnerFields;
-  activityUrl?: string;        // public activity/sequence URL the function fetches server-side
+  activityUrl?: string;        // activity/sequence URL; the backend uses only its host
   // An authenticated learner's conversation is keyed on the Firebase uid and the offering.
   learner?: { uid: string; offeringId: string };
 }

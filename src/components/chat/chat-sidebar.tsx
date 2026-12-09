@@ -106,10 +106,11 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const live = useRef({ page, hints, pageVisitId: visit.current.id, open });
   live.current = { page, hints, pageVisitId: visit.current.id, open };
 
-  // Chat requires a real URL-based activity with a numeric id, fetchable server-side; the bundled
-  // sample activities aren't, so they take the dry run.
+  // Chat requires an activity URL and a numeric activity id; an activity without one, such as most
+  // bundled samples, takes the dry run.
   const isLive = debugMode === "off" && !!activityUrl && typeof activityId === "number";
-  // A learner has one conversation for the offering; anonymous runs, the dry run and the fake are per page.
+  // A learner has one conversation for the offering; anonymous runs, the dry run and the fake are
+  // per page.
   const offeringConversation = isLive && !!uid && !!offeringId;
   const pageScopedId = offeringConversation ? undefined : page.id;
 

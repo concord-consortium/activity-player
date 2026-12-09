@@ -560,8 +560,8 @@ export class App extends React.PureComponent<IProps, IState> {
     // create a key so when activities switch within a sequence React knows to update the DOM
     const key = `activity-${activityIndex || 0}`;
 
+    // Chat sidebar gating: flag on, a concrete content page (not intro / single-page /
     // completion), and a learner/anonymous identity with a usable key (for a learner, a signed-in uid).
-    // completion), and a learner/anonymous identity with a usable key.
     const currentPageObj = currentPage > 0 ? pagesVisible[currentPage - 1] : undefined;
     const chatPortalData = getPortalData();
     const chatIdentity = getChatIdentity(chatPortalData,
