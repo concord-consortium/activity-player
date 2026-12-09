@@ -342,6 +342,8 @@ describe("textBoldSegments", () => {
       { text: "a ", bold: false }, { text: "b", bold: true }, { text: " c", bold: false },
     ]);
     expect(textBoldSegments("a **b")).toEqual([{ text: "a **b", bold: false }]);
+    expect(textBoldSegments("****")).toEqual([{ text: "****", bold: false }]);
+    expect(textBoldSegments("a****b")).toEqual([{ text: "a****b", bold: false }]);
     expect(textBoldSegments("**a** **b**").filter(seg => seg.bold)).toHaveLength(2);
     expect(textBoldSegments("**a **b** c**")).toEqual([
       { text: "a ", bold: true }, { text: "b", bold: false }, { text: " c", bold: true },
@@ -447,6 +449,23 @@ describe("Chat recovery row", () => {
     render(<Chat chat={makeChat({ state: offered("failed") })} />);
     expect(screen.getByTestId("chat-recovery")).toBeInTheDocument();
     expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
+  });
+
+  it("names the page of an affected message the view hides", () => {
+    const turns: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "one", activityId: kA, pageId: 1 },
+      { id: "u2", sender: "user", text: "two", activityId: kA, pageId: 2 },
+    ];
+    const state = offered("blocked");
+    const { rerender } = render(<Chat chat={makeChat({ turns, state })} view="page"
+      current={{ activityId: kA, pageId: 2 }} dividerLabel={label} />);
+    expect(screen.getByTestId("chat-recovery-place")).toHaveTextContent("Your message is on Page 1.");
+    rerender(<Chat chat={makeChat({ turns, state })} view="page" current={{ activityId: kB, pageId: 5 }}
+      dividerLabel={label} />);
+    expect(screen.getByTestId("chat-recovery-place")).toHaveTextContent("Your message is on Activity 1, page 1.");
+    rerender(<Chat chat={makeChat({ turns, state })} view="activity" current={{ activityId: kA, pageId: 2 }}
+      dividerLabel={label} />);
+    expect(screen.queryByTestId("chat-recovery-place")).not.toBeInTheDocument();
   });
 
   it("offers no button for a blocked delivery", () => {

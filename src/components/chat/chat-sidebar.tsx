@@ -161,7 +161,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
   const [view, setView] = useState<ChatView>(initialView);
   const views = match?.studentCanChooseView ? chatViews(multiActivity) : [initialView];
-  const dividerLabel = outlineDividerLabel(outline);
+  const dividerLabel = useMemo(() => outlineDividerLabel(outline), [outline]);
   const current = useMemo(
     () => (typeof activityId === "number" ? { activityId, pageId: page.id } : undefined), [activityId, page.id]);
   const viewProps = offeringConversation

@@ -34,7 +34,7 @@ export interface FirestoreTransportOptions {
   path: ChatPath;
   ownerFields: ChatOwnerFields;
   activityUrl?: string;
-  // An activity change remounts the sidebar and builds a new transport, so the activity is fixed.
+  // An activity change builds a new transport, so the activity is fixed.
   activityId: number;
   // Read at write time, so one transport serves every page of the activity.
   getLive: () => ChatLiveContext;
@@ -309,6 +309,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.updateReplyTimeout(this.awaitingReply ? lastUserId : undefined);
     this.onTurns?.(turns);
     this.emitStatus();
+    // A subscriber may dispose this transport while handling the turns.
+    if (this.disposed) return;
     toWrite.forEach(([reply, status, ownerVisit]) => ownerVisit
       ? this.writeIfVisitEnded(reply, status, ownerVisit)
       : this.writeReceipt(reply, status, byId));
@@ -457,12 +459,15 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // to the tab the student asked from.
   private async writeIfVisitEnded(reply: MessageDoc, status: ReceiptStatus, pageVisitId: string) {
     if (this.receiptsWritten.has(receiptKey(reply.id, status)) || this.settlingVisits.has(pageVisitId)) return;
+    const signal = this.watchAbort.signal;
     if (!this.ownVisits.has(pageVisitId) && await isVisitLive(pageVisitId)) {
       this.watchVisit(pageVisitId);
       return;
     }
-    if (this.settlingVisits.has(pageVisitId)) return;
-    if (this.disposed || this.readReceipts(this.docs).get(reply.id)?.final) return;
+    if (signal.aborted || this.settlingVisits.has(pageVisitId)) return;
+    const found = this.readReceipts(this.docs).get(reply.id);
+    // A grant that arrived meanwhile makes the reply `unknown`, written by the call that grant queued.
+    if (found?.final || (status === "stale" && found?.mayPresent === true)) return;
     this.writeReceipt(reply, status, this.docsById());
   }
 
@@ -636,8 +641,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       pageVisitId,
       ...this.opts.ownerFields,
     });
-    // The backend may take a while to act on the control; wait for it afresh, so a "Check for reply"
-    // in progress shows the typing indicator rather than the old error.
+    this.reviveParent();
+    // Messages sent after the failed turn queue behind it in the backend, so the newest one's wait
+    // starts afresh here, and a "Check for reply" in progress shows the typing indicator rather than
+    // the old error.
     this.pendingUserId = undefined;
     this.updateReplyTimeout(this.awaitingReply ? this.lastUserId : undefined);
     this.emitStatus();
@@ -672,15 +679,15 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   }
 
   dispose(): void {
-    // Best effort: a reservation still waiting on its outcome was never shown here. A refused one
-    // needs no further receipt.
+    // Best effort: disposal ends the page visit, so a reservation still waiting on its outcome is
+    // `stale`. A refused one needs no further receipt.
     if (!this.disposed) {
       const byId = this.docsById();
       const receipts = this.readReceipts(this.docs);
       this.docs.forEach(doc => {
         const found = receipts.get(doc.id);
         if (this.reservedHere.has(doc.id) && !found?.final && found?.mayPresent !== false) {
-          this.writeReceipt(doc, "unavailable", byId);
+          this.writeReceipt(doc, "stale", byId);
         }
       });
     }

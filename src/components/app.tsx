@@ -47,7 +47,7 @@ import { EmbeddablePlugin } from "./activity-page/plugins/embeddable-plugin";
 import { getAttachmentsManagerOptions } from "../utilities/get-attachments-manager-options";
 import { IdleDetector } from "../utilities/idle-detector";
 import { initializeAttachmentsManager } from "@concord-consortium/interactive-api-host";
-import { ChatSidebar } from "./chat/chat-sidebar";
+import { ChatOutlineActivity, ChatSidebar } from "./chat/chat-sidebar";
 import { resolveChatEnabled } from "../utilities/chat-flag";
 import { getChatIdentity, shouldShowChat } from "./chat/chat-eligibility";
 import { OrientationHints } from "../utilities/chat-context";
@@ -209,6 +209,17 @@ export class App extends React.PureComponent<IProps, IState> {
       console.error(errorType + " error:", error);
     }
   }
+
+  private chatOutlineCache?: { sequence?: Sequence; activity: Activity; outline: ChatOutlineActivity[] };
+  // Kept while the sequence and activity are unchanged, so the chat's memoized labels hold across renders.
+  private getChatOutline = (sequence: Sequence | undefined, activity: Activity) => {
+    const cached = this.chatOutlineCache;
+    if (cached && cached.sequence === sequence && cached.activity === activity) return cached.outline;
+    const outline = (sequence?.activities ?? [activity])
+      .map(a => ({ id: a.id, name: a.name, pages: this.getVisiblePages(a) }));
+    this.chatOutlineCache = { sequence, activity, outline };
+    return outline;
+  };
 
   // note - this is different than the getVisiblePages in activity-utils.ts as it also looks at the author-preview query param
   private getVisiblePages = (activity: Activity) => {
@@ -640,7 +651,7 @@ export class App extends React.PureComponent<IProps, IState> {
             page={currentPageObj}
             hints={chatHints}
             identity={chatIdentity}
-            outline={(sequence?.activities ?? [activity]).map(a => ({ id: a.id, name: a.name, pages: this.getVisiblePages(a) }))}
+            outline={this.getChatOutline(sequence, activity)}
           />
         }
         {/* Last child, so the page footer is last in the reading and Tab order. */}

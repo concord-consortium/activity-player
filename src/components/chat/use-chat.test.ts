@@ -171,4 +171,25 @@ describe("useChat with DebugTransport", () => {
     const debug = renderHook(() => useChat({ transport: debugTransport, header: "h" }));
     expect(debug.result.current.recover).toBeUndefined();
   });
+
+  it.each(["send", "recover"])("shows no %s failure from a transport the panel has moved on from", async kind => {
+    let reject: (e: Error) => void = () => undefined;
+    const refused = () => new Promise<void>((_, r) => { reject = r; });
+    const makeTransport = (): ChatTransport => ({
+      subscribe: (onTurns, onState) => { onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
+      sendUserMessage: refused,
+      setLogForwarding: () => undefined,
+      recover: refused,
+    });
+    const first = makeTransport();
+    const { result, rerender } = renderHook(({ transport }) => useChat({ transport, header: "h" }),
+      { initialProps: { transport: first } });
+    let done: Promise<unknown> = Promise.resolve();
+    act(() => {
+      done = kind === "send" ? result.current.sendMessage("hi").catch(() => undefined) : result.current.recover!("retry");
+    });
+    rerender({ transport: makeTransport() });
+    await act(async () => { reject(new Error("old write refused")); await done; });
+    expect(result.current.error).toBeNull();
+  });
 });

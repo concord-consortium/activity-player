@@ -682,6 +682,24 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
+    it("revives a stopped parent listener, so the cleared delivery reaches the student", async () => {
+      jest.useFakeTimers();
+      const transport = makeLearnerTransport();
+      const states: ChatConversationState[] = [];
+      transport.subscribe(() => undefined, s => states.push(s));
+      emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+      for (let attempt = 1; attempt <= kMaxResubscribeAttempts + 1; attempt++) {
+        emitParentError({ code: "unavailable", message: "down" });
+        jest.advanceTimersByTime(kResubscribeBaseMs * Math.pow(2, attempt - 1));
+      }
+      expect(parentSnapshotCb).toBeUndefined();
+      await transport.recover("retry");
+      emitParent({ status: "idle" });
+      expect(states[states.length - 1].recoveryOffered).toBe(false);
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
     it("restarts the reply timeout for the pending message", async () => {
       jest.useFakeTimers();
       const transport = makeLearnerTransport();
@@ -952,13 +970,25 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
-    it("reports unavailable on unsubscribe for a reservation still waiting", () => {
+    it("reports stale on unsubscribe for a reservation still waiting", () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
       transport.dispose();
-      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(statuses()).toEqual(["reserved", "stale"]);
+    });
+
+    it("writes no receipt when a subscriber disposes the transport while it handles the turns", () => {
+      open();
+      const transport = makeLearnerTransport();
+      turns = []; states = [];
+      transport.subscribe(t => {
+        turns.push(t);
+        if (t.length) transport.dispose();
+      }, st => states.push(st));
+      emitMessages([user, reply()]);
+      expect(receipts()).toHaveLength(0);
     });
 
     it("shows a historyOnly reply quietly and never reserves it", () => {
@@ -1161,6 +1191,42 @@ describe("FirestoreTransport", () => {
         jest.advanceTimersByTime(kVisitEndSettleMs);
         await settle();
         expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("writes unknown, not stale, when the grant arrives during the lock check", async () => {
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        const answers: Array<(value: { held: { name: string }[] }) => void> = [];
+        const query = locks.query.bind(locks);
+        locks.query = () => new Promise(resolve => { answers.push(resolve); });
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        locks.query = query;
+        expect(answers).toHaveLength(2);
+        answers[0]({ held: [] });
+        await settle();
+        answers[1]({ held: [] });
+        await settle();
+        expect(statuses()).toEqual(["unknown"]);
+        transport.dispose();
+      });
+
+      it("writes nothing for a lock check that ends after a dispose and a new subscribe", async () => {
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        let answerQuery: (value: { held: { name: string }[] }) => void = () => undefined;
+        const query = locks.query.bind(locks);
+        locks.query = () => new Promise(resolve => { answerQuery = resolve; });
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        locks.query = query;
+        transport.dispose();
+        subscribe(transport);
+        answerQuery({ held: [] });
+        await settle();
+        expect(receipts()).toHaveLength(0);
         transport.dispose();
       });
 

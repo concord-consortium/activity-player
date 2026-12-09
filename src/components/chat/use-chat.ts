@@ -5,7 +5,7 @@
 // the live Firestore docs carry an explicit `kind`, and the structured `userText:null` reply
 // replaces sentinel pairing. Transport-agnostic: it drives the sidebar off any `ChatTransport`
 // (DebugTransport here; FirestoreTransport).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn, kIdleState } from "./transport";
 import { RecoveryAction, unavailableMessage } from "./chat-contract";
 
@@ -28,7 +28,7 @@ export interface UseChatOptions {
 
 export function useChat({ transport, header }: UseChatOptions): UseChatResult {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
-  const [state, setState] = useState<ChatConversationState>(kIdleState);
+  const [conversationState, setConversationState] = useState<ChatConversationState>(kIdleState);
   const [sendError, setSendError] = useState<string | null>(null);
 
   // Re-subscribe whenever the transport instance changes, resetting transient UI state so a
@@ -36,21 +36,26 @@ export function useChat({ transport, header }: UseChatOptions): UseChatResult {
   // before its first snapshot arrives.
   useEffect(() => {
     setSendError(null);
-    setState(kIdleState);
+    setConversationState(kIdleState);
     setTurns([]);
-    return transport.subscribe(setTurns, setState);
+    return transport.subscribe(setTurns, setConversationState);
   }, [transport]);
+
+  // A write refused after the panel moved to another transport belongs to the old conversation.
+  const activeTransport = useRef(transport);
+  activeTransport.current = transport;
 
   // An authoritative `status:"error"` shows as the unavailable message (rather than an infinite
   // spinner) unless the recovery row is explaining it. Derived, so it clears when the status does,
   // while a send failure is separate state that survives a status change.
-  const statusError = state.status === "error" && !state.recoveryOffered ? unavailableMessage(state.errorCode) : null;
+  const statusError = conversationState.status === "error" && !conversationState.recoveryOffered
+    ? unavailableMessage(conversationState.errorCode) : null;
   const error = sendError ?? statusError;
 
   // Typing indicator follows the (effective) status. The live transport folds its optimistic
   // "a just-sent user message awaits a reply" check into the status it emits — computed from the raw
   // doc stream, so a silent `userText:null` reply clears it and it never spins forever.
-  const pending = state.status === "generating";
+  const pending = conversationState.status === "generating";
 
   const sendMessage = useCallback(async (text: string) => {
     const trimmed = text.trim();
@@ -59,7 +64,9 @@ export function useChat({ transport, header }: UseChatOptions): UseChatResult {
     try {
       await transport.sendUserMessage(trimmed);
     } catch (e) {
-      setSendError((e as Error)?.message || "Failed to send your message. Please try again.");
+      if (activeTransport.current === transport) {
+        setSendError((e as Error)?.message || "Failed to send your message. Please try again.");
+      }
       throw e;
     }
   }, [transport]);
@@ -70,10 +77,15 @@ export function useChat({ transport, header }: UseChatOptions): UseChatResult {
       await transport.recover?.(action);
       return true;
     } catch (e) {
-      setSendError((e as Error)?.message || "That did not work. Please try again.");
+      if (activeTransport.current === transport) {
+        setSendError((e as Error)?.message || "That did not work. Please try again.");
+      }
       return false;
     }
   }, [transport]);
 
-  return { turns, status: state.status, error, pending, sendMessage, header, state, ...(transport.recover ? { recover } : {}) };
+  return {
+    turns, status: conversationState.status, error, pending, sendMessage, header, state: conversationState,
+    ...(transport.recover ? { recover } : {}),
+  };
 }

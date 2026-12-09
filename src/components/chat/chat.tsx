@@ -78,7 +78,7 @@ export interface TextSegment {
   bold: boolean;
 }
 
-// Splits reply text on paired `**` markers; an unpaired marker stays as typed.
+// Splits reply text on paired `**` markers; an unpaired marker, or a pair around nothing, stays as typed.
 export const textBoldSegments = (text: string): TextSegment[] => {
   const parts = text.split("**");
   const segments: TextSegment[] = [];
@@ -96,6 +96,8 @@ export const textBoldSegments = (text: string): TextSegment[] => {
     // An odd part is bold only when a closing marker follows it.
     if (odd && i === parts.length - 1) {
       push({ text: `**${part}`, bold: false });
+    } else if (odd && !part) {
+      push({ text: "****", bold: false });
     } else {
       push({ text: part, bold: odd });
     }
@@ -233,16 +235,19 @@ const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
 interface IRecoveryRowProps {
   state: DeliveryState;
   code: string;
+  // Where the affected message is, when the current view hides it.
+  place?: string;
   recovering: boolean;
   onRecover?: () => void;
 }
 
 // Never moves focus when it appears, so a student typing in the composer keeps their place.
-const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, recovering, onRecover }) => {
+const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recovering, onRecover }) => {
   const label = recoveryButtonLabel(state);
   return (
     <div className="chat-recovery" data-cy="chat-recovery">
       <p>{deliveryMessage(state)} <span className="chat-recovery-code">(Code: {code})</span></p>
+      {place && <p className="chat-recovery-place" data-cy="chat-recovery-place">Your message is on {place}.</p>}
       {label && onRecover &&
         <button type="button" disabled={recovering} onClick={onRecover} data-cy="chat-recovery-action">
           {label}
@@ -261,6 +266,15 @@ export const Chat: React.FC<IProps> = (props) => {
   const turns = useMemo(() => visibleChatTurns(allTurns, view, current), [allTurns, view, current]);
   const dividers = useMemo(() => chatTurnDividers(turns, view, dividerLabel), [turns, view, dividerLabel]);
   const recoveryOffered = state.recoveryOffered && !!state.delivery;
+  // The delivery state covers the whole conversation, so name the page of a message this view hides.
+  const recoveryPlace = useMemo(() => {
+    const messageId = state.delivery?.messageId;
+    if (!dividerLabel || !messageId || turns.some(t => t.id === messageId)) return undefined;
+    const source = allTurns.find(t => t.id === messageId);
+    if (source?.pageId == null) return undefined;
+    const withActivity = source.activityId !== current?.activityId;
+    return dividerLabel({ activityId: source.activityId, pageId: source.pageId }, withActivity);
+  }, [state.delivery?.messageId, dividerLabel, turns, allTurns, current?.activityId]);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   // Unique id so a <label htmlFor> stays valid even if two chat instances ever coexist.
@@ -454,8 +468,8 @@ export const Chat: React.FC<IProps> = (props) => {
       {/* always mounted, so a row appearing inside it is announced */}
       <div role="status" data-cy="chat-recovery-status">
         {recoveryOffered && state.delivery &&
-          <RecoveryRow state={state.delivery.state} code={state.delivery.code} recovering={recovering}
-            onRecover={recover ? runRecovery : undefined} />}
+          <RecoveryRow state={state.delivery.state} code={state.delivery.code} place={recoveryPlace}
+            recovering={recovering} onRecover={recover ? runRecovery : undefined} />}
       </div>
 
       <form className="chat-composer" onSubmit={onSubmit} data-cy="chat-composer">
