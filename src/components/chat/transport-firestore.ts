@@ -87,9 +87,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private unsubMessages?: () => void;
   private unsubParent?: () => void;
   // Combined status inputs: the authoritative parent `status`, plus an optimistic check on the RAW
-  // doc stream (a just-sent `user` doc with no following doc yet). Using the raw stream, not the
-  // filtered render list, means a `userText:null` reply clears "awaiting" even though it renders
-  // nothing, so the typing indicator can't spin forever.
+  // doc stream (the student's last `user` doc not yet answered by a reply or resolved notice). Using
+  // the raw stream, not the filtered render list, means a `userText:null` reply clears "awaiting" even
+  // though it renders nothing, so the typing indicator can't spin forever.
   private parentStatus: ChatStatus = "idle";
   private parentErrorCode?: string;
   private delivery?: ChatDelivery;
@@ -259,9 +259,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     let lastUserIdx = -1;
     let lastAnsweredIdx = -1;
     const indexById = new Map(docs.map((doc, idx) => [doc.id, idx]));
-    const answered = (d: any, idx: number) => {
-      lastAnsweredIdx = Math.max(lastAnsweredIdx, indexById.get(d.sourceMessageId) ?? idx);
-    };
+    const answered = (sourceIdx: number) => { lastAnsweredIdx = Math.max(lastAnsweredIdx, sourceIdx); };
+    let closedSourceIdx: number | undefined;
     let lastUserId: string | undefined;
     let holding = false;
     docs.forEach((doc, idx) => {
@@ -273,7 +272,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       } else if (d.kind === "assistant") {
         // Every reply ends the wait for its source and what came before it, including a silent one
         // (userText null), which renders nothing, creates no delivery obligation and is never reserved.
-        answered(d, idx);
+        answered(indexById.get(d.sourceMessageId) ?? idx);
         if (d.userText == null) return;
         const highlights = readHighlights(d.highlights);
         const turn: ChatTurn = {
@@ -288,7 +287,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         }
       } else if (d.kind === "delivery") {
         // A resolved notice ends the wait it answered; an unresolved one leaves it to the recovery row.
-        if (d.resolved === true) answered(d, idx);
+        if (d.notice === "closed") closedSourceIdx = indexById.get(d.sourceMessageId);
+        // A `new_session` notice names no source: it answers the closed turn, not work queued behind it.
+        const sourceIdx = d.notice === "new_session" ? closedSourceIdx : indexById.get(d.sourceMessageId) ?? idx;
+        if (d.resolved === true && sourceIdx !== undefined) answered(sourceIdx);
         turns.push({ id: doc.id, sender: "system", text: noticeText(d.notice, d.resolution), ...placeFields(d) });
       }
     });

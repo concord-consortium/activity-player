@@ -533,6 +533,21 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
+  it("ends the closed turn's wait on a new session, but not the wait on a message queued behind it", () => {
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    const first = { id: "u1", data: { kind: "user", text: "first" } };
+    const closed = { id: "n1", data: { kind: "delivery", notice: "closed", resolved: false, sourceMessageId: "u1" } };
+    const newSession = { id: "n2", data: { kind: "delivery", notice: "new_session", resolved: true } };
+    emitMessages([first, closed, newSession]);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    const queued = { id: "u2", data: { kind: "user", text: "second" } };
+    emitMessages([first, queued, closed, newSession]);
+    expect(statuses[statuses.length - 1]).toBe("generating");
+    transport.dispose();
+  });
+
   describe("conversation state", () => {
     const delivery = (state: DeliveryState) => ({ id: "d1", messageId: "u1", state, code: "CODE" });
     const subscribe = (transport: FirestoreTransport) => {
