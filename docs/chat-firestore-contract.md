@@ -60,7 +60,7 @@ The parent's `delivery` map is request recovery: whether the backend's request t
 
 ### C4. Message documents
 
-Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
+Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayingAt`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
 
 **`kind: "user"`**: a typed message. Written by AP.
 
@@ -133,6 +133,7 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | `activityId`, `pageId` | number | the activity and page of that visit |
 | owner fields | | C2 including `resource_link_id` |
 | `mayPresent` | boolean | backend-only, on a `reserved` receipt: ForeverLearning's answer (`may_present`) |
+| `relayingAt` | timestamp | backend-only, set when the backend claims the receipt to relay it, so a redelivered create relays it once |
 | `relayedAt` | timestamp | backend-only, set once when relayed |
 
 **`kind: "delivery"`**: a delivery notice kept in the transcript. Written by the backend (ForeverLearning only), one per `delivery.id`: a retry that fails again gets a new notice, and the latest notice for a source message is its current one.
