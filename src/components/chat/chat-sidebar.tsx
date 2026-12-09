@@ -21,6 +21,7 @@ import { useChat } from "./use-chat";
 import { ChatTransport, DebugTransport } from "./transport";
 import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
+import { ChatPath, newPageVisitId } from "./chat-contract";
 
 import "./chat-sidebar.scss";
 
@@ -32,41 +33,33 @@ interface IProps {
   identity: ChatIdentity;   // {source, key, ownerFields, activityUrl}
 }
 
-// djb2 — a stable, dependency-free string hash. Only used to namespace conversations for an activity
-// with no `id` (see `activityId` below); nothing security-relevant depends on it.
-const hashString = (s: string): string => {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) {
-    h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
-  }
-  return h.toString(36);
-};
-
 export const ChatSidebar: React.FC<IProps> = (props) => {
   const { fullWidth, activity, page, hints, identity } = props;
   const push = fullWidth;
   const [open, setOpen] = useState(false);
   const launcherRef = useRef<HTMLButtonElement>(null);
 
-  // An id-less activity falls back to a hash of its URL rather than a shared "standalone" literal,
-  // which would namespace every id-less activity into the SAME conversation bucket. Unreachable on
-  // the live path today (id-less sample activities have no activityUrl, so they take the debug
-  // transport, and the server needs a real id) — this is just a safe default if that ever changes.
-  const activityId = activity.id
-    ?? (identity.activityUrl ? `url-${hashString(identity.activityUrl)}` : "standalone");
-  // Chat requires a real URL-based activity fetchable server-side; the bundled sample activities
-  // aren't, so fall back to the debug transport when there's no activityUrl (or ?chatDebug).
-  const useDebug = resolveChatDebug() || !identity.activityUrl;
+  const activityId = activity.id;
+  // Chat requires a real URL-based activity with a numeric id, fetchable server-side; the bundled
+  // sample activities aren't, so fall back to the debug transport for them (or under ?chatDebug).
+  const useDebug = resolveChatDebug() || !identity.activityUrl || typeof activityId !== "number";
+  // A new page visit id each time the student enters a page.
+  const visit = useRef<{ pageId: number; id: string }>();
+  if (visit.current?.pageId !== page.id) visit.current = { pageId: page.id, id: newPageVisitId() };
+  const pageVisitId = visit.current.id;
 
   // Re-key the transport per page (activityId + pageId) → hard conversation swap on navigation.
   const transport: ChatTransport = useMemo(() => {
-    if (useDebug) {
+    if (useDebug || typeof activityId !== "number") {
       return new DebugTransport({ activity, page, hints });
     }
+    const path: ChatPath = identity.learner
+      ? { kind: "learner", source: identity.source, ...identity.learner }
+      : { kind: "anonymous", source: identity.source, key: identity.key, activityId, pageId: page.id };
     return new FirestoreTransport({
-      key: identity.key,
+      path,
       activityId,
-      pageId: page.id,
+      getLive: () => ({ pageId: page.id, pageVisitId, hints }),
       ownerFields: identity.ownerFields,
       // NOTE: consumed HOST-ONLY server-side — `resolveActivityUrl` rebuilds
       // `https://{host}/api/v1/activities/{id}.json` from the authoritative path param rather than
@@ -74,19 +67,16 @@ export const ChatSidebar: React.FC<IProps> = (props) => {
       // two identity branches can hand over differently-shaped URLs harmlessly. Do not "normalize"
       // these into something the server's AUTHORING_HOSTS allowlist would reject.
       activityUrl: identity.activityUrl,
-      hints,
     });
     // Depend on the PRIMITIVE hint/owner-field values (not the object identities) so the transport
     // rebuilds and picks up fresh orientation metadata when it loads asynchronously (e.g. sequence
     // title/index arriving after mount) — while still hard-swapping the conversation on page nav.
-    // `identity.source` is deliberately in the deps but NOT passed to the transport: the Firestore
-    // paths come from module-level `portalData`, so a change of effective source must rebuild the
-    // transport (re-resolving those paths) even though nothing reads it here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    useDebug, identity.source, identity.key, activityId, page.id,
+    useDebug, identity.source, identity.key, activityId, page.id, pageVisitId,
+    identity.learner?.uid, identity.learner?.offeringId,
     identity.ownerFields.run_key, identity.ownerFields.platform_user_id,
-    identity.ownerFields.platform_id, identity.ownerFields.context_id,
+    identity.ownerFields.platform_id, identity.ownerFields.context_id, identity.ownerFields.resource_link_id,
     hints.sequenceTitle, hints.activityTitle, hints.activityIndex, hints.activityCount,
   ]);
 

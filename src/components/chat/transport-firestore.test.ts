@@ -1,13 +1,15 @@
 import {
-  FirestoreTransport, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs,
+  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kRecoveryUnavailable, kResubscribeBaseMs, kReplyTimeoutMs,
+  kSendWhileRecoveryOffered,
 } from "./transport-firestore";
-import { ChatStatus, ChatTurn } from "./transport";
+import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
+import { ChatPath, DeliveryState, noticeText } from "./chat-contract";
+import { ChatOwnerFields } from "./chat-eligibility";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
-let parentExists = false;
-const parentSet = jest.fn(async (data: any) => { parentSetData = data; parentExists = true; });
-let parentSetData: any;
+// The paths the ref helpers were called with, so a test can assert which conversation is read.
+const refPaths: ChatPath[] = [];
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
 let messagesErrorCb: ((err: any) => void) | undefined;
 let parentSnapshotCb: ((doc: any) => void) | undefined;
@@ -30,29 +32,47 @@ jest.mock("../../firebase-db", () => {
       return () => { messagesSnapshotCb = undefined; messagesErrorCb = undefined; };
     },
   };
+  // No `set`, `update` or `get`: AP never writes or probes the parent, so a call would throw.
   return {
-    getChatMessagesRef: () => ({ ...query, add: async (doc: any) => { messageAdds.push(doc); } }),
-    getChatParentRef: () => ({
-      onSnapshot: (cb: (doc: any) => void, err: (e: any) => void) => {
-        parentAttachCount++;
-        parentSnapshotCb = cb; parentErrorCb = err;
-        return () => { parentSnapshotCb = undefined; parentErrorCb = undefined; };
-      },
-      get: async () => ({ exists: parentExists }),
-      set: parentSet,
-    }),
+    getChatMessagesRef: (path: ChatPath) => {
+      refPaths.push(path);
+      return { ...query, add: async (doc: any) => { messageAdds.push(doc); } };
+    },
+    getChatParentRef: (path: ChatPath) => {
+      refPaths.push(path);
+      return {
+        onSnapshot: (cb: (doc: any) => void, err: (e: any) => void) => {
+          parentAttachCount++;
+          parentSnapshotCb = cb; parentErrorCb = err;
+          return () => { parentSnapshotCb = undefined; parentErrorCb = undefined; };
+        },
+      };
+    },
     chatServerTimestamp: () => "SERVER_TS",
   };
 });
 
-const makeTransport = () => new FirestoreTransport({
-  key: "run-key-123456",
+const kActivityUrl = "https://authoring.concord.org/activities/9.json";
+const kHints = {
+  sequenceTitle: "Seq", activityTitle: "Act", activityIndex: 1, activityCount: 3, pageNumber: 2, pageCount: 5,
+};
+const kAnonymousPath: ChatPath = { kind: "anonymous", source: "s", key: "run-key-123456", activityId: 9, pageId: 2000 };
+const kLearnerPath: ChatPath = { kind: "learner", source: "s", uid: "uid-1", offeringId: "77" };
+const kLearnerOwner: ChatOwnerFields = {
+  platform_id: "https://portal", platform_user_id: "555", context_id: "class-hash", resource_link_id: "77",
+};
+
+let live: ChatLiveContext;
+
+const makeTransport = (path: ChatPath = kAnonymousPath,
+    ownerFields: ChatOwnerFields = { run_key: "run-key-123456" }) => new FirestoreTransport({
+  path,
+  ownerFields,
   activityId: 9,
-  pageId: 2000,
-  ownerFields: { run_key: "run-key-123456" },
-  activityUrl: "https://authoring.concord.org/activities/9.json",
-  hints: { sequenceTitle: "Seq", activityTitle: "Act", activityIndex: 1, activityCount: 3 },
+  activityUrl: kActivityUrl,
+  getLive: () => live,
 });
+const makeLearnerTransport = () => makeTransport(kLearnerPath, kLearnerOwner);
 
 const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>) => {
   messagesSnapshotCb?.({
@@ -64,6 +84,8 @@ const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>)
       })),
   });
 };
+
+const emitParent = (data?: any) => parentSnapshotCb?.({ exists: !!data, data: () => data });
 
 // Firestore TERMINATES an onSnapshot listener after invoking its error callback: it can never fire
 // again, and NOTHING arrives on that listener until something re-attaches. Model that contract by
@@ -83,12 +105,13 @@ const emitMessagesError = (err: any) => {
   cb?.(err);
 };
 
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
 describe("FirestoreTransport", () => {
   beforeEach(() => {
     messageAdds.length = 0;
-    parentExists = false;
-    parentSetData = undefined;
-    parentSet.mockClear();
+    refPaths.length = 0;
+    live = { pageId: 2000, pageVisitId: "visit-1", hints: kHints };
     messagesWhere = [];
     messagesAttachCount = 0;
     parentAttachCount = 0;
@@ -106,13 +129,11 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
-  it("treats a permission-denied PARENT read as idle (conversation not created yet), not error", () => {
+  it("treats a permission-denied PARENT read as idle, not error", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
     transport.subscribe(() => undefined, s => statuses.push(s.status));
-    // A fresh page's parent doc doesn't exist yet; the anonymous read is denied — benign, not a tutor
-    // outage.
     emitParentError({ code: "permission-denied", message: "denied" });
     expect(statuses[statuses.length - 1]).toBe("idle");
     // The listener is now dead, so the re-attach must happen before another error can be delivered.
@@ -125,9 +146,9 @@ describe("FirestoreTransport", () => {
     jest.useRealTimers();
   });
 
-  // The parent listener carries the ONLY authoritative tutor-error signal. Attached once in
-  // subscribe(), it dies on the fresh-page denial and, without a re-attach, status:"error" is
-  // unreachable for the life of the mount — the student watches a typing indicator forever.
+  // The parent listener carries the ONLY authoritative tutor-error signal. Once an error terminates
+  // it, status:"error" is unreachable without a re-attach, and the student watches a typing
+  // indicator forever.
   it("re-attaches the parent listener after it is terminated, and then sees status:error", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
@@ -318,79 +339,302 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
-  it("creates the parent with owner fields ONLY (never status) then writes a user doc", async () => {
-    const transport = makeTransport();
-    await transport.sendUserMessage("what is this?");
-    // parent created with owner fields, no status/lock fields
-    expect(parentSetData).toEqual({ run_key: "run-key-123456" });
-    // user message carries refs + display-only hints + owner fields, and no status
-    expect(messageAdds).toHaveLength(1);
-    expect(messageAdds[0]).toMatchObject({
-      kind: "user",
-      text: "what is this?",
-      createdAt: "SERVER_TS",
-      activityUrl: "https://authoring.concord.org/activities/9.json",
-      activityId: 9,
-      pageId: 2000,
-      sequenceTitle: "Seq",
-      activityTitle: "Act",
-      activityIndex: 1,
-      activityCount: 3,
-      run_key: "run-key-123456",
+  describe("on a learner path", () => {
+    it("reads and writes the learner offering conversation", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      await transport.sendUserMessage("hi");
+      expect(refPaths.length).toBeGreaterThan(0);
+      refPaths.forEach(path => expect(path).toEqual(kLearnerPath));
+      expect(messagesWhere).toContainEqual(["platform_user_id", "==", "555"]);
+      expect(messagesWhere).toContainEqual(["platform_id", "==", "https://portal"]);
+      transport.dispose();
     });
-    expect(messageAdds[0].status).toBeUndefined();
+
+    it("stamps the activity, page, visit and offering on user, log and recovery docs", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      await transport.sendUserMessage("hi");
+      transport.forwardLog({ interactive_id: "int-1", interactive_url: "u", action: "changed" });
+      await flush();
+      emitParent({ status: "error", delivery: { id: "d1", messageId: "m1", state: "failed", code: "X" } });
+      await transport.recover("continue");
+      expect(messageAdds.map(d => d.kind)).toEqual(["user", "log", "recovery"]);
+      messageAdds.forEach(doc => expect(doc).toMatchObject({
+        activityId: 9, pageId: 2000, pageVisitId: "visit-1", resource_link_id: "77", platform_user_id: "555",
+      }));
+      expect(messageAdds[0].activityUrl).toBe(kActivityUrl);
+      expect(messageAdds[1].activityUrl).toBe(kActivityUrl);
+      transport.dispose();
+    });
+
+    it("reads the page at write time, so one transport serves every page", async () => {
+      const transport = makeLearnerTransport();
+      await transport.sendUserMessage("on page one");
+      live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+      await transport.sendUserMessage("on page two");
+      expect(messageAdds.map(d => [d.pageId, d.pageVisitId])).toEqual([[2000, "visit-1"], [2001, "visit-2"]]);
+    });
   });
 
-  // The common real-world sequence: subscribe on a fresh page (parent absent → denied → listener
-  // dead), then the student sends. Creating the parent makes it readable again, so revive the
-  // listener immediately rather than waiting out the backoff.
-  it("revives the dead parent listener as soon as ensureParent creates the doc", async () => {
+  describe("on the anonymous path", () => {
+    it("stamps the run key and visit, and no offering", async () => {
+      const transport = makeTransport();
+      await transport.sendUserMessage("hi");
+      transport.forwardLog({ interactive_id: "int-1", interactive_url: "u", action: "changed" });
+      await flush();
+      expect(messageAdds).toHaveLength(2);
+      messageAdds.forEach(doc => {
+        expect(doc).toMatchObject({ run_key: "run-key-123456", pageVisitId: "visit-1" });
+        expect(doc).not.toHaveProperty("resource_link_id");
+      });
+      expect(messageAdds[1]).toMatchObject({ kind: "log", activityId: 9, pageId: 2000, activityUrl: kActivityUrl });
+      expect(refPaths.length).toBeGreaterThan(0);
+      refPaths.forEach(path => expect(path).toEqual(kAnonymousPath));
+    });
+
+    it("carries a read-back turn's activity and page", () => {
+      const transport = makeTransport();
+      const turns: ChatTurn[][] = [];
+      transport.subscribe(t => turns.push(t), () => undefined);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi", activityId: 9, pageId: 2000 } }]);
+      expect(turns[turns.length - 1][0]).toMatchObject({ activityId: 9, pageId: 2000 });
+      transport.dispose();
+    });
+
+    it("drops an activity or page that is not a number", () => {
+      const transport = makeTransport();
+      const turns: ChatTurn[][] = [];
+      transport.subscribe(t => turns.push(t), () => undefined);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi", activityId: "9", pageId: "2000" } }]);
+      const [turn] = turns[turns.length - 1];
+      expect(turn).not.toHaveProperty("activityId");
+      expect(turn).not.toHaveProperty("pageId");
+      transport.dispose();
+    });
+  });
+
+  it.each([
+    ["a learner", makeLearnerTransport, [
+      "platform_id", "platform_user_id", "context_id", "resource_link_id",
+    ]],
+    ["an anonymous run", () => makeTransport(), ["run_key"]],
+  ])("writes exactly the user doc fields for %s, never the page number hints", async (_, make, owner) => {
+    const transport = make();
+    await transport.sendUserMessage("what is this?");
+    expect(messageAdds).toHaveLength(1);
+    expect(Object.keys(messageAdds[0]).sort()).toEqual([
+      "kind", "text", "createdAt", "activityUrl", "activityId", "pageId", "pageVisitId",
+      "sequenceTitle", "activityTitle", "activityIndex", "activityCount", ...owner,
+    ].sort());
+    expect(messageAdds[0]).toMatchObject({
+      kind: "user", text: "what is this?", createdAt: "SERVER_TS", sequenceTitle: "Seq", activityTitle: "Act",
+      activityIndex: 1, activityCount: 3,
+    });
+  });
+
+  it("never writes the parent", async () => {
     const transport = makeTransport();
     transport.subscribe(() => undefined, () => undefined);
     emitParentError({ code: "permission-denied", message: "denied" });
-    expect(parentSnapshotCb).toBeUndefined();
-
-    await transport.sendUserMessage("what is this?");
-    expect(parentAttachCount).toBe(2);
-    expect(parentSnapshotCb).toBeDefined();
-    transport.dispose();
-  });
-
-  // The denial schedules a retry AND ensureParent() revives the listener on the first send, so on a
-  // fresh page both race to re-attach. Whichever loses must not tear down the live listener: that is an
-  // unsubscribe plus a fresh Firestore listen, and a re-delivered snapshot that can bounce the status.
-  it("does not re-attach the parent listener when ensureParent already revived it", async () => {
-    jest.useFakeTimers();
-    const transport = makeTransport();
-    transport.subscribe(() => undefined, () => undefined);
-    expect(parentAttachCount).toBe(1);
-
-    emitParentError({ code: "permission-denied", message: "denied" }); // schedules a retry
-    await transport.sendUserMessage("what is this?");                  // revives it first
-    expect(parentAttachCount).toBe(2);
-
-    jest.advanceTimersByTime(kResubscribeBaseMs * 4); // the pending retry fires...
-    expect(parentAttachCount).toBe(2);                // ...and finds the listener already live
-    expect(parentSnapshotCb).toBeDefined();           // the live listener was left intact
-    transport.dispose();
-    jest.useRealTimers();
-  });
-
-  it("does not re-create the parent when it already exists", async () => {
-    parentExists = true;
-    const transport = makeTransport();
-    await transport.sendUserMessage("hello");
-    expect(parentSet).not.toHaveBeenCalled();
+    await transport.sendUserMessage("hi");
     expect(messageAdds).toHaveLength(1);
+    transport.dispose();
   });
 
-  it("forwards a log as a kind:log doc with owner fields", async () => {
-    parentExists = true;
+  it("maps highlights, keeping valid labels only", () => {
     const transport = makeTransport();
-    transport.forwardLog({ interactive_id: "int-1", interactive_url: "https://wildfire.concord.org/", action: "changed", value: 2, data: { a: 1 } });
-    // forwardLog is fire-and-forget; flush the async chain (ensureParent + add).
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(messageAdds.some(d => d.kind === "log" && d.interactive_id === "int-1" && d.run_key === "run-key-123456")).toBe(true);
+    const turns: ChatTurn[][] = [];
+    transport.subscribe(t => turns.push(t), () => undefined);
+    emitMessages([
+      { id: "a1", data: { kind: "assistant", userText: "look", highlights: [{ label: "Wind", op: "focus" }, { label: " " }] } },
+      { id: "a2", data: { kind: "assistant", userText: "plain", highlights: [] } },
+    ]);
+    const [a1, a2] = turns[turns.length - 1];
+    expect(a1.highlights).toEqual([{ label: "Wind", op: "focus" }]);
+    expect(a2).not.toHaveProperty("highlights");
+    transport.dispose();
+  });
+
+  it("shows a delivery notice as a system turn in the contract's wording", () => {
+    const transport = makeTransport();
+    const turns: ChatTurn[][] = [];
+    transport.subscribe(t => turns.push(t), () => undefined);
+    emitMessages([{ id: "n1", data: { kind: "delivery", notice: "unknown", resolved: true, resolution: "recovered", pageId: 2000 } }]);
+    expect(turns[turns.length - 1]).toEqual([
+      { id: "n1", sender: "system", text: noticeText("unknown", "recovered"), pageId: 2000 },
+    ]);
+    transport.dispose();
+  });
+
+  it("ends the wait on a resolved notice, but not on an unresolved one", () => {
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    const user = { id: "u1", data: { kind: "user", text: "hi" } };
+    emitMessages([user, { id: "n1", data: { kind: "delivery", notice: "unknown", resolved: false } }]);
+    expect(statuses[statuses.length - 1]).toBe("generating");
+    emitMessages([user, { id: "n1", data: { kind: "delivery", notice: "failed", resolved: true, resolution: "continued" } }]);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    transport.dispose();
+  });
+
+  describe("conversation state", () => {
+    const delivery = (state: DeliveryState) => ({ id: "d1", messageId: "u1", state, code: "CODE" });
+    const subscribe = (transport: FirestoreTransport) => {
+      const states: ChatConversationState[] = [];
+      transport.subscribe(() => undefined, s => states.push(s));
+      return () => states[states.length - 1];
+    };
+
+    it("reports the parent's error code with status:error", () => {
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+      expect(last()).toEqual({ status: "error", errorCode: "PROVIDER_ERROR", recoveryOffered: false });
+      emitParent({ status: "error", errorCode: "provider error" });
+      expect(last()).toEqual({ status: "error", recoveryOffered: false });
+      transport.dispose();
+    });
+
+    it("reports a read error as CLIENT_READ_FAILED", () => {
+      jest.useFakeTimers();
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitMessagesError({ code: "unavailable", message: "network" });
+      expect(last()).toMatchObject({ status: "error", errorCode: "CLIENT_READ_FAILED" });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("reports a timeout with no delivery as CLIENT_TIMEOUT", () => {
+      jest.useFakeTimers();
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      expect(last()).toEqual({ status: "error", errorCode: "CLIENT_TIMEOUT", recoveryOffered: false });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("does not offer recovery while the turn is generating, until the reply timeout", () => {
+      jest.useFakeTimers();
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+      emitParent({ status: "generating", delivery: delivery("unknown") });
+      expect(last()).toMatchObject({ status: "generating", recoveryOffered: false });
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      expect(last()).toMatchObject({ status: "error", recoveryOffered: true });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("offers recovery for a delivery with status:error", () => {
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitParent({ status: "error", errorCode: "PROVIDER_ERROR", delivery: delivery("retryable") });
+      expect(last()).toEqual({
+        status: "error", errorCode: "PROVIDER_ERROR", delivery: delivery("retryable"), recoveryOffered: true,
+      });
+      transport.dispose();
+    });
+
+    it("offers a closed session with status:idle", () => {
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitParent({ status: "idle", delivery: delivery("closed") });
+      expect(last()).toEqual({ status: "idle", delivery: delivery("closed"), recoveryOffered: true });
+      transport.dispose();
+    });
+
+    it.each(["retryable", "unknown", "blocked", "failed", "closed"] as DeliveryState[])(
+      "round-trips the %s delivery state", state => {
+        const transport = makeTransport();
+        const last = subscribe(transport);
+        emitParent({ status: "idle", delivery: { ...delivery(state), requestId: "r1" } });
+        expect(last().delivery).toEqual({ ...delivery(state), requestId: "r1" });
+        transport.dispose();
+      });
+  });
+
+  describe("recover", () => {
+    it("writes the control with the current delivery id", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+      await transport.recover("retry");
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ kind: "recovery", action: "retry", recoveryId: "d7", createdAt: "SERVER_TS" });
+      transport.dispose();
+    });
+
+    it("refuses a mismatched action and a missing delivery", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
+      emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "failed", code: "X" } });
+      await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
+      emitParent({ status: "error", delivery: { id: "d8", messageId: "u1", state: "blocked", code: "X" } });
+      await expect(transport.recover("continue")).rejects.toThrow(kRecoveryUnavailable);
+      expect(messageAdds).toHaveLength(0);
+      transport.dispose();
+    });
+
+    it("restarts the reply timeout for the pending message", async () => {
+      jest.useFakeTimers();
+      const transport = makeLearnerTransport();
+      const statuses: ChatStatus[] = [];
+      transport.subscribe(() => undefined, s => statuses.push(s.status));
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      emitParent({ status: "generating", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+      expect(statuses[statuses.length - 1]).toBe("error");
+      await transport.recover("retry");
+      expect(statuses[statuses.length - 1]).toBe("generating");
+      jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+      expect(statuses[statuses.length - 1]).toBe("generating");
+      jest.advanceTimersByTime(1);
+      expect(statuses[statuses.length - 1]).toBe("error");
+      transport.dispose();
+      jest.useRealTimers();
+    });
+  });
+
+  it("refuses a send while the recovery row shows, but not while a turn is merely in progress", async () => {
+    const transport = makeLearnerTransport();
+    transport.subscribe(() => undefined, () => undefined);
+    emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+    emitParent({ status: "generating", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+    await transport.sendUserMessage("still thinking?");
+    emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+    await expect(transport.sendUserMessage("hello?")).rejects.toThrow(kSendWhileRecoveryOffered);
+    expect(messageAdds).toHaveLength(1);
+    transport.dispose();
+  });
+
+  it("reports the live page and visit to the log forwarder", () => {
+    const transport = makeTransport();
+    expect(transport.currentPageId()).toBe(2000);
+    expect(transport.currentPageVisitId()).toBe("visit-1");
+    live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+    expect(transport.currentPageId()).toBe(2001);
+    expect(transport.currentPageVisitId()).toBe("visit-2");
+  });
+
+  it("forwards a log stamped with the page it was queued on", async () => {
+    const transport = makeTransport();
+    live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+    transport.forwardLog({
+      interactive_id: "int-1", interactive_url: "https://wildfire.concord.org/", action: "changed", value: 2,
+      data: { a: 1 }, pageId: 2000, pageVisitId: "visit-1",
+    });
+    await flush();
+    expect(messageAdds).toHaveLength(1);
+    expect(messageAdds[0]).toMatchObject({
+      kind: "log", interactive_id: "int-1", pageId: 2000, pageVisitId: "visit-1", run_key: "run-key-123456",
+    });
   });
 
   // The subscription stays alive while the panel is closed (the launcher's pending dot needs it), so

@@ -11,10 +11,15 @@ export interface ChatLogPayload {
   action: string;
   value?: unknown;
   data?: unknown;
+  // The page and page visit the emitting interactive was on when the log was queued.
+  pageId?: number;
+  pageVisitId?: string;
 }
 
 export interface ChatLogSink {
   forwardLog(payload: ChatLogPayload): void;
+  currentPageId?(): number;
+  currentPageVisitId?(): string;
 }
 
 // Viewport-visibility log actions emitted by the shared interactive runtime (not by any sim's domain
@@ -112,8 +117,15 @@ export const forwardInteractiveLog = (params: {
 }): void => {
   const sink = getChatLogSink();
   if (!sink) return;
-  const payload = buildForwardedLog(params);
-  if (!payload) return;
+  const built = buildForwardedLog(params);
+  if (!built) return;
+  // Stamped now: only the current page's interactives are mounted, so the log came from it, and a
+  // page change before the coalesce window closes must not move it to the next page.
+  const pageId = sink.currentPageId?.();
+  const pageVisitId = sink.currentPageVisitId?.();
+  const payload: ChatLogPayload = {
+    ...built, ...(pageId != null ? { pageId } : {}), ...(pageVisitId != null ? { pageVisitId } : {}),
+  };
   const key = coalesceKey(payload);
   const entry = pendingLogs.get(key);
   if (entry) {

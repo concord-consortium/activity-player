@@ -90,6 +90,30 @@ describe("chat log sink registry", () => {
     expect(forwarded[0].action).toBe("did thing");
   });
 
+  it("stamps the page and visit the log was queued on, even if the page changes before it flushes", () => {
+    const forwarded: ChatLogPayload[] = [];
+    let page = { id: 1, visit: "visit-a" };
+    registerChatLogSink({
+      forwardLog: (p: ChatLogPayload) => forwarded.push(p),
+      currentPageId: () => page.id,
+      currentPageVisitId: () => page.visit,
+    });
+    logOnce("did thing", 1);
+    page = { id: 2, visit: "visit-b" };
+    jest.advanceTimersByTime(kLogCoalesceMs);
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]).toMatchObject({ pageId: 1, pageVisitId: "visit-a" });
+  });
+
+  it("leaves the page off when the sink does not report one", () => {
+    const forwarded: ChatLogPayload[] = [];
+    registerChatLogSink({ forwardLog: (p: ChatLogPayload) => forwarded.push(p) });
+    logOnce("did thing", 1);
+    jest.advanceTimersByTime(kLogCoalesceMs);
+    expect(forwarded[0]).not.toHaveProperty("pageId");
+    expect(forwarded[0]).not.toHaveProperty("pageVisitId");
+  });
+
   // Every forwarded log is a Firestore write plus a report-service function invocation that bills its
   // own tutor turn, so a burst (a slider dragged across its range) must collapse to one doc.
   it("coalesces a burst of the same action into a single forward carrying the latest value", () => {

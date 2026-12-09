@@ -1,31 +1,52 @@
 // Live FirestoreTransport — the real transport behind the same interface as DebugTransport (no UI
 // changes). Also carries the log `forwardLog` write path.
 //
-// Send:    ensure the per-page parent doc exists (owner fields ONLY — never `status`, which is
-//          function-owned), then `add()` a `user` message doc with the client-sent refs +
-//          display-only orientation hints + owner fields.
-// Receive: onSnapshot on the messages subcollection (ordered by createdAt); render `user` +
-//          non-null `assistant` docs. Reload restores history via the same subscription.
-// Status:  onSnapshot on the parent doc's `status` — authoritative generating|idle|error.
+// Send:    `add()` a `user` message doc with the client-sent refs, the page and page visit,
+//          display-only orientation hints and owner fields. The backend creates the parent doc.
+// Receive: onSnapshot on the messages subcollection (ordered by createdAt); render `user`,
+//          non-null `assistant` and `delivery` notice docs. Reload restores history via the same
+//          subscription.
+// Status:  onSnapshot on the parent doc's `status`, `errorCode` and `delivery`.
 //
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
-// the first error — including the denied read of a not-yet-created parent doc, which happens on
-// EVERY fresh page. See attachParent()/scheduleReattach().
+// the first error. See scheduleReattach().
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import {
+  ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, noticeText, readChatDelivery,
+  readErrorCode, readHighlights, recoveryAction
+} from "./chat-contract";
+
+export interface ChatLiveContext {
+  pageId: number;
+  pageVisitId: string;
+  hints: OrientationHints;
+  panelOpen?: boolean;
+}
 
 export interface FirestoreTransportOptions {
-  key: string;
-  activityId: string | number;
-  pageId: string | number;
+  path: ChatPath;
   ownerFields: ChatOwnerFields;
   activityUrl?: string;
-  hints: OrientationHints;
+  // An activity change remounts the sidebar and builds a new transport, so the activity is fixed.
+  activityId: number;
+  // Read at write time, so one transport serves every page of the activity.
+  getLive: () => ChatLiveContext;
 }
+
+export const kSendWhileRecoveryOffered = "Resolve the saved message before sending another one.";
+export const kRecoveryUnavailable = "This recovery action is no longer available.";
+
+const numberField = (value: unknown) => (typeof value === "number" ? value : undefined);
+const placeFields = (d: any) => {
+  const activityId = numberField(d.activityId);
+  const pageId = numberField(d.pageId);
+  return { ...(activityId != null ? { activityId } : {}), ...(pageId != null ? { pageId } : {}) };
+};
 
 // Bounded re-subscribe. Without it a single transient `unavailable` permanently kills the
 // conversation until the student navigates away.
@@ -38,21 +59,20 @@ export const kReplyTimeoutMs = 75000;
 export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private unsubMessages?: () => void;
   private unsubParent?: () => void;
-  private parentEnsured?: Promise<void>;
   // Combined status inputs: the authoritative parent `status`, plus an optimistic check on the RAW
   // doc stream (a just-sent `user` doc with no following doc yet). Using the raw stream — not the
   // filtered render list — means a `userText:null` reply clears "awaiting" even though it renders
   // nothing, so the typing indicator can't spin forever.
   private parentStatus: ChatStatus = "idle";
+  private parentErrorCode?: string;
+  private delivery?: ChatDelivery;
+  private recoveryOffered = false;
   private awaitingReply = false;
   private onState?: (state: ChatConversationState) => void;
   private onTurns?: (turns: ChatTurn[]) => void;
   // Per-listener read-failure flags (kept separate so a recovered listener clears only its own).
   private messagesReadError = false;
   private parentReadError = false;
-  // False from the moment the parent listener errors (Firestore has torn it down) until it is
-  // re-attached, so ensureParent() knows whether it needs to revive it.
-  private parentListenerLive = false;
   private messagesAttempts = 0;
   private parentAttempts = 0;
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -63,10 +83,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private pendingUserId?: string;
   private disposed = false;
 
+  private lastUserId?: string;
+
   constructor(private readonly opts: FirestoreTransportOptions) {}
 
   private emitStatus() {
-    if (!this.onState) return;
     // The typing indicator means "the tutor is preparing a reply to the student's message" — driven by
     // an outstanding user turn (`awaitingReply`), NOT by the parent `status` field on its own. The
     // function also flips status→"generating" while SILENTLY processing forwarded interactive logs
@@ -75,15 +96,26 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     //
     // A failed read and a timed-out wait are both surfaced as `error` rather than left as a healthy
     // -looking idle/generating: a chat that will never render anything, and a wait that will never
-    // end, are both tutor failures from the student's point of view.
-    const failed = this.parentStatus === "error" || this.messagesReadError
-      || this.parentReadError || this.replyTimedOut;
-    const effective: ChatStatus = failed ? "error" : this.awaitingReply ? "generating" : "idle";
-    this.onState({ status: effective, recoveryOffered: false });
+    // end, are both tutor failures from the student's point of view. A delivery takes over from the
+    // timeout once the turn is no longer in progress: the recovery row explains it instead.
+    const delivery = this.delivery;
+    const inProgress = this.parentStatus === "generating" && !this.replyTimedOut;
+    const recoveryOffered = !!delivery && !inProgress;
+    const failed = (recoveryOffered && delivery.state !== "closed") || this.parentStatus === "error"
+      || this.messagesReadError || this.parentReadError || (this.replyTimedOut && !delivery);
+    const status: ChatStatus = failed ? "error" : recoveryOffered ? "idle" : this.awaitingReply ? "generating" : "idle";
+    const errorCode = this.messagesReadError || this.parentReadError ? kClientReadFailedCode
+      : this.parentStatus === "error" ? this.parentErrorCode
+      : this.replyTimedOut ? kClientTimeoutCode : undefined;
+    this.recoveryOffered = recoveryOffered;
+    const state: ChatConversationState = {
+      status, recoveryOffered, ...(errorCode ? { errorCode } : {}), ...(delivery ? { delivery } : {}),
+    };
+    this.onState?.(state);
   }
 
   private messagesRef() {
-    return getChatMessagesRef(this.opts.key, this.opts.activityId, this.opts.pageId);
+    return getChatMessagesRef(this.opts.path);
   }
   // The messages subscription is a `list`, so the Firestore rules evaluate `studentWorkRead()` against
   // the QUERY, not a concrete doc. If the query isn't constrained by the owner field, `anonymousRead()`
@@ -91,7 +123,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // `request.auth.token` — null on an anonymous (unauthenticated) run — and the whole read is denied
   // (surfacing as the generic "tutor unavailable"). Constraining by the owner field (exactly as
   // `getAnswerDocsQuery` does) lets the matching read branch short-circuit before touching null auth.
-  // All doc kinds (user/assistant/log) carry owner fields, so nothing is filtered out.
+  // Every doc kind carries owner fields, so nothing is filtered out.
   private messagesQuery() {
     const q = this.messagesRef().orderBy("createdAt");
     const { run_key, platform_user_id, platform_id } = this.opts.ownerFields;
@@ -104,7 +136,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     return q;
   }
   private parentRef() {
-    return getChatParentRef(this.opts.key, this.opts.activityId, this.opts.pageId);
+    return getChatParentRef(this.opts.path);
   }
 
   // The messages subscription is a `list`, so there is no "the doc doesn't exist yet" case here: a
@@ -118,15 +150,12 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.scheduleReattach("messages");
   }
 
-  // The parent read is a single-doc `get`, where `permission-denied` IS the expected benign case: on a
-  // fresh page the parent doc is absent until the function creates it (first send), and the rules deny
-  // an anonymous read of a missing doc — the same denial `ensureParent()` swallows. Treat that as
-  // `idle` (no conversation yet) rather than "tutor unavailable"; any other code (network `unavailable`,
-  // etc.) is a real read failure worth showing. Either way the listener is now dead, so re-attach:
-  // otherwise the authoritative `status:"error"` is unreachable for the rest of this mount.
+  // A `permission-denied` parent read is treated as `idle` (no conversation yet); any other code
+  // (network `unavailable`, etc.) is a real read failure worth showing. Either way the listener is
+  // now dead, so re-attach: otherwise the authoritative `status:"error"` is unreachable for the rest
+  // of this mount.
   private onParentError(err: { code?: string; message?: string }) {
     console.warn(`[chat] parent read error (${err.code}):`, err.message);
-    this.parentListenerLive = false;
     if (err.code === "permission-denied") {
       this.parentStatus = "idle";
     } else {
@@ -150,14 +179,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       if (this.disposed) return;
       if (which === "messages") {
         this.attachMessages();
-      } else if (!this.parentListenerLive) {
+      } else {
         this.attachParent();
       }
-      // else: ensureParent() already revived the parent listener before this timer fired. That is the
-      // COMMON fresh-page ordering — the denial schedules this retry, then the student's first send
-      // creates the doc and re-attaches immediately. Re-attaching a live listener is pure churn: an
-      // unsubscribe plus a fresh Firestore listen, and a re-delivered snapshot that can bounce the
-      // status in the UI. The messages listener has no equivalent revival path, so it has no guard.
     }, kResubscribeBaseMs * Math.pow(2, attempts - 1));
     this.retryTimers.add(timer);
   }
@@ -181,13 +205,24 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
           if (d.kind === "user") {
             lastUserIdx = idx;
             lastUserId = doc.id;
-            turns.push({ id: doc.id, sender: "user", text: d.text ?? "", pending: doc.metadata.hasPendingWrites });
+            turns.push({
+              id: doc.id, sender: "user", text: d.text ?? "", pending: doc.metadata.hasPendingWrites, ...placeFields(d),
+            });
           } else if (d.kind === "assistant") {
             lastAssistantIdx = idx;
             // `assistant` docs with userText === null are silent replies — they clear the wait but render nothing.
-            if (d.userText != null) turns.push({ id: doc.id, sender: "assistant", text: d.userText });
+            if (d.userText != null) {
+              const highlights = readHighlights(d.highlights);
+              turns.push({
+                id: doc.id, sender: "assistant", text: d.userText, ...placeFields(d), ...(highlights ? { highlights } : {}),
+              });
+            }
+          } else if (d.kind === "delivery") {
+            // A resolved notice ends the wait it answered; an unresolved one leaves it to the recovery row.
+            if (d.resolved === true) lastAssistantIdx = idx;
+            turns.push({ id: doc.id, sender: "system", text: noticeText(d.notice, d.resolution), ...placeFields(d) });
           }
-          // `log` docs render nothing and are ignored for the wait computation below.
+          // `log`, `recovery` and `receipt` docs render nothing and are ignored for the wait computation below.
           idx++;
         });
         // Awaiting a visible reply when the last typed `user` doc is newer than the last `assistant` doc
@@ -195,6 +230,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         // trailing `log` doc (forwarded telemetry) neither clears it during a real wait nor pins it on
         // after a completed reply.
         this.awaitingReply = lastUserIdx > lastAssistantIdx;
+        this.lastUserId = lastUserId;
         this.updateReplyTimeout(this.awaitingReply ? lastUserId : undefined);
         this.onTurns?.(turns);
         this.emitStatus();
@@ -206,13 +242,15 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private attachParent() {
     if (this.disposed) return;
     this.unsubParent?.();
-    this.parentListenerLive = true;
     this.unsubParent = this.parentRef().onSnapshot(
       doc => {
         this.parentAttempts = 0;
         this.parentReadError = false;
-        const status = doc.exists ? (doc.data() as any)?.status : undefined;
+        const data = doc.exists ? (doc.data() as any) : undefined;
+        const status = data?.status;
         this.parentStatus = status === "generating" ? "generating" : status === "error" ? "error" : "idle";
+        this.parentErrorCode = readErrorCode(data?.errorCode);
+        this.delivery = readChatDelivery(data?.delivery);
         this.emitStatus();
       },
       err => this.onParentError(err)
@@ -249,11 +287,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     // Emit the reset current state synchronously (per the ChatTransport contract) so a subscriber
     // that swapped from another conversation doesn't briefly show the previous one's status.
     this.parentStatus = "idle";
+    this.parentErrorCode = undefined;
+    this.delivery = undefined;
     this.awaitingReply = false;
     this.messagesReadError = false;
     this.parentReadError = false;
     this.replyTimedOut = false;
     this.pendingUserId = undefined;
+    this.lastUserId = undefined;
     this.messagesAttempts = 0;
     this.parentAttempts = 0;
     onTurns([]);
@@ -275,53 +316,18 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     }
   }
 
-  // Create the parent doc once, with owner fields ONLY. The security rules disallow a client
-  // `update` of the parent (only `create` is permitted), so a write over an already-existing parent
-  // is rejected — which is why we only write when our read says it's absent. `merge: true` is
-  // defense-in-depth: on the create it still writes just the owner fields, and it never blows away
-  // the function-owned `status`/`conversationId` if a race or a looser rule ever let the write land.
-  private ensureParent(): Promise<void> {
-    if (!this.parentEnsured) {
-      const attempt = (async () => {
-        let exists = false;
-        try {
-          const snap = await this.parentRef().get();
-          exists = snap.exists;
-        } catch {
-          // Reading a not-yet-existing parent is denied for anonymous runs (rules check owner
-          // fields on the target doc) → treat as absent and create it.
-          exists = false;
-        }
-        if (!exists) {
-          // A racing create (or a function-created parent) makes this throw — the outer catch below
-          // clears the memo so a later send retries the read (which will then see it exists).
-          await this.parentRef().set({ ...this.opts.ownerFields }, { merge: true });
-        }
-        // The parent doc now exists, so a read of it is permitted. If the listener died on the
-        // fresh-page denial (the common case — the doc was absent when subscribe() ran), revive it
-        // here; otherwise the authoritative `status:"error"` would stay unreachable for this mount
-        // and a failed turn would show as an endless typing indicator instead of an error.
-        if (!this.parentListenerLive) this.attachParent();
-      })();
-      // Don't memoize a rejected attempt — clear it so a later send can retry. The rejection is
-      // deliberately NOT rethrown: the expected failure here is the benign race above (the parent
-      // already exists, so the rules reject our `create`), where the message `add()` that follows is
-      // perfectly valid and must not be blocked by a "tutor unavailable" error. A genuine failure
-      // (wrong owner fields, expired auth, network) fails that `add()` too, and THAT rejection
-      // propagates out of `sendUserMessage()` to the UI error line — so callers still get a
-      // deterministic error, raised by the write that actually matters. Warn so a real rules
-      // regression is still diagnosable.
-      this.parentEnsured = attempt.catch(e => {
-        this.parentEnsured = undefined;
-        console.warn("[chat] parent ensure failed (will retry on next send):", (e as Error)?.message);
-      });
-    }
-    return this.parentEnsured;
+  currentPageId(): number {
+    return this.opts.getLive().pageId;
+  }
+
+  currentPageVisitId(): string {
+    return this.opts.getLive().pageVisitId;
   }
 
   async sendUserMessage(text: string): Promise<void> {
-    await this.ensureParent();
-    const { hints, ownerFields, activityUrl, activityId, pageId } = this.opts;
+    if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
+    const { ownerFields, activityUrl, activityId } = this.opts;
+    const { pageId, pageVisitId, hints } = this.opts.getLive();
     await this.messagesRef().add({
       kind: "user",
       text,
@@ -329,8 +335,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       activityUrl,
       activityId,
       pageId,
-      // display-only orientation hints (undefined fields are dropped via
-      // ignoreUndefinedProperties, keeping the doc within the rules' field whitelist)
+      pageVisitId,
+      // display-only orientation hints, picked one by one because the rules' field whitelist rejects
+      // the others (undefined fields are dropped via ignoreUndefinedProperties)
       sequenceTitle: hints.sequenceTitle ?? undefined,
       activityTitle: hints.activityTitle,
       activityIndex: hints.activityIndex,
@@ -339,15 +346,40 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     });
   }
 
-  // Forward an interactive log as a `kind:"log"` doc on the same per-page path. The
-  // payload is already MC-enriched, spam-filtered and debounced by the forwarder.
+  async recover(action: RecoveryAction): Promise<void> {
+    const delivery = this.delivery;
+    if (!delivery || action !== recoveryAction(delivery.state)) throw new Error(kRecoveryUnavailable);
+    const { pageId, pageVisitId } = this.opts.getLive();
+    await this.messagesRef().add({
+      kind: "recovery",
+      createdAt: chatServerTimestamp(),
+      action,
+      recoveryId: delivery.id,
+      activityId: this.opts.activityId,
+      pageId,
+      pageVisitId,
+      ...this.opts.ownerFields,
+    });
+    // The backend may take a while to act on the control; wait for it afresh, so a "Check for reply"
+    // in progress shows the typing indicator rather than the old error.
+    this.pendingUserId = undefined;
+    this.updateReplyTimeout(this.awaitingReply ? this.lastUserId : undefined);
+    this.emitStatus();
+  }
+
+  // Forward an interactive log as a `kind:"log"` doc. The payload is already MC-enriched,
+  // spam-filtered and debounced by the forwarder, and stamped with the page it came from.
   forwardLog(payload: ChatLogPayload): void {
     void (async () => {
       try {
-        await this.ensureParent();
+        const live = this.opts.getLive();
         await this.messagesRef().add({
           kind: "log",
           createdAt: chatServerTimestamp(),
+          activityUrl: this.opts.activityUrl,
+          activityId: this.opts.activityId,
+          pageId: payload.pageId ?? live.pageId,
+          pageVisitId: payload.pageVisitId ?? live.pageVisitId,
           interactive_id: payload.interactive_id,
           interactive_url: payload.interactive_url,
           action: payload.action,
@@ -368,7 +400,6 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.unsubParent?.();
     this.unsubMessages = undefined;
     this.unsubParent = undefined;
-    this.parentListenerLive = false;
     this.retryTimers.forEach(t => clearTimeout(t));
     this.retryTimers.clear();
     if (this.replyTimer) {

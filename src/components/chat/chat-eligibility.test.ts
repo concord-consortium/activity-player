@@ -58,6 +58,7 @@ describe("getChatIdentity", () => {
       platform_user_id: "555",
       platform_id: "https://portal.concord.org",
       context_id: "class-hash",
+      resource_link_id: "offering-1",
     });
     expect(identity!.activityUrl).toBe("https://authoring.concord.org/activities/9");
   });

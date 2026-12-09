@@ -9,13 +9,13 @@ import { IPortalData, IAnonymousPortalData } from "../../portal-types";
 
 // Owner fields carried on every browser-written chat doc — the subset of the identity fields `answers`
 // docs carry that chat scopes/ownership-checks on (snake_case, value-checked against the auth token by
-// the Firestore rules). `answers` docs carry additional context fields (e.g. `resource_link_id`) that
-// chat does not need.
+// the Firestore rules).
 export interface ChatOwnerFields {
   run_key?: string;
   platform_user_id?: string;
   platform_id?: string;
   context_id?: string;
+  resource_link_id?: string;
 }
 
 export interface ChatIdentity {
@@ -56,6 +56,7 @@ export function getChatIdentity(
       platform_user_id: portalData.platformUserId?.toString(),
       platform_id: portalData.platformId,
       context_id: portalData.contextId,
+      resource_link_id: portalData.resourceLinkId,
     },
     // resourceUrl, NOT offering.activityUrl. The offering's `activity_url` is the Portal's LAUNCH url
     // (`https://activity-player.concord.org/?activity=<encoded authoring url>`), whose host is not on the

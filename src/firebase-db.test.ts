@@ -1,5 +1,5 @@
 import { IRuntimeMetadata } from "@concord-consortium/lara-interactive-api";
-import { setPortalData, setAnonymousPortalData, createOrUpdateAnswer, initializeDB, signInWithToken, setLearnerPluginState, getLearnerPluginStateDocId, getLearnerPluginState, getLegacyLinkedRefIds, getLegacyLinkedInteractiveInfo, utcString, getApRun, createOrUpdateApRun, watchActivityLevelFeedback, watchQuestionLevelFeedback, chatParentPath } from "./firebase-db";
+import { setPortalData, setAnonymousPortalData, createOrUpdateAnswer, initializeDB, signInWithToken, setLearnerPluginState, getLearnerPluginStateDocId, getLearnerPluginState, getLegacyLinkedRefIds, getLegacyLinkedInteractiveInfo, utcString, getApRun, createOrUpdateApRun, watchActivityLevelFeedback, watchQuestionLevelFeedback, chatParentPath, getChatParentRef, getChatMessagesRef } from "./firebase-db";
 import { DefaultManagedInteractive, DefaultTestActivity, DefaultTestPage, DefaultTestSection } from "./test-utils/model-for-tests";
 import { getAnswerWithMetadata, LegacyLinkedRefMap } from "./utilities/embeddable-utils";
 import { IExportableAnswerMetadata } from "./types";
@@ -51,6 +51,15 @@ describe("Firestore", () => {
     jest.spyOn(firebase, "initializeApp").mockImplementation(jest.fn(() => appMock));
 
     await initializeDB({name: "report-service-dev", preview: false});
+  });
+
+  it("builds the chat refs on the conversation path", () => {
+    const path = { kind: "learner" as const, source: "learn.concord.org", uid: "uid-1", offeringId: "123" };
+    getChatParentRef(path);
+    expect(appMock.firestore().doc).toHaveBeenCalledWith("sources/learn.concord.org/chats/uid-1/offerings/123");
+    getChatMessagesRef(path);
+    expect(appMock.firestore().collection)
+      .toHaveBeenCalledWith("sources/learn.concord.org/chats/uid-1/offerings/123/messages");
   });
 
   it("calls signout when signing in", async () => {
