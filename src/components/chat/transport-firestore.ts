@@ -102,6 +102,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private replyTimer?: ReturnType<typeof setTimeout>;
   private replyTimedOut = false;
+  private parentStopped = false;
   // Id of the unanswered `user` doc the reply timeout is currently running against, so a NEW
   // unanswered message restarts the clock while an unchanged wait leaves it alone.
   private pendingUserId?: string;
@@ -121,6 +122,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private ownVisits = new Set<string>();
   // Other tabs' page visits waited on before deciding their replies' receipts.
   private watchedVisits = new Set<string>();
+  // Other tabs' visits that just ended, whose own receipts may still be landing.
+  private settlingVisits = new Set<string>();
+  // Replies already shown here as past messages, which a later receipt never turns into new arrivals.
+  private quietReplies = new Set<string>();
   private watchAbort = new AbortController();
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
@@ -208,6 +213,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const attempts = which === "messages" ? ++this.messagesAttempts : ++this.parentAttempts;
     if (attempts > kMaxResubscribeAttempts) {
       console.warn(`[chat] ${which} listener gave up after ${kMaxResubscribeAttempts} attempts`);
+      if (which === "parent") this.parentStopped = true;
       return;
     }
     const timer = setTimeout(() => {
@@ -277,11 +283,13 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         const turn: ChatTurn = {
           id: doc.id, sender: "assistant", text: d.userText, ...placeFields(d), ...(highlights ? { highlights } : {}),
         };
+        if (sourceIdx < lastUserIdx && idx > lastUserIdx) turn.answersEarlier = true;
         const shown = this.presentation(doc, receipts.get(doc.id), byId, live, toWrite);
         if (shown === "held") {
           // Only a reply whose turn includes the student's own message keeps the typing indicator on.
           if (userIdxs.some(u => u > prevAnsweredIdx && u <= sourceIdx)) holding = true;
         } else {
+          if (shown === "quiet") this.quietReplies.add(doc.id);
           turns.push(shown === "quiet" ? { ...turn, quiet: true } : turn);
         }
       } else if (d.kind === "delivery") {
@@ -342,7 +350,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const d = reply.data;
     if (d.historyOnly === true) return "quiet";
     if (d.needsReservation !== true) return "shown";
-    if (receipts?.final === "rendered") return "shown";
+    if (receipts?.final === "rendered") return this.quietReplies.has(reply.id) ? "quiet" : "shown";
     if (receipts?.final) return "quiet";
     if (receipts?.mayPresent === false) return "quiet";
     if (this.reserveFailed.has(reply.id)) return "quiet";
@@ -448,7 +456,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // and otherwise only once no tab holds it, so a second tab open on the conversation leaves the reply
   // to the tab the student asked from.
   private async writeIfVisitEnded(reply: MessageDoc, status: ReceiptStatus, pageVisitId: string) {
-    if (this.receiptsWritten.has(receiptKey(reply.id, status))) return;
+    if (this.receiptsWritten.has(receiptKey(reply.id, status)) || this.settlingVisits.has(pageVisitId)) return;
     if (!this.ownVisits.has(pageVisitId) && await isVisitLive(pageVisitId)) {
       this.watchVisit(pageVisitId);
       return;
@@ -462,8 +470,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.watchedVisits.add(pageVisitId);
     whenVisitEnds(pageVisitId, this.watchAbort.signal).then(() => {
       this.watchedVisits.delete(pageVisitId);
+      this.settlingVisits.add(pageVisitId);
       const timer = setTimeout(() => {
         this.retryTimers.delete(timer);
+        this.settlingVisits.delete(pageVisitId);
         if (!this.disposed && this.onTurns) this.update();
       }, kVisitEndSettleMs);
       this.retryTimers.add(timer);
@@ -489,6 +499,15 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   presentationChanged(): void {
     if (this.disposed || !this.onTurns) return;
     this.update();
+  }
+
+  // An anonymous parent can't be read until the backend creates it on the first write, which may come
+  // after the listener has spent its retries.
+  private reviveParent() {
+    if (!this.parentStopped || this.disposed) return;
+    this.parentStopped = false;
+    this.parentAttempts = 0;
+    this.attachParent();
   }
 
   private attachParent() {
@@ -552,6 +571,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.docs = [];
     this.messagesAttempts = 0;
     this.parentAttempts = 0;
+    this.parentStopped = false;
+    this.quietReplies.clear();
     onTurns([]);
     this.emitStatus();
     this.attachMessages();
@@ -597,6 +618,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       activityCount: hints.activityCount,
       ...ownerFields,
     });
+    this.reviveParent();
   }
 
   async recover(action: RecoveryAction): Promise<void> {
@@ -640,6 +662,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
           data: payload.data,
           ...this.opts.ownerFields,
         });
+        this.reviveParent();
       } catch (e) {
         // Log forwarding is best-effort; never surface it on the student-facing error line.
         console.warn("[chat] log forward failed:", (e as Error)?.message);
@@ -671,6 +694,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.reserveTimers.clear();
     this.watchAbort.abort();
     this.watchedVisits.clear();
+    this.settlingVisits.clear();
     if (this.replyTimer) {
       clearTimeout(this.replyTimer);
       this.replyTimer = undefined;

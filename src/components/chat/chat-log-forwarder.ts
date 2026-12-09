@@ -79,11 +79,12 @@ export const buildForwardedLog = (params: {
 // per-log Firestore write and function invocation, and a steady trickle at idle bills a turn each time.
 export const kLogCoalesceMs = 3000;
 
-// Keyed by interactive AND action: a burst of the same action (a slider dragged across its range)
-// collapses to one forwarded doc carrying the latest state, while two genuinely different actions
-// from the same interactive both survive. Keying on the interactive alone would silently discard the
-// earlier of two distinct actions.
-const coalesceKey = (payload: ChatLogPayload): string => `${payload.interactive_id}::${payload.action}`;
+// Keyed by page visit, interactive AND action: a burst of the same action (a slider dragged across
+// its range) collapses to one forwarded doc carrying the latest state, while two genuinely
+// different actions from the same interactive both survive. Keying on the interactive alone would
+// silently discard the earlier of two distinct actions.
+const coalesceKey = (payload: ChatLogPayload): string =>
+  `${payload.pageVisitId ?? ""}::${payload.interactive_id}::${payload.action}`;
 
 interface PendingLog {
   payload: ChatLogPayload;

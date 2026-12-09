@@ -131,6 +131,17 @@ describe("chat log sink registry", () => {
     expect(forwarded[0].value).toBe(3);
   });
 
+  it("keeps the same action from two visits to a page within one window", () => {
+    const forwarded: ChatLogPayload[] = [];
+    let visit = "visit-a";
+    registerChatLogSink({ forwardLog: (p: ChatLogPayload) => forwarded.push(p), currentPageVisitId: () => visit });
+    logOnce("changed model", 1);
+    visit = "visit-b";
+    logOnce("changed model", 2);
+    jest.advanceTimersByTime(kLogCoalesceMs);
+    expect(forwarded.map(p => [p.pageVisitId, p.value])).toEqual([["visit-a", 1], ["visit-b", 2]]);
+  });
+
   it("keeps two genuinely different actions from the same interactive", () => {
     const forwarded: ChatLogPayload[] = [];
     registerChatLogSink({ forwardLog: (p: ChatLogPayload) => forwarded.push(p) });

@@ -501,6 +501,37 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
+  it("marks a reply to an earlier log turn that lands after the student's message", () => {
+    let turns: ChatTurn[] = [];
+    const transport = makeTransport();
+    transport.subscribe(t => { turns = t; }, () => undefined);
+    const log = { id: "l1", data: { kind: "log" } };
+    const user = { id: "u1", data: { kind: "user", text: "hi" } };
+    emitMessages([log, user, { id: "a1", data: { kind: "assistant", userText: "about the log", sourceMessageId: "l1" } },
+      { id: "a2", data: { kind: "assistant", userText: "hello", sourceMessageId: "u1" } }]);
+    expect(turns.map(t => [t.id, !!t.answersEarlier])).toEqual([["u1", false], ["a1", true], ["a2", false]]);
+    transport.dispose();
+  });
+
+  it("revives a stopped parent listener after the first send, with a fresh retry budget", async () => {
+    jest.useFakeTimers();
+    const transport = makeTransport();
+    transport.subscribe(() => undefined, () => undefined);
+    for (let attempt = 1; attempt <= kMaxResubscribeAttempts + 1; attempt++) {
+      emitParentError({ code: "permission-denied", message: "denied" });
+      jest.advanceTimersByTime(kResubscribeBaseMs * Math.pow(2, attempt - 1));
+    }
+    const attached = parentAttachCount;
+    expect(parentSnapshotCb).toBeUndefined();
+    await transport.sendUserMessage("hi");
+    expect(parentAttachCount).toBe(attached + 1);
+    emitParentError({ code: "permission-denied", message: "denied" });
+    jest.advanceTimersByTime(kResubscribeBaseMs);
+    expect(parentAttachCount).toBe(attached + 2);
+    transport.dispose();
+    jest.useRealTimers();
+  });
+
   it("keeps waiting on the student's message when a reply to an earlier log turn lands after it", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
@@ -1086,6 +1117,42 @@ describe("FirestoreTransport", () => {
         await settle();
         expect(receipts()).toHaveLength(0);
         transport.dispose();
+      });
+
+      it("writes nothing for a snapshot that lands while the other tab's visit is settling", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        releaseOther();
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("keeps a reply quiet here when the other tab renders it", async () => {
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        open();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        await settle();
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        transport.dispose();
+        releaseOther();
       });
 
       it("writes at once for a visit no tab holds", async () => {

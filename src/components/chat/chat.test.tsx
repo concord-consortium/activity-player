@@ -92,6 +92,16 @@ describe("Chat component", () => {
     expect(typing).toHaveAttribute("aria-label", "Tutor is typing");
   });
 
+  it("does not announce a reply to an earlier turn when the student's answer is quiet", () => {
+    const turns: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "hi" },
+      { id: "a1", sender: "assistant", text: "About the log.", answersEarlier: true },
+      { id: "a2", sender: "assistant", text: "Hello.", quiet: true },
+    ];
+    render(<Chat chat={makeChat({ turns, pending: false })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("");
+  });
+
   it("announces the completed assistant reply via a polite live region", () => {
     const turns: ChatTurn[] = [{ id: "a1", sender: "assistant", text: "Here is a hint." }];
     render(<Chat chat={makeChat({ turns, pending: false })} />);
@@ -277,6 +287,16 @@ describe("Chat views and dividers", () => {
     expect(screen.getAllByTestId("chat-page-divider")).toHaveLength(1);
     expect(dividerLabel).toHaveBeenCalledTimes(1);
     expect(dividerLabel).toHaveBeenCalledWith({ activityId: kA, pageId: 1 }, true);
+  });
+
+  it("copies each page heading before the first copied message on that page", () => {
+    const blankFirst: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "one", activityId: kA, pageId: 1 },
+      { id: "a1", sender: "assistant", text: " ", activityId: kA, pageId: 2 },
+      { id: "u2", sender: "user", text: "two", activityId: kA, pageId: 2 },
+    ];
+    expect(buildChatTranscript(blankFirst, undefined, label, "activity")).toBe(
+      "#### Page 1\n\n**You:** one\n\n#### Page 2\n\n**You:** two");
   });
 
   it("never re-announces a reply when the view changes", () => {
@@ -470,6 +490,16 @@ describe("Chat recovery row", () => {
 
   it("leaves focus alone when the backend clears the row after a refused action", async () => {
     const recover = jest.fn().mockResolvedValue(false);
+    const { rerender } = render(
+      <><Chat chat={makeChat({ state: offered("failed"), recover })} /><button data-cy="elsewhere">x</button></>);
+    await act(async () => { fireEvent.click(screen.getByTestId("chat-recovery-action")); });
+    screen.getByTestId("elsewhere").focus();
+    rerender(<><Chat chat={makeChat({ recover })} /><button data-cy="elsewhere">x</button></>);
+    expect(screen.getByTestId("elsewhere")).toHaveFocus();
+  });
+
+  it("leaves focus where the student moved it before the row clears after an action here", async () => {
+    const recover = jest.fn().mockResolvedValue(true);
     const { rerender } = render(
       <><Chat chat={makeChat({ state: offered("failed"), recover })} /><button data-cy="elsewhere">x</button></>);
     await act(async () => { fireEvent.click(screen.getByTestId("chat-recovery-action")); });

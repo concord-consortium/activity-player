@@ -121,13 +121,11 @@ export const buildChatTranscript = (
 ): string => {
   const lines: string[] = [];
   if (title) lines.push(`### Tutor chat — ${title}`, "");
-  const dividers = chatTurnDividers(turns, view, dividerLabel);
-  turns.forEach((turn, i) => {
-    if (turn.variant === "debug") return;
-    const text = turn.text.trim();
-    if (!text) return;
+  const copied = turns.filter(turn => turn.variant !== "debug" && turn.text.trim());
+  const dividers = chatTurnDividers(copied, view, dividerLabel);
+  copied.forEach((turn, i) => {
     if (dividers[i]) lines.push(`#### ${dividers[i]}`, "");
-    lines.push(`**${kSenderLabels[turn.sender]}:** ${text}`, "");
+    lines.push(`**${kSenderLabels[turn.sender]}:** ${turn.text.trim()}`, "");
   });
   return lines.join("\n").trimEnd();
 };
@@ -319,12 +317,15 @@ export const Chat: React.FC<IProps> = (props) => {
     prevSending.current = sending;
   }, [sending]);
 
-  // Return focus to the composer when the recovery row clears after an action taken here. A row the
-  // backend clears on its own leaves focus where it is.
+  // Return focus to the composer when the recovery row clears after an action taken here and took
+  // focus with it. A row the backend clears on its own, or after the student moved on, leaves it be.
   const recoveredHere = useRef(false);
   const prevRecoveryOffered = useRef(recoveryOffered);
   useEffect(() => {
-    if (prevRecoveryOffered.current && !recoveryOffered && recoveredHere.current) inputRef.current?.focus();
+    const focusLost = !document.activeElement || document.activeElement === document.body;
+    if (prevRecoveryOffered.current && !recoveryOffered && recoveredHere.current && focusLost) {
+      inputRef.current?.focus();
+    }
     if (!recoveryOffered) recoveredHere.current = false;
     prevRecoveryOffered.current = recoveryOffered;
   }, [recoveryOffered]);
@@ -344,13 +345,15 @@ export const Chat: React.FC<IProps> = (props) => {
   // Latest completed assistant reply, for the polite live-region announcement. Debug dry-run turns
   // are diagnostics, not tutor speech, so they're excluded from the "Tutor said:" announcement.
   // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
-  // Only a reply after the student's last message is announced, so one that ends a wait quietly
-  // never brings back an earlier reply.
+  // Only a reply after the student's last message that answers it is announced, so one that ends a
+  // wait quietly never brings back another reply.
   const lastAssistantText = useMemo(() => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
       const turn = allTurns[i];
       if (turn.sender === "user") return "";
-      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet) return announcement(turn);
+      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet && !turn.answersEarlier) {
+        return announcement(turn);
+      }
     }
     return "";
   }, [allTurns]);

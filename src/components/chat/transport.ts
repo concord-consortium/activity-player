@@ -30,6 +30,8 @@ export interface ChatTurn {
   highlights?: ChatHighlight[];
   // A past message that is never a new arrival: it neither scrolls the panel nor is announced.
   quiet?: boolean;
+  // A reply to something before the student's latest message, so it is never announced as its answer.
+  answersEarlier?: boolean;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
   // renders these as a distinct diagnostic panel rather than a tutor bubble, and excludes them from
   // the "Tutor said:" live-region announcement. Absent on all live-path turns.
