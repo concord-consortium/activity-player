@@ -7,6 +7,7 @@ import { AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-looku
 import { FirestoreTransport, FirestoreTransportOptions } from "./transport-firestore";
 import { ChatConversationState, ChatTurn } from "./transport";
 import { Activity } from "../../types";
+import { installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { getVisiblePages } from "../../utilities/page-walk";
 import _activity from "../../data/version-2/sample-new-sections-activity-1.json";
 
@@ -282,6 +283,27 @@ describe("ChatSidebar on the live path", () => {
     rerender(liveSidebar({ p: page1 }));
     const third = constructed[0].getLive().pageVisitId;
     expect(new Set([first, second, third]).size).toBe(3);
+  });
+
+  it("holds the current page visit's lock and lets go of it on a page change and on unmount", async () => {
+    const locks = installFakeLocks();
+    try {
+      mockMatch.mockResolvedValue(match({ view: "activity" }));
+      const { rerender, unmount } = render(liveSidebar({ p: page1 }));
+      await settle();
+      const first = `ap-chat-visit-${constructed[0].getLive().pageVisitId}`;
+      expect(locks.isHeld(first)).toBe(true);
+      rerender(liveSidebar({ p: page2 }));
+      await settle();
+      const second = `ap-chat-visit-${constructed[0].getLive().pageVisitId}`;
+      expect(locks.isHeld(first)).toBe(false);
+      expect(locks.isHeld(second)).toBe(true);
+      unmount();
+      await settle();
+      expect(locks.isHeld(second)).toBe(false);
+    } finally {
+      removeFakeLocks();
+    }
   });
 
   it("tells the transport when the panel opens or closes and when the page changes", async () => {

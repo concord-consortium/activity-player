@@ -17,6 +17,7 @@ import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import { isVisitLive, whenVisitEnds } from "./visit-locks";
 import {
   ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kRecoveryUnavailable,
   kSendWhileRecoveryOffered, noticeText, readChatDelivery, readErrorCode, readHighlights, recoveryAction
@@ -75,6 +76,8 @@ export const kResubscribeBaseMs = 1000;
 // How long an unanswered `user` doc may sit before the wait is called a failure. Long enough to clear
 // a cold start plus a slow generation, short enough that the student isn't left watching dots.
 export const kReplyTimeoutMs = 75000;
+// After another tab's page visit ends, how long to wait for that tab's own receipt before deciding.
+export const kVisitEndSettleMs = 2000;
 
 export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private unsubMessages?: () => void;
@@ -113,6 +116,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private reserveFailed = new Set<string>();
   // A reservation still waiting for its grant when this fires is given up as `unavailable`.
   private reserveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Other tabs' page visits this transport waits on before deciding their replies' receipts.
+  private watchedVisits = new Set<string>();
+  private watchAbort = new AbortController();
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
 
@@ -242,7 +248,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const receipts = this.readReceipts(docs);
     const live = this.opts.getLive();
     const turns: ChatTurn[] = [];
-    const toWrite: Array<[MessageDoc, ReceiptStatus]> = [];
+    const toWrite: Array<[MessageDoc, ReceiptStatus, string?]> = [];
     let lastUserIdx = -1;
     let lastAssistantIdx = -1;
     let lastUserId: string | undefined;
@@ -285,7 +291,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.updateReplyTimeout(this.awaitingReply ? lastUserId : undefined);
     this.onTurns?.(turns);
     this.emitStatus();
-    toWrite.forEach(([reply, status]) => this.writeReceipt(reply, status, byId));
+    toWrite.forEach(([reply, status, ownerVisit]) => ownerVisit
+      ? this.writeIfVisitEnded(reply, status, ownerVisit)
+      : this.writeReceipt(reply, status, byId));
   }
 
   private readReceipts(docs: MessageDoc[]) {
@@ -315,10 +323,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   }
 
   // Whether a reply shows as a new arrival, as a quiet past message, or not yet, queuing any receipt
-  // the decision needs.
+  // the decision needs. A receipt about a page visit this transport is not on carries that visit, and
+  // is written only once no tab still holds it.
   private presentation(
     reply: MessageDoc, receipts: ReplyReceipts | undefined, byId: Map<string, any>, live: ChatLiveContext,
-    toWrite: Array<[MessageDoc, ReceiptStatus]>
+    toWrite: Array<[MessageDoc, ReceiptStatus, string?]>
   ): "shown" | "quiet" | "held" {
     const d = reply.data;
     if (d.historyOnly === true) return "quiet";
@@ -344,7 +353,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       return "held";
     }
     if (receipts?.mayPresent === true) {
-      toWrite.push([reply, "unknown"]);
+      toWrite.push([reply, "unknown", visit?.pageVisitId]);
       return "quiet";
     }
     if (!receipts?.reserved) {
@@ -353,14 +362,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         return "quiet";
       }
       if (visit.pageVisitId !== live.pageVisitId) {
-        toWrite.push([reply, "stale"]);
+        toWrite.push([reply, "stale", visit.pageVisitId]);
         return "quiet";
       }
       if (live.panelOpen) toWrite.push([reply, "reserved"]);
       return "held";
     }
     if (visit?.pageVisitId !== live.pageVisitId) {
-      toWrite.push([reply, "stale"]);
+      toWrite.push([reply, "stale", visit?.pageVisitId]);
       return "quiet";
     }
     return "held";
@@ -406,6 +415,31 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       this.reserveFailed.add(reply.id);
       if (!this.disposed && this.onTurns) this.update();
     });
+  }
+
+  // Writes a receipt for a reply bound to another page visit only once no tab holds that visit, so a
+  // second tab open on the conversation leaves the reply to the tab the student asked from.
+  private async writeIfVisitEnded(reply: MessageDoc, status: ReceiptStatus, pageVisitId: string) {
+    if (this.receiptsWritten.has(receiptKey(reply.id, status))) return;
+    if (await isVisitLive(pageVisitId)) {
+      this.watchVisit(pageVisitId);
+      return;
+    }
+    if (this.disposed || this.readReceipts(this.docs).get(reply.id)?.final) return;
+    this.writeReceipt(reply, status, new Map(this.docs.map(doc => [doc.id, doc.data])));
+  }
+
+  private watchVisit(pageVisitId: string) {
+    if (this.watchedVisits.has(pageVisitId)) return;
+    this.watchedVisits.add(pageVisitId);
+    whenVisitEnds(pageVisitId, this.watchAbort.signal).then(() => {
+      this.watchedVisits.delete(pageVisitId);
+      const timer = setTimeout(() => {
+        this.retryTimers.delete(timer);
+        if (!this.disposed && this.onTurns) this.update();
+      }, kVisitEndSettleMs);
+      this.retryTimers.add(timer);
+    }, () => undefined);
   }
 
   private clearReserveTimer(id: string) {
@@ -606,6 +640,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.retryTimers.clear();
     this.reserveTimers.forEach(t => clearTimeout(t));
     this.reserveTimers.clear();
+    this.watchAbort.abort();
     if (this.replyTimer) {
       clearTimeout(this.replyTimer);
       this.replyTimer = undefined;

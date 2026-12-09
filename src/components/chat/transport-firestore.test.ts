@@ -1,6 +1,8 @@
 import {
-  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs,
+  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs, kVisitEndSettleMs,
 } from "./transport-firestore";
+import { holdVisitLock } from "./visit-locks";
+import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
 import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
@@ -672,6 +674,8 @@ describe("FirestoreTransport", () => {
     let turns: ChatTurn[][];
     let states: ChatConversationState[];
     const lastTurns = () => turns[turns.length - 1];
+    // Lets the lock checks that precede a receipt about another page visit resolve.
+    const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
     const lastStatus = () => states[states.length - 1].status;
     const open = () => { live = { ...live, panelOpen: true }; };
     const subscribe = (transport: FirestoreTransport) => {
@@ -721,12 +725,13 @@ describe("FirestoreTransport", () => {
       expect(statuses()).toEqual(["reserved"]);
     });
 
-    it("writes stale for a reply to an earlier page visit and shows it quietly", () => {
+    it("writes stale for a reply to an earlier page visit and shows it quietly", async () => {
       open();
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
+      await settle();
       expect(statuses()).toEqual(["stale"]);
       expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
@@ -860,22 +865,24 @@ describe("FirestoreTransport", () => {
       expect(receipts()).toHaveLength(0);
     });
 
-    it("writes unknown for a granted reservation found on load and shows the reply quietly", () => {
+    it("writes unknown for a granted reservation found on load and shows the reply quietly", async () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await settle();
       expect(statuses()).toEqual(["unknown"]);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       transport.dispose();
     });
 
-    it("writes stale for a reservation found on load still waiting, ending the wait", () => {
+    it("writes stale for a reservation found on load still waiting, ending the wait", async () => {
       open();
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply(), receipt("r1", "reserved")]);
+      await settle();
       expect(statuses()).toEqual(["stale"]);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       expect(lastStatus()).toBe("idle");
@@ -897,6 +904,79 @@ describe("FirestoreTransport", () => {
       transport.dispose();
       expect(receipts()).toHaveLength(0);
       warn.mockRestore();
+    });
+
+    describe("with another tab on the conversation", () => {
+      let locks: FakeLockManager;
+      beforeEach(() => { locks = installFakeLocks(); });
+      afterEach(() => { removeFakeLocks(); jest.useRealTimers(); });
+
+      it("leaves a reply to the other tab while it holds the visit, then decides once it ends", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        open();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        releaseOther();
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("writes nothing when the other tab's own receipt lands as its visit ends", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        releaseOther();
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved"), receipt("r2", "stale")]);
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("writes at once for a visit no tab holds", async () => {
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        await settle();
+        expect(statuses()).toEqual(["unknown"]);
+        expect(locks.isHeld("ap-chat-visit-visit-1")).toBe(false);
+        transport.dispose();
+      });
+
+      it("stops waiting on the other tab when disposed", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        transport.dispose();
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+      });
     });
 
     it("shows a rendered reply found on load with no new receipt", () => {

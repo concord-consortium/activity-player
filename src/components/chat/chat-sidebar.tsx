@@ -24,6 +24,7 @@ import { Chat, ChatDividerLabel } from "./chat";
 import { useChat } from "./use-chat";
 import { ChatTransport, DebugTransport } from "./transport";
 import { FakeAssistantTransport } from "./transport-fake";
+import { holdVisitLock } from "./visit-locks";
 import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
@@ -137,6 +138,8 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
 
   // The transport reads the open state and the page visit to decide when a held reply may show.
   const pageVisitId = visit.current.id;
+  // Tells other tabs on this conversation that this visit is still open (see visit-locks).
+  useEffect(() => holdVisitLock(pageVisitId), [pageVisitId]);
   useEffect(() => {
     transport.presentationChanged?.();
   }, [transport, open, pageVisitId]);
