@@ -9,7 +9,9 @@ import React, { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 import { UseChatResult } from "./use-chat";
 import { ChatTurn } from "./transport";
-import { ChatView, DeliveryState, deliveryMessage, recoveryAction, recoveryButtonLabel } from "./chat-contract";
+import {
+  ChatView, DeliveryState, deliveryMessage, kMaxMessageLength, recoveryAction, recoveryButtonLabel,
+} from "./chat-contract";
 
 import "./chat.scss";
 
@@ -458,6 +460,7 @@ export const Chat: React.FC<IProps> = (props) => {
           className="chat-input"
           value={input}
           onChange={e => setInput(e.target.value)}
+          maxLength={kMaxMessageLength}
           placeholder="Message the tutor…"
           disabled={sending}
           aria-disabled={recoveryOffered || undefined}

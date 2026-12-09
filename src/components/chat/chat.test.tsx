@@ -113,6 +113,11 @@ describe("Chat component", () => {
     expect(screen.getByTestId("chat-send")).toBeDisabled();
   });
 
+  it("stops the composer at the contract's 4,000-character message limit", () => {
+    render(<Chat chat={makeChat()} />);
+    expect((screen.getByTestId("chat-input") as HTMLInputElement).maxLength).toBe(4000);
+  });
+
   it("sends a message, clears the input, and calls sendMessage", async () => {
     const sendMessage = jest.fn().mockResolvedValue(undefined);
     render(<Chat chat={makeChat({ sendMessage })} />);

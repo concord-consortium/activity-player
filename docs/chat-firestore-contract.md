@@ -67,12 +67,12 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | Field | Type | Notes |
 |---|---|---|
 | `kind` | `"user"` | |
-| `text` | string | trimmed, non-empty |
+| `text` | string | trimmed, non-empty, at most 4,000 characters (AP's composer stops there) |
 | `createdAt` | server timestamp | |
 | `activityId` | number | the current activity's `id` (on the anonymous path it also equals the path's `{activityId}`) |
 | `pageId` | number | the current page's `id` |
 | `pageVisitId` | string, 1 to 64 characters | the current page visit: a uuid AP mints each time the student enters a page |
-| `activityUrl` | string | `getResourceUrl()`; host-only use on the server; required on learner docs |
+| `activityUrl` | string | `getResourceUrl()`, at most 2,048 characters; host-only use on the server; required on learner docs |
 | `sequenceTitle`, `activityTitle` | string, optional | display-only orientation hints; the other `OrientationHints` fields (`pageNumber`, `pageCount`) are never written |
 | `activityIndex`, `activityCount` | number, optional | the activity's place in a sequence |
 | owner fields | | C2; learners also `resource_link_id` |
@@ -86,7 +86,7 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | `activityId` | number | activity of the interactive that emitted the log |
 | `pageId` | number | page of the interactive that emitted the log |
 | `pageVisitId` | string, 1 to 64 characters | the page visit of the interactive that emitted the log |
-| `activityUrl` | string | `getResourceUrl()`, the same value as on `user` docs; required on learner docs. The backend routes a conversation whose first units are logs by this host plus the doc's `activityId` |
+| `activityUrl` | string | `getResourceUrl()`, the same value as on `user` docs, at most 2,048 characters; required on learner docs. The backend routes a conversation whose first units are logs by this host plus the doc's `activityId` |
 | `interactive_id`, `interactive_url`, `action` | string | from the interactive's log |
 | `value`, `data` | any, optional | from the interactive's log |
 | owner fields | | C2; learners also `resource_link_id` |
@@ -209,6 +209,7 @@ Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim 
 - A learner may read their own parent doc whether or not it exists yet (so the status listener attaches before the first message), and their messages through the query `where("platform_user_id","==",…).where("platform_id","==",…).orderBy("createdAt")`.
 - No client may create or update a parent doc, create `assistant` or `delivery` docs, or update or delete any message (so only the backend sets `mayPresent`).
 - Anonymous paths keep their rules (run key of more than 10 characters, owner field pinned); their field whitelist already includes `activityId` and `pageId` for both `user` and `log` docs (`firestore.rules:208-212`), and REPORT-213 adds `pageVisitId` to both.
+- On both paths the rules refuse a `user` doc whose `text` is over 4,000 characters, and a `user` or `log` doc whose `activityUrl` is over 2,048 (C4).
 
 ### C9. `matchAssistant` callable
 

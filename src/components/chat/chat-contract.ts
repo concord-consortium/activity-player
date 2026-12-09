@@ -39,6 +39,9 @@ export type ChatPath =
 
 export const kClientTimeoutCode = "CLIENT_TIMEOUT";
 
+// The rules refuse a `user` doc whose `text` is longer, so the composer stops the student here.
+export const kMaxMessageLength = 4000;
+
 export const kSendWhileRecoveryOffered = "Resolve the saved message before sending another one.";
 export const kRecoveryUnavailable = "This recovery action is no longer available.";
 export const kClientReadFailedCode = "CLIENT_READ_FAILED";
