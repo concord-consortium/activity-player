@@ -686,7 +686,7 @@ The existing dry-run test "swaps the conversation when the student navigates to 
 
 **Estimated diff size**: ~25 lines.
 
-A "Chat parameters" subsection beside the other URL parameters: `chat` (`?chat` or `?chat=true` shows the tutor panel on content pages; which tutor answers is decided by report-service from the activity), `chatDebug` (bare or `true`: dry run showing what would be sent, no backend; `fake`: the fake assistant, with its commands), and `emulator=true` (Firestore on `localhost:9090` and Functions on `localhost:5001`, for report-service's emulators).
+A "Chat parameters" subsection beside the other URL parameters: `chat` (`?chat` or `?chat=true` shows the tutor panel on content pages, for signed-in learners and anonymous runs with a real run key; which tutor answers, and on which pages, is decided by report-service from the activity) and `chatDebug` (bare or `true`: dry run showing what would be sent, no backend; `fake`: the fake assistant, with its commands). `emulator=true` (Firestore on `localhost:9090` and Functions on `localhost:5001`, for report-service's emulators) goes under "User data loading", since it moves all of the app's Firestore traffic.
 
 ## Open Questions
 

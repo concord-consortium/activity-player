@@ -321,6 +321,14 @@ Inside of your `package.json` file:
 * preview:           prevent running in anonymous datasaving mode
 * enableFirestorePersistence: uses local offline firestore cache only
 * clearFirestorePersistence: clears local offline firestore cache
+* emulator=true:     use the Firestore emulator on `localhost:9090` for all of the app's data, and the Functions emulator on `localhost:5001`, as run by report-service.
+
+#### Chat parameters:
+* chat:              `?chat` or `?chat=true` shows the tutor panel on content pages (not the intro page, the completion page, or a single-page activity). It shows only for a signed-in learner or an anonymous run with a real run key, so never for teachers or with `preview`, even with `chatDebug`. Which tutor answers is decided by report-service from the activity. For a learner, the chat shows only on the pages that tutor lists (every content page when it lists none or no tutor matches), and not at all if the lookup fails. The bundled sample activities take the dry run (or the fake, with `chatDebug=fake`), since the backend can't fetch them.
+* chatDebug:         with `?chat`, use the chat with no backend. A bare `?chatDebug` or `?chatDebug=true` is a dry run that shows what would be sent. `?chatDebug=fake` runs a fake assistant that replies to any message, and answers these commands:
+  * `/highlight`: a reply that points to two labels.
+  * `/error`: a tutor error with an error code.
+  * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action (none for `/blocked`).
 
 #### Internal parameters (used in Cypress tests)
 * __cypressLoggedIn:  triggers logged in code path for Cypress tests
