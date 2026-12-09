@@ -461,6 +461,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       this.watchVisit(pageVisitId);
       return;
     }
+    if (this.settlingVisits.has(pageVisitId)) return;
     if (this.disposed || this.readReceipts(this.docs).get(reply.id)?.final) return;
     this.writeReceipt(reply, status, this.docsById());
   }

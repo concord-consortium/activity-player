@@ -1139,6 +1139,31 @@ describe("FirestoreTransport", () => {
         transport.dispose();
       });
 
+      it("writes nothing when the other tab's visit starts settling during the lock check", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        const query = locks.query.bind(locks);
+        let answerQuery: (value: { held: { name: string }[] }) => void = () => undefined;
+        locks.query = () => new Promise(resolve => { answerQuery = resolve; });
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        releaseOther();
+        await settle();
+        answerQuery({ held: [] });
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        locks.query = query;
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
       it("keeps a reply quiet here when the other tab renders it", async () => {
         const releaseOther = holdVisitLock("visit-1");
         await settle();
