@@ -23,12 +23,15 @@ export interface ChatIdentity {
   key: string;                 // {key} = learnerKey ?? runKey
   ownerFields: ChatOwnerFields;
   activityUrl?: string;        // public activity/sequence URL the function fetches server-side
+  // An authenticated learner's conversation is keyed on the Firebase uid and the offering.
+  learner?: { uid: string; offeringId: string };
 }
 
 const kMinRunKeyLength = 10; // anonymousCreate() requires run_key > 10 chars
 
 export function getChatIdentity(
-  portalData: IPortalData | IAnonymousPortalData | null | undefined
+  portalData: IPortalData | IAnonymousPortalData | null | undefined,
+  uid?: string
 ): ChatIdentity | null {
   if (!portalData) return null;
 
@@ -44,8 +47,8 @@ export function getChatIdentity(
     };
   }
 
-  // authenticated: learners only
-  if (portalData.userType !== "learner" || !portalData.learnerKey) return null;
+  // authenticated: learners only, and only once signed in, since the conversation path needs the uid
+  if (portalData.userType !== "learner" || !portalData.learnerKey || !uid) return null;
   return {
     source: portalData.database.sourceKey,
     key: portalData.learnerKey,
@@ -62,6 +65,7 @@ export function getChatIdentity(
     // and never validates this field, which is what masked it in production. resourceUrl is the same
     // getResourceUrl() value the anonymous branch sends, and it resolves to the authoring URL.
     activityUrl: portalData.resourceUrl,
+    learner: { uid, offeringId: portalData.resourceLinkId },
   };
 }
 

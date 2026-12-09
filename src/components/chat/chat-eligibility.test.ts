@@ -51,7 +51,7 @@ describe("getChatIdentity", () => {
   });
 
   it("accepts an authenticated learner and returns platform owner fields", () => {
-    const identity = getChatIdentity(authed("learner", "learner-key-1"));
+    const identity = getChatIdentity(authed("learner", "learner-key-1"), "uid-1");
     expect(identity).not.toBeNull();
     expect(identity!.key).toBe("learner-key-1");
     expect(identity!.ownerFields).toEqual({
@@ -67,14 +67,27 @@ describe("getChatIdentity", () => {
     // sending the launch url killed the first turn of every authenticated conversation that opened with
     // a typed message ("disallowed activity host"). A log-first turn resolves the activity from the
     // trusted default host instead, which is why this survived staging and only bit real learners.
-    const identity = getChatIdentity(authed("learner", "learner-key-1"));
+    const identity = getChatIdentity(authed("learner", "learner-key-1"), "uid-1");
     expect(identity!.activityUrl).not.toBe(kLaunchUrl);
     expect(new URL(identity!.activityUrl!).hostname).toBe("authoring.concord.org");
   });
 
   it("rejects authenticated teachers and learners with no learner key", () => {
-    expect(getChatIdentity(authed("teacher", "some-key"))).toBeNull();
-    expect(getChatIdentity(authed("learner", undefined))).toBeNull();
+    expect(getChatIdentity(authed("teacher", "some-key"), "uid-1")).toBeNull();
+    expect(getChatIdentity(authed("learner", undefined), "uid-1")).toBeNull();
+  });
+
+  it("gives a learner the uid and offering their conversation is keyed on", () => {
+    expect(getChatIdentity(authed("learner", "learner-key-1"), "uid-1")!.learner)
+      .toEqual({ uid: "uid-1", offeringId: "offering-1" });
+  });
+
+  it("gives a learner with no uid no identity", () => {
+    expect(getChatIdentity(authed("learner", "learner-key-1"))).toBeNull();
+  });
+
+  it("gives the anonymous identity no learner property", () => {
+    expect(getChatIdentity(anon("a1b2c3d4e5f6g7h8"), "uid-1")).not.toHaveProperty("learner");
   });
 });
 

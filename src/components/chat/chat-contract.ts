@@ -17,7 +17,7 @@ export interface ChatDelivery {
 
 export interface ChatHighlight {
   label: string;
-  // ForeverLearning's directive op, kept so the stories that act on highlights know which was sent.
+  // ForeverLearning's directive op, kept so code acting on a highlight knows which was sent.
   op?: "highlight" | "focus";
 }
 
@@ -31,6 +31,11 @@ export const readChatView = (value: unknown): ChatView =>
 
 // A page visit id, minted each time the student enters a page; ForeverLearning binds turns and receipts to it.
 export const newPageVisitId = (): string => uuidv4();
+
+export type ChatPath =
+  // One learner conversation per offering; the activity and page are fields on each doc.
+  | { kind: "learner"; source: string; uid: string; offeringId: string }
+  | { kind: "anonymous"; source: string; key: string; activityId: number; pageId: number };
 
 export const kClientTimeoutCode = "CLIENT_TIMEOUT";
 export const kClientReadFailedCode = "CLIENT_READ_FAILED";

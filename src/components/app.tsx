@@ -30,7 +30,7 @@ import { getPortalJWTManager, initializePortalJWTManager } from "../portal-jwt-m
 import { IPortalData, IPortalDataUnion } from "../portal-types";
 import {
   signInWithToken, initializeDB, setPortalData, initializeAnonymousDB,
-  onFirestoreSaveTimeout, onFirestoreSaveAfterTimeout, getPortalData, createOrUpdateApRun, getApRun
+  onFirestoreSaveTimeout, onFirestoreSaveAfterTimeout, getPortalData, createOrUpdateApRun, getApRun, getFirebaseUid
 } from "../firebase-db";
 import { Activity, IEmbeddablePlugin, Page, QuestionMap, Sequence } from "../types";
 import { initializeLara, LaraGlobalType } from "../lara-plugin/index";
@@ -560,10 +560,12 @@ export class App extends React.PureComponent<IProps, IState> {
     // create a key so when activities switch within a sequence React knows to update the DOM
     const key = `activity-${activityIndex || 0}`;
 
-    // Chat sidebar gating: flag on, a concrete content page (not intro / single-page /
+    // completion), and a learner/anonymous identity with a usable key (for a learner, a signed-in uid).
     // completion), and a learner/anonymous identity with a usable key.
     const currentPageObj = currentPage > 0 ? pagesVisible[currentPage - 1] : undefined;
-    const chatIdentity = getChatIdentity(getPortalData());
+    const chatPortalData = getPortalData();
+    const chatIdentity = getChatIdentity(chatPortalData,
+      chatPortalData?.type === "authenticated" ? getFirebaseUid() : undefined);
     const showChat = shouldShowChat({
       chatEnabled: this.chatEnabled,
       idle: !!idle,

@@ -195,7 +195,7 @@ Tests (`chat-contract.test.ts`): `recoveryAction` and `recoveryButtonLabel` for 
 - `src/firebase-db.ts`: `chatParentPath(path)`; `getFirebaseUid()`; `callMatchAssistant(resourceUrl)`; `useEmulator("localhost", 5001)` for Functions under `?emulator=true`.
 - `src/components/chat/chat-eligibility.ts`, `chat-eligibility.test.ts`: `ChatIdentity.learner?: { uid, offeringId }`; `getChatIdentity(portalData, uid?)`.
 - `src/components/chat/assistant-lookup.ts` (new), `assistant-lookup.test.ts` (new).
-- `src/components/app.tsx`: pass `getFirebaseUid()` to `getChatIdentity`.
+- `src/components/app.tsx`: pass `getFirebaseUid()` to `getChatIdentity` for authenticated portal data (reading `auth()` for an anonymous run is pointless, and the compat auth instance cannot be built under jsdom, which the app tests render in).
 - `src/firebase-db.test.ts`: path helper cases.
 
 **Estimated diff size**: ~260 lines.

@@ -1,5 +1,5 @@
 import { IRuntimeMetadata } from "@concord-consortium/lara-interactive-api";
-import { setPortalData, setAnonymousPortalData, createOrUpdateAnswer, initializeDB, signInWithToken, setLearnerPluginState, getLearnerPluginStateDocId, getLearnerPluginState, getLegacyLinkedRefIds, getLegacyLinkedInteractiveInfo, utcString, getApRun, createOrUpdateApRun, watchActivityLevelFeedback, watchQuestionLevelFeedback } from "./firebase-db";
+import { setPortalData, setAnonymousPortalData, createOrUpdateAnswer, initializeDB, signInWithToken, setLearnerPluginState, getLearnerPluginStateDocId, getLearnerPluginState, getLegacyLinkedRefIds, getLegacyLinkedInteractiveInfo, utcString, getApRun, createOrUpdateApRun, watchActivityLevelFeedback, watchQuestionLevelFeedback, chatParentPath } from "./firebase-db";
 import { DefaultManagedInteractive, DefaultTestActivity, DefaultTestPage, DefaultTestSection } from "./test-utils/model-for-tests";
 import { getAnswerWithMetadata, LegacyLinkedRefMap } from "./utilities/embeddable-utils";
 import { IExportableAnswerMetadata } from "./types";
@@ -648,5 +648,17 @@ describe("AP run functions", () => {
       });
 
     });
+  });
+});
+
+describe("chatParentPath", () => {
+  it("builds the anonymous per-page path", () => {
+    expect(chatParentPath({ kind: "anonymous", source: "authoring.concord.org", key: "run-key-12345", activityId: 7, pageId: 42 }))
+      .toBe("sources/authoring.concord.org/chats/run-key-12345/activities/7/pages/42");
+  });
+
+  it("builds the learner per-offering path", () => {
+    expect(chatParentPath({ kind: "learner", source: "learn.concord.org", uid: "uid-1", offeringId: "123" }))
+      .toBe("sources/learn.concord.org/chats/uid-1/offerings/123");
   });
 });
