@@ -13,6 +13,7 @@ const makeChat = (overrides: Partial<UseChatResult> = {}): UseChatResult => ({
   pending: false,
   sendMessage: jest.fn().mockResolvedValue(undefined),
   header: "Chat about: Page 2 — Photosynthesis",
+  state: { status: "idle", recoveryOffered: false },
   ...overrides,
 });
 

@@ -110,7 +110,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     // A fresh page's parent doc doesn't exist yet; the anonymous read is denied — benign, not a tutor
     // outage.
     emitParentError({ code: "permission-denied", message: "denied" });
@@ -132,7 +132,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     expect(parentAttachCount).toBe(1);
 
     emitParentError({ code: "permission-denied", message: "denied" });
@@ -155,7 +155,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessagesError({ code: "permission-denied", message: "denied" });
     expect(statuses[statuses.length - 1]).toBe("error");
     // and it re-subscribes rather than leaving the conversation dead
@@ -169,7 +169,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessagesError({ code: "unavailable", message: "network" });
     expect(statuses[statuses.length - 1]).toBe("error");
     jest.advanceTimersByTime(kResubscribeBaseMs);
@@ -217,7 +217,7 @@ describe("FirestoreTransport", () => {
   it("folds an unanswered user message into generating, and a silent reply clears it", () => {
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     parentSnapshotCb?.({ exists: false, data: () => undefined }); // parent idle
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     // newest raw doc is an unanswered user message → effective generating
@@ -238,7 +238,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     expect(statuses[statuses.length - 1]).toBe("generating");
 
@@ -255,7 +255,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
 
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     jest.advanceTimersByTime(kReplyTimeoutMs);
@@ -287,7 +287,7 @@ describe("FirestoreTransport", () => {
     // outstanding). That must NOT show the typing indicator — only an outstanding user turn does.
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     parentSnapshotCb?.({ exists: true, data: () => ({ status: "generating" }) });
     parentSnapshotCb?.({ exists: true, data: () => ({ status: "error" }) });
     parentSnapshotCb?.({ exists: false, data: () => undefined });
@@ -299,7 +299,7 @@ describe("FirestoreTransport", () => {
   it("keeps typing on when a log doc lands mid-wait, and clears it on the reply", () => {
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     expect(statuses[statuses.length - 1]).toBe("generating");
     // a forwarded telemetry log lands AFTER the user message but before the reply → still awaiting

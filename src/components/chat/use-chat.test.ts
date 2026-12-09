@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react-hooks";
 import { useChat } from "./use-chat";
-import { ChatStatus, ChatTransport, DebugTransport } from "./transport";
+import { ChatConversationState, ChatStatus, ChatTransport, DebugTransport } from "./transport";
 import { Activity } from "../../types";
 import { getVisiblePages } from "../../utilities/page-walk";
 import _activity from "../../data/version-2/sample-new-sections-activity-1.json";
@@ -43,11 +43,12 @@ describe("useChat with DebugTransport", () => {
   });
 
   it("drives the pending indicator from the (effective) status", () => {
-    let emitStatus: (s: ChatStatus) => void = () => undefined;
+    let emitState: (s: ChatConversationState) => void = () => undefined;
+    const emitStatus = (status: ChatStatus) => emitState({ status, recoveryOffered: false });
     const transport: ChatTransport = {
-      subscribe: (onTurns, onStatus) => {
-        emitStatus = onStatus;
-        onTurns([]); onStatus("idle");
+      subscribe: (onTurns, onState) => {
+        emitState = onState;
+        onTurns([]); onState({ status: "idle", recoveryOffered: false });
         return () => undefined;
       },
       sendUserMessage: async () => undefined,
@@ -68,9 +69,10 @@ describe("useChat with DebugTransport", () => {
   });
 
   it("surfaces an error when status becomes error", () => {
-    let emitStatus: (s: ChatStatus) => void = () => undefined;
+    let emitState: (s: ChatConversationState) => void = () => undefined;
+    const emitStatus = (status: ChatStatus) => emitState({ status, recoveryOffered: false });
     const transport: ChatTransport = {
-      subscribe: (onTurns, onStatus) => { emitStatus = onStatus; onTurns([]); onStatus("idle"); return () => undefined; },
+      subscribe: (onTurns, onState) => { emitState = onState; onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
       sendUserMessage: async () => undefined,
       setLogForwarding: () => undefined,
     };
@@ -81,9 +83,10 @@ describe("useChat with DebugTransport", () => {
   });
 
   it("retracts the unavailable error once the conversation recovers", () => {
-    let emitStatus: (s: ChatStatus) => void = () => undefined;
+    let emitState: (s: ChatConversationState) => void = () => undefined;
+    const emitStatus = (status: ChatStatus) => emitState({ status, recoveryOffered: false });
     const transport: ChatTransport = {
-      subscribe: (onTurns, onStatus) => { emitStatus = onStatus; onTurns([]); onStatus("idle"); return () => undefined; },
+      subscribe: (onTurns, onState) => { emitState = onState; onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
       sendUserMessage: async () => undefined,
       setLogForwarding: () => undefined,
     };
@@ -106,9 +109,10 @@ describe("useChat with DebugTransport", () => {
   });
 
   it("does not retract a sendMessage failure when the status changes", async () => {
-    let emitStatus: (s: ChatStatus) => void = () => undefined;
+    let emitState: (s: ChatConversationState) => void = () => undefined;
+    const emitStatus = (status: ChatStatus) => emitState({ status, recoveryOffered: false });
     const transport: ChatTransport = {
-      subscribe: (onTurns, onStatus) => { emitStatus = onStatus; onTurns([]); onStatus("idle"); return () => undefined; },
+      subscribe: (onTurns, onState) => { emitState = onState; onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
       sendUserMessage: async () => { throw new Error("write rejected"); },
       setLogForwarding: () => undefined,
     };
@@ -120,5 +124,49 @@ describe("useChat with DebugTransport", () => {
     // the status effect owns only its own message — an unrelated transition must leave this one alone
     act(() => { emitStatus("generating"); });
     expect(result.current.error).toBe("write rejected");
+  });
+
+  it("shows the parent's error code with the unavailable message", () => {
+    let emitState: (s: ChatConversationState) => void = () => undefined;
+    const transport: ChatTransport = {
+      subscribe: (onTurns, onState) => { emitState = onState; onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
+      sendUserMessage: async () => undefined,
+      setLogForwarding: () => undefined,
+    };
+    const { result } = renderHook(() => useChat({ transport, header: "h" }));
+    act(() => { emitState({ status: "error", errorCode: "PROVIDER_ERROR", recoveryOffered: false }); });
+    expect(result.current.error).toBe("The tutor is currently unavailable. Please try again. (Error code: PROVIDER_ERROR)");
+  });
+
+  it("shows no unavailable message while the recovery row is offered", () => {
+    let emitState: (s: ChatConversationState) => void = () => undefined;
+    const transport: ChatTransport = {
+      subscribe: (onTurns, onState) => { emitState = onState; onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
+      sendUserMessage: async () => undefined,
+      setLogForwarding: () => undefined,
+    };
+    const { result } = renderHook(() => useChat({ transport, header: "h" }));
+    const delivery = { id: "d1", messageId: "m1", state: "failed" as const, code: "DEVELOPER_INVALID_REQUEST" };
+    act(() => { emitState({ status: "error", errorCode: "PROVIDER_ERROR", delivery, recoveryOffered: true }); });
+    expect(result.current.error).toBeNull();
+    expect(result.current.state.delivery).toEqual(delivery);
+  });
+
+  it("exposes recover only when the transport supports it, and shows a recover failure", async () => {
+    const recoverFn = jest.fn().mockRejectedValue(new Error("recover rejected"));
+    const transport: ChatTransport = {
+      subscribe: (onTurns, onState) => { onTurns([]); onState({ status: "idle", recoveryOffered: false }); return () => undefined; },
+      sendUserMessage: async () => undefined,
+      setLogForwarding: () => undefined,
+      recover: recoverFn,
+    };
+    const { result } = renderHook(() => useChat({ transport, header: "h" }));
+    await act(async () => { await result.current.recover?.("retry"); });
+    expect(recoverFn).toHaveBeenCalledWith("retry");
+    expect(result.current.error).toBe("recover rejected");
+
+    const debugTransport = new DebugTransport({ activity, page });
+    const debug = renderHook(() => useChat({ transport: debugTransport, header: "h" }));
+    expect(debug.result.current.recover).toBeUndefined();
   });
 });

@@ -6,7 +6,8 @@
 // replaces sentinel pairing. Transport-agnostic: it drives the sidebar off any `ChatTransport`
 // (DebugTransport here; FirestoreTransport).
 import { useCallback, useEffect, useState } from "react";
-import { ChatStatus, ChatTransport, ChatTurn } from "./transport";
+import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn, kIdleState } from "./transport";
+import { RecoveryAction, unavailableMessage } from "./chat-contract";
 
 export interface UseChatResult {
   turns: ChatTurn[];
@@ -15,11 +16,9 @@ export interface UseChatResult {
   pending: boolean;
   sendMessage: (text: string) => Promise<void>;
   header: string;
+  state: ChatConversationState;
+  recover?: (action: RecoveryAction) => Promise<void>;
 }
-
-// The authoritative-status error text. Named so the status effect can tell its own message apart from
-// a `sendMessage` failure and retract only the former.
-export const kTutorUnavailable = "The tutor is currently unavailable. Please try again.";
 
 export interface UseChatOptions {
   transport: ChatTransport;
@@ -29,53 +28,50 @@ export interface UseChatOptions {
 
 export function useChat({ transport, header }: UseChatOptions): UseChatResult {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
-  const [status, setStatus] = useState<ChatStatus>("idle");
-  const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<ChatConversationState>(kIdleState);
+  const [sendError, setSendError] = useState<string | null>(null);
 
-  // Re-subscribe whenever the transport instance changes — this is exactly the hard conversation
-  // swap on page navigation (the sidebar re-keys the transport per page).
+  // Re-subscribe whenever the transport instance changes, resetting transient UI state so a
+  // conversation swap doesn't carry the previous conversation's status or error into the new one
+  // before its first snapshot arrives.
   useEffect(() => {
-    // Reset transient UI state so a conversation swap (page nav) doesn't carry the previous page's
-    // status/error into the newly-subscribed conversation before its first snapshot arrives.
-    setError(null);
-    setStatus("idle");
+    setSendError(null);
+    setState(kIdleState);
     setTurns([]);
-    const unsubscribe = transport.subscribe(setTurns, setStatus);
-    return unsubscribe;
+    return transport.subscribe(setTurns, setState);
   }, [transport]);
 
-  // Surface an authoritative `status:"error"` as a visible error (rather than an infinite spinner),
-  // and RETRACT it once the conversation recovers. Without the retraction the banner latched for the
-  // life of the page: a conversation that had errored (the parent doc keeps `status:"error"` until a
-  // later drain succeeds) showed the error on the first snapshot after load, then kept showing it
-  // underneath the tutor's own successful replies once the backend recovered.
-  //
-  // Only the message THIS effect owns is retracted — a `sendMessage` failure writes its own text and
-  // must survive an unrelated status transition, so it is left alone.
-  useEffect(() => {
-    if (status === "error") {
-      setError(kTutorUnavailable);
-    } else {
-      setError(prev => (prev === kTutorUnavailable ? null : prev));
-    }
-  }, [status]);
+  // An authoritative `status:"error"` shows as the unavailable message (rather than an infinite
+  // spinner) unless the recovery row is explaining it. Derived, so it clears when the status does,
+  // while a send failure is separate state that survives a status change.
+  const statusError = state.status === "error" && !state.recoveryOffered ? unavailableMessage(state.errorCode) : null;
+  const error = sendError ?? statusError;
 
   // Typing indicator follows the (effective) status. The live transport folds its optimistic
   // "a just-sent user message awaits a reply" check into the status it emits — computed from the raw
   // doc stream, so a silent `userText:null` reply clears it and it never spins forever.
-  const pending = status === "generating";
+  const pending = state.status === "generating";
 
   const sendMessage = useCallback(async (text: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
-    setError(null);
+    setSendError(null);
     try {
       await transport.sendUserMessage(trimmed);
     } catch (e) {
-      setError((e as Error)?.message || "Failed to send your message. Please try again.");
+      setSendError((e as Error)?.message || "Failed to send your message. Please try again.");
       throw e;
     }
   }, [transport]);
 
-  return { turns, status, error, pending, sendMessage, header };
+  const recover = useCallback(async (action: RecoveryAction) => {
+    setSendError(null);
+    try {
+      await transport.recover?.(action);
+    } catch (e) {
+      setSendError((e as Error)?.message || "That did not work. Please try again.");
+    }
+  }, [transport]);
+
+  return { turns, status: state.status, error, pending, sendMessage, header, state, ...(transport.recover ? { recover } : {}) };
 }

@@ -14,7 +14,7 @@
 // EVERY fresh page. See attachParent()/scheduleReattach().
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
 import { OrientationHints } from "../../utilities/chat-context";
-import { ChatStatus, ChatTransport, ChatTurn } from "./transport";
+import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 
@@ -45,7 +45,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // nothing, so the typing indicator can't spin forever.
   private parentStatus: ChatStatus = "idle";
   private awaitingReply = false;
-  private onStatus?: (status: ChatStatus) => void;
+  private onState?: (state: ChatConversationState) => void;
   private onTurns?: (turns: ChatTurn[]) => void;
   // Per-listener read-failure flags (kept separate so a recovered listener clears only its own).
   private messagesReadError = false;
@@ -66,7 +66,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   constructor(private readonly opts: FirestoreTransportOptions) {}
 
   private emitStatus() {
-    if (!this.onStatus) return;
+    if (!this.onState) return;
     // The typing indicator means "the tutor is preparing a reply to the student's message" — driven by
     // an outstanding user turn (`awaitingReply`), NOT by the parent `status` field on its own. The
     // function also flips status→"generating" while SILENTLY processing forwarded interactive logs
@@ -79,7 +79,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const failed = this.parentStatus === "error" || this.messagesReadError
       || this.parentReadError || this.replyTimedOut;
     const effective: ChatStatus = failed ? "error" : this.awaitingReply ? "generating" : "idle";
-    this.onStatus(effective);
+    this.onState({ status: effective, recoveryOffered: false });
   }
 
   private messagesRef() {
@@ -242,8 +242,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     }, kReplyTimeoutMs);
   }
 
-  subscribe(onTurns: (turns: ChatTurn[]) => void, onStatus: (status: ChatStatus) => void): () => void {
-    this.onStatus = onStatus;
+  subscribe(onTurns: (turns: ChatTurn[]) => void, onState: (state: ChatConversationState) => void): () => void {
+    this.onState = onState;
     this.onTurns = onTurns;
     this.disposed = false;
     // Emit the reset current state synchronously (per the ChatTransport contract) so a subscriber
@@ -376,7 +376,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       this.replyTimer = undefined;
     }
     this.pendingUserId = undefined;
-    this.onStatus = undefined;
+    this.onState = undefined;
     this.onTurns = undefined;
     unregisterChatLogSink(this);
   }

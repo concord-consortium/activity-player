@@ -97,9 +97,10 @@ export function noticeText(notice: unknown, resolution: unknown): string {
   const base = notice === "new_session"
     ? "A new conversation has started. Earlier messages remain in this history."
     : kDeliveryStates.includes(notice as DeliveryState) ? deliveryMessage(notice as DeliveryState) : kGenericNotice;
+  if (resolution == null) return base;
   if (resolution === "recovered") return `${base} The reply was recovered.`;
   if (resolution === "continued") return `${base} You chose to continue.`;
-  return base;
+  return kGenericNotice;
 }
 
 export function readChatDelivery(value: any): ChatDelivery | undefined {
@@ -181,7 +182,7 @@ return { turns, status: state.status, error, pending, sendMessage, header, state
 
 `kTutorUnavailable` moves from `use-chat.ts` to `chat-contract.ts`; no test imports it today, and `use-chat.ts` is its only user.
 
-Tests (`chat-contract.test.ts`): `recoveryAction` and `recoveryButtonLabel` for all five states (asserting `blocked` has neither); `readChatDelivery` rejects each missing field and an unknown state, and drops a non-string `requestId`; `readHighlights` skips empty, whitespace-only and non-string labels, keeps `op` when it is `highlight` or `focus` and drops any other value, ignores extra fields (`interactiveId`, `targetId`), truncates at 256 and returns `undefined` for an all-invalid array; `readChatView` keeps each of the three views and maps a missing or unknown value to `"page"`; `readErrorCode` accepts `PROVIDER_ERROR`, rejects `provider error` and a 65-character code; `noticeText` for a known state, `new_session`, an unknown notice (generic) and each resolution. `use-chat.test.ts`: an error state with `errorCode` shows the code; `recoveryOffered` suppresses the unavailable message; a send error survives a status change (the case the old retraction logic existed for).
+Tests (`chat-contract.test.ts`): `recoveryAction` and `recoveryButtonLabel` for all five states (asserting `blocked` has neither); `readChatDelivery` rejects each missing field and an unknown state, and drops a non-string `requestId`; `readHighlights` skips empty, whitespace-only and non-string labels, keeps `op` when it is `highlight` or `focus` and drops any other value, ignores extra fields (`interactiveId`, `targetId`), truncates at 256 and returns `undefined` for an all-invalid array; `readChatView` keeps each of the three views and maps a missing or unknown value to `"page"`; `readErrorCode` accepts `PROVIDER_ERROR`, rejects `provider error` and a 65-character code; `noticeText` for a known state, `new_session`, an unknown notice (generic), each resolution and an unknown resolution (generic, R17). `use-chat.test.ts`: an error state with `errorCode` shows the code; `recoveryOffered` suppresses the unavailable message; a send error survives a status change (the case the old retraction logic existed for).
 
 ---
 
