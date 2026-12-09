@@ -161,7 +161,9 @@ describe("useChat with DebugTransport", () => {
       recover: recoverFn,
     };
     const { result } = renderHook(() => useChat({ transport, header: "h" }));
-    await act(async () => { await result.current.recover?.("retry"); });
+    let accepted: boolean | undefined;
+    await act(async () => { accepted = await result.current.recover?.("retry"); });
+    expect(accepted).toBe(false);
     expect(recoverFn).toHaveBeenCalledWith("retry");
     expect(result.current.error).toBe("recover rejected");
 

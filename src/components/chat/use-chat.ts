@@ -17,7 +17,8 @@ export interface UseChatResult {
   sendMessage: (text: string) => Promise<void>;
   header: string;
   state: ChatConversationState;
-  recover?: (action: RecoveryAction) => Promise<void>;
+  // Resolves true when the transport accepted the action.
+  recover?: (action: RecoveryAction) => Promise<boolean>;
 }
 
 export interface UseChatOptions {
@@ -68,8 +69,10 @@ export function useChat({ transport, header }: UseChatOptions): UseChatResult {
     setSendError(null);
     try {
       await transport.recover?.(action);
+      return true;
     } catch (e) {
       setSendError((e as Error)?.message || "That did not work. Please try again.");
+      return false;
     }
   }, [transport]);
 

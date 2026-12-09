@@ -270,8 +270,8 @@ describe("Chat views and dividers", () => {
 
   it("never re-announces a reply when the view changes", () => {
     const replies: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "one", activityId: kA, pageId: 1 },
       { id: "a1", sender: "assistant", text: "reply on page one", activityId: kA, pageId: 1 },
-      { id: "u2", sender: "user", text: "two", activityId: kA, pageId: 2 },
     ];
     const at = { activityId: kA, pageId: 2 };
     const { rerender } = render(<Chat chat={makeChat({ turns: replies })} view="activity" current={at} />);
@@ -398,8 +398,8 @@ describe("Chat recovery row", () => {
     ["failed", "Continue conversation", "continue"],
     ["closed", "Start a new conversation", "new_session"],
   ] as [DeliveryState, string, string][])("offers the %s action", async (state, buttonLabel, action) => {
-    let settle: () => void = () => undefined;
-    const recover = jest.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    let settle: (accepted: boolean) => void = () => undefined;
+    const recover = jest.fn(() => new Promise<boolean>(resolve => { settle = resolve; }));
     render(<Chat chat={makeChat({ state: offered(state), recover })} />);
     const row = screen.getByTestId("chat-recovery");
     expect(row.parentElement).toBe(screen.getByTestId("chat-recovery-status"));
@@ -409,7 +409,7 @@ describe("Chat recovery row", () => {
     await act(async () => { fireEvent.click(button); });
     expect(recover).toHaveBeenCalledWith(action);
     expect(button).toBeDisabled();
-    await act(async () => { settle(); });
+    await act(async () => { settle(true); });
     expect(button).not.toBeDisabled();
   });
 
@@ -449,13 +449,23 @@ describe("Chat recovery row", () => {
   });
 
   it("returns focus to the composer when the row clears after an action here", async () => {
-    const recover = jest.fn().mockResolvedValue(undefined);
+    const recover = jest.fn().mockResolvedValue(true);
     const { rerender } = render(<Chat chat={makeChat({ state: offered("failed"), recover })} />);
     const button = screen.getByTestId("chat-recovery-action");
     button.focus();
     await act(async () => { fireEvent.click(button); });
     rerender(<Chat chat={makeChat({ recover })} />);
     expect(screen.getByTestId("chat-input")).toHaveFocus();
+  });
+
+  it("leaves focus alone when the backend clears the row after a refused action", async () => {
+    const recover = jest.fn().mockResolvedValue(false);
+    const { rerender } = render(
+      <><Chat chat={makeChat({ state: offered("failed"), recover })} /><button data-cy="elsewhere">x</button></>);
+    await act(async () => { fireEvent.click(screen.getByTestId("chat-recovery-action")); });
+    screen.getByTestId("elsewhere").focus();
+    rerender(<><Chat chat={makeChat({ recover })} /><button data-cy="elsewhere">x</button></>);
+    expect(screen.getByTestId("elsewhere")).toHaveFocus();
   });
 
   it("leaves focus alone when the backend clears the row with no action taken", () => {
@@ -497,5 +507,19 @@ describe("Chat quiet turns", () => {
     rerender(<Chat chat={makeChat({ turns })} view="activity" current={current} />);
     expect(screen.getByText("Earlier page")).toBeInTheDocument();
     expect(scrolls).toBe(1);
+  });
+
+  it("neither re-announces an earlier reply nor scrolls when a wait ends quietly", () => {
+    const earlier: ChatTurn[] = [
+      { id: "a0", sender: "assistant", text: "Earlier reply" },
+      { id: "u1", sender: "user", text: "And now?" },
+    ];
+    const { rerender } = render(<Chat chat={makeChat({ turns: earlier, pending: true })} />);
+    const list = screen.getByTestId("chat-messages");
+    let scrolls = 0;
+    Object.defineProperty(list, "scrollTop", { configurable: true, get: () => 0, set: () => { scrolls++; } });
+    rerender(<Chat chat={makeChat({ turns: [...earlier, { id: "a1", sender: "assistant", text: "Late", quiet: true }] })} />);
+    expect(screen.getByTestId("chat-live")).not.toHaveTextContent("Earlier reply");
+    expect(scrolls).toBe(0);
   });
 });

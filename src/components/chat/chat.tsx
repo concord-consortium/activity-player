@@ -293,11 +293,12 @@ export const Chat: React.FC<IProps> = (props) => {
     }
     return undefined;
   }, [turns]);
-  useEffect(() => {
-    if (listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
-    }
-  }, [lastArrivalId, view, pending]);
+  const scrollToEnd = () => {
+    if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  };
+  useEffect(scrollToEnd, [lastArrivalId, view]);
+  // The typing row appearing scrolls too; its clearing does not, since what clears it may be quiet.
+  useEffect(() => { if (pending) scrollToEnd(); }, [pending]);
 
   // Autofocus the composer when the chat opens (this component mounts only on a user-initiated open)
   // so a keyboard/SR user lands in the input ready to type, inside the labeled complementary region.
@@ -329,7 +330,7 @@ export const Chat: React.FC<IProps> = (props) => {
     recoveredHere.current = true;
     setRecovering(true);
     try {
-      await recover(action);
+      if (!await recover(action)) recoveredHere.current = false;
     } finally {
       setRecovering(false);
     }
@@ -338,9 +339,12 @@ export const Chat: React.FC<IProps> = (props) => {
   // Latest completed assistant reply, for the polite live-region announcement. Debug dry-run turns
   // are diagnostics, not tutor speech, so they're excluded from the "Tutor said:" announcement.
   // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
+  // Only a reply after the student's last message is announced, so one that ends a wait quietly
+  // never brings back an earlier reply.
   const lastAssistantText = useMemo(() => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
       const turn = allTurns[i];
+      if (turn.sender === "user") return "";
       if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet) return announcement(turn);
     }
     return "";
@@ -368,7 +372,7 @@ export const Chat: React.FC<IProps> = (props) => {
           <span className="chat-header-icon" aria-hidden="true">💬</span>
           {header}
         </h2>
-        <span className="chat-header-actions">
+        <div className="chat-header-actions">
           {view && views && views.length > 1 && onViewChange &&
             <div className="chat-view-control" role="group" aria-label="Show messages from" data-cy="chat-view-control">
               {views.map(v => (
@@ -405,7 +409,7 @@ export const Chat: React.FC<IProps> = (props) => {
             >
               ×
             </button>}
-        </span>
+        </div>
       </header>
 
       <div className="chat-messages" ref={listRef} data-cy="chat-messages">

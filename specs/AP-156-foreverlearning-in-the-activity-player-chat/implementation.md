@@ -543,7 +543,7 @@ Tests (`chat-sidebar.test.tsx`, which already renders with the dry run; add a mo
   - no receipt, the reply's visit is the current one and `panelOpen`: write `reserved`.
   - no receipt and the reply's visit is not the current one: write `stale`.
   - reserved by this transport, not refused and with no final receipt: write `stale` if the reply's visit is not the current one; otherwise write `unavailable` if the panel is closed; otherwise, with `mayPresent: true` and no final receipt, emit it as a turn and write `rendered`.
-  - `reserved` by another load with no `mayPresent`: write `stale` if the reply's visit is not the current one (a reservation found on load always belongs to an earlier visit).
+  - `reserved` by another load with no `mayPresent`: write `stale` if the reply's visit is not the current one (a reservation found on load always belongs to an earlier visit). AP cannot tell an earlier load from a second tab or device open on the same offering, so two live loads mark each other's held replies `stale` and each shows them quietly. Accepted: the reply stays in both histories, and treating unknown visits as live would leave every reply interrupted by a reload unresolved until the backend expires it.
   - a reservation this transport made that has no `mayPresent` after the reply timeout (`kReplyTimeoutMs`): write `unavailable`, so the wait ends.
   - a `reserved` write the rules reject: the reply can never be granted, so it maps as a quiet turn and ends the wait.
   - `reserved` with `mayPresent: true` and no final receipt, not reserved by this transport (found on load): write `unknown`.
