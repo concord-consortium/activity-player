@@ -58,23 +58,39 @@ export function recoveryAction(state: DeliveryState): RecoveryAction | undefined
 
 export function recoveryButtonLabel(state: DeliveryState): string | undefined {
   switch (state) {
-    case "retryable": return "Retry saved message";
-    case "unknown": return "Check for reply";
-    case "failed": return "Continue conversation";
-    case "closed": return "Start a new conversation";
+    case "retryable": return "Try again";
+    case "unknown": return "Check for a reply";
+    case "failed": return "Keep going";
+    case "closed": return "Start a new chat";
     case "blocked": return undefined;
   }
 }
 
-export function deliveryMessage(state: DeliveryState): string {
-  switch (state) {
-    case "failed": return "The tutor could not complete this message. It is saved here. Continue when you are ready to move on.";
-    case "retryable": return "The tutor is temporarily unavailable. Retry this saved message to continue.";
-    case "unknown": return "We could not confirm a reply. Check for the reply before sending another message.";
-    case "blocked": return "Support required: this message needs help before the conversation can continue. Your messages are saved.";
-    case "closed": return "This conversation is closed. Start a new conversation to continue.";
-  }
+const kDeliveryMessage: Record<DeliveryState, string> = {
+  retryable: "The tutor is busy right now. Your message is saved.",
+  unknown: "We're not sure the tutor got your message. Check before you send another one.",
+  failed: "The tutor couldn't answer that message. You can keep going.",
+  closed: "This chat has ended.",
+  blocked: "Something went wrong with the tutor. Tell your teacher. Your messages are saved.",
+};
+
+// ForeverLearning codes whose line says more than their state's; recovery still follows the state.
+const kPausedMessage = "The tutor is paused for now. Tell your teacher.";
+const kCodeMessage: Record<string, string> = {
+  DEVELOPER_POLICY_BLOCKED: "I can't help with that message. Try asking another way.",
+  DEVELOPER_MISUSE_COOLDOWN: kPausedMessage,
+  DEVELOPER_MISUSE_REVIEW_REQUIRED: kPausedMessage,
+};
+
+// A refusal for what the student wrote is a judgment of the message, not a fault, so it shows no code.
+const kHiddenCodes = ["DEVELOPER_POLICY_BLOCKED"];
+
+export function deliveryMessage(state: DeliveryState, code?: string): string {
+  return (code && Object.prototype.hasOwnProperty.call(kCodeMessage, code) && kCodeMessage[code])
+    || kDeliveryMessage[state];
 }
+
+export const showsDeliveryCode = (code: string): boolean => !kHiddenCodes.includes(code);
 
 const kGenericNotice = "There was a problem delivering a message.";
 
@@ -122,8 +138,4 @@ export function readErrorCode(value: unknown): string | undefined {
   return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : undefined;
 }
 
-export const kTutorUnavailable = "The tutor is currently unavailable. Please try again.";
-
-export function unavailableMessage(code?: string): string {
-  return code ? `${kTutorUnavailable} (Error code: ${code})` : kTutorUnavailable;
-}
+export const kTutorUnavailable = "The tutor isn't available right now. Try again in a minute.";

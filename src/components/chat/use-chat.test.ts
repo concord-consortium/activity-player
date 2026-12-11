@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react-hooks";
 import { useChat } from "./use-chat";
+import { kTutorUnavailable } from "./chat-contract";
 import { ChatConversationState, ChatStatus, ChatTransport, DebugTransport } from "./transport";
 import { Activity } from "../../types";
 import { getVisiblePages } from "../../utilities/page-walk";
@@ -79,7 +80,7 @@ describe("useChat with DebugTransport", () => {
     const { result } = renderHook(() => useChat({ transport, header: "h" }));
     expect(result.current.error).toBeNull();
     act(() => { emitStatus("error"); });
-    expect(result.current.error).toContain("unavailable");
+    expect(result.current.error).toBe(kTutorUnavailable);
   });
 
   it("retracts the unavailable error once the conversation recovers", () => {
@@ -95,7 +96,7 @@ describe("useChat with DebugTransport", () => {
     // A conversation whose parent doc still carries status:"error" from an earlier failure shows the
     // banner on its first snapshot...
     act(() => { emitStatus("error"); });
-    expect(result.current.error).toContain("unavailable");
+    expect(result.current.error).toBe(kTutorUnavailable);
 
     // ...and must clear it once a later drain succeeds, rather than leaving a stale error sitting
     // underneath the tutor's own replies for the life of the page.
@@ -103,7 +104,7 @@ describe("useChat with DebugTransport", () => {
     expect(result.current.error).toBeNull();
 
     act(() => { emitStatus("error"); });
-    expect(result.current.error).toContain("unavailable");
+    expect(result.current.error).toBe(kTutorUnavailable);
     act(() => { emitStatus("idle"); });
     expect(result.current.error).toBeNull();
   });
@@ -124,6 +125,11 @@ describe("useChat with DebugTransport", () => {
     // the status effect owns only its own message — an unrelated transition must leave this one alone
     act(() => { emitStatus("generating"); });
     expect(result.current.error).toBe("write rejected");
+
+    // nor does the parent's code attach to it
+    act(() => { emitState({ status: "error", errorCode: "PROVIDER_ERROR", recoveryOffered: false }); });
+    expect(result.current.error).toBe("write rejected");
+    expect(result.current.errorCode).toBeUndefined();
   });
 
   it("shows the parent's error code with the unavailable message", () => {
@@ -135,7 +141,8 @@ describe("useChat with DebugTransport", () => {
     };
     const { result } = renderHook(() => useChat({ transport, header: "h" }));
     act(() => { emitState({ status: "error", errorCode: "PROVIDER_ERROR", recoveryOffered: false }); });
-    expect(result.current.error).toBe("The tutor is currently unavailable. Please try again. (Error code: PROVIDER_ERROR)");
+    expect(result.current.error).toBe("The tutor isn't available right now. Try again in a minute.");
+    expect(result.current.errorCode).toBe("PROVIDER_ERROR");
   });
 
   it("shows no unavailable message while the recovery row is offered", () => {

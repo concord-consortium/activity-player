@@ -345,6 +345,8 @@
     border: 1px solid $cc-orange-light2;
     border-radius: 8px;
     font-size: 13px;
+
+    .chat-error-code { font-size: 11px; }
   }
 
   .chat-recovery {
@@ -361,7 +363,7 @@
     font-size: 13px;
 
     p { margin: 0; }
-    .chat-recovery-code { color: $medium-font-color; }
+    .chat-recovery-code { font-size: 11px; }
 
     button {
       padding: 6px 12px;

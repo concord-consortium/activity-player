@@ -10,7 +10,7 @@ import { v4 as uuidv4 } from "uuid";
 import { UseChatResult } from "./use-chat";
 import { ChatTurn } from "./transport";
 import {
-  ChatView, DeliveryState, deliveryMessage, kMaxMessageLength, recoveryAction, recoveryButtonLabel,
+  ChatView, DeliveryState, deliveryMessage, showsDeliveryCode, kMaxMessageLength, recoveryAction, recoveryButtonLabel,
 } from "./chat-contract";
 
 import "./chat.scss";
@@ -108,7 +108,7 @@ export const textBoldSegments = (text: string): TextSegment[] => {
 const kSenderLabels: Record<ChatTurn["sender"], string> = {
   user: "You",
   assistant: "Tutor",
-  system: "Delivery notice",
+  system: "Tutor notice",
 };
 
 // Build a plain-markdown transcript of the visible conversation for copy-to-clipboard: an optional
@@ -246,7 +246,10 @@ const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recoveri
   const label = recoveryButtonLabel(state);
   return (
     <div className="chat-recovery" data-cy="chat-recovery">
-      <p>{deliveryMessage(state)} <span className="chat-recovery-code">(Code: {code})</span></p>
+      <p>
+        {deliveryMessage(state, code)}
+        {showsDeliveryCode(code) && <> <span className="chat-recovery-code">(Code: {code})</span></>}
+      </p>
       {place && <p className="chat-recovery-place" data-cy="chat-recovery-place">Your message is on {place}.</p>}
       {label && onRecover &&
         <button type="button" disabled={recovering} onClick={onRecover} data-cy="chat-recovery-action">
@@ -258,7 +261,7 @@ const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recoveri
 
 export const Chat: React.FC<IProps> = (props) => {
   const { chat, onClose, closeLabel, transcriptTitle, intro, view, views, onViewChange, current, dividerLabel } = props;
-  const { turns: allTurns, error, pending, sendMessage, header, state, recover } = chat;
+  const { turns: allTurns, error, errorCode, pending, sendMessage, header, state, recover } = chat;
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [recovering, setRecovering] = useState(false);
@@ -463,7 +466,10 @@ export const Chat: React.FC<IProps> = (props) => {
         {!pending ? lastAssistantText : ""}
       </div>
 
-      {error && <div className="chat-error" role="alert" data-cy="chat-error">{error}</div>}
+      {error &&
+        <div className="chat-error" role="alert" data-cy="chat-error">
+          {error}{errorCode && <> <span className="chat-error-code">(Code: {errorCode})</span></>}
+        </div>}
 
       {/* always mounted, so a row appearing inside it is announced */}
       <div role="status" data-cy="chat-recovery-status">

@@ -3,7 +3,7 @@ import { act, configure, fireEvent, render, screen } from "@testing-library/reac
 import { Chat, ChatLocation, buildChatTranscript, textBoldSegments } from "./chat";
 import { UseChatResult } from "./use-chat";
 import { ChatConversationState, ChatTurn } from "./transport";
-import { ChatDelivery, DeliveryState, unavailableMessage } from "./chat-contract";
+import { ChatDelivery, DeliveryState, kTutorUnavailable } from "./chat-contract";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -117,10 +117,10 @@ describe("Chat component", () => {
   });
 
   it("surfaces an error row instead of spinning forever", () => {
-    render(<Chat chat={makeChat({ status: "error", error: "The tutor is currently unavailable. Please try again." })} />);
+    render(<Chat chat={makeChat({ status: "error", error: kTutorUnavailable })} />);
     const err = screen.getByTestId("chat-error");
     expect(err).toHaveAttribute("role", "alert");
-    expect(err).toHaveTextContent("unavailable");
+    expect(err).toHaveTextContent("isn't available");
   });
 
   it("has a labeled composer and an accessible send button that is disabled when empty", () => {
@@ -368,9 +368,14 @@ describe("textBoldSegments", () => {
 });
 
 describe("Chat replies, notices and intro", () => {
-  it("shows the error code in the error row", () => {
-    render(<Chat chat={makeChat({ status: "error", error: unavailableMessage("PROVIDER_ERROR") })} />);
-    expect(screen.getByTestId("chat-error")).toHaveTextContent("(Error code: PROVIDER_ERROR)");
+  it("shows the error code small in the error row, and no code without one", () => {
+    const { rerender } = render(<Chat chat={makeChat({ status: "error", error: kTutorUnavailable, errorCode: "PROVIDER_ERROR" })} />);
+    const code = screen.getByTestId("chat-error").querySelector(".chat-error-code");
+    expect(code).toHaveTextContent("(Code: PROVIDER_ERROR)");
+    expect(screen.getByTestId("chat-error")).toHaveTextContent(`${kTutorUnavailable} (Code: PROVIDER_ERROR)`);
+    rerender(<Chat chat={makeChat({ status: "error", error: kTutorUnavailable })} />);
+    expect(screen.getByTestId("chat-error")).toHaveTextContent(kTutorUnavailable);
+    expect(screen.getByTestId("chat-error").querySelector(".chat-error-code")).toBeNull();
   });
 
   it("lists a reply's highlights after it, and none without them", () => {
@@ -400,9 +405,9 @@ describe("Chat replies, notices and intro", () => {
       { id: "n1", sender: "system", text: "This conversation is closed." },
     ];
     render(<Chat chat={makeChat({ turns })} />);
-    expect(screen.getByTestId("chat-row-system")).toHaveTextContent("Delivery notice:This conversation is closed.");
+    expect(screen.getByTestId("chat-row-system")).toHaveTextContent("Tutor notice:This conversation is closed.");
     expect(screen.getByTestId("chat-live")).toHaveTextContent("Tutor said: Earlier reply");
-    expect(buildChatTranscript(turns)).toBe("**Tutor:** Earlier reply\n\n**Delivery notice:** This conversation is closed.");
+    expect(buildChatTranscript(turns)).toBe("**Tutor:** Earlier reply\n\n**Tutor notice:** This conversation is closed.");
   });
 
   it("shows the intro in place of the empty state, without announcing or copying it", async () => {
@@ -425,10 +430,10 @@ describe("Chat recovery row", () => {
     ({ status: "error", delivery: delivery(state), recoveryOffered: true });
 
   it.each([
-    ["retryable", "Retry saved message", "retry"],
-    ["unknown", "Check for reply", "retry"],
-    ["failed", "Continue conversation", "continue"],
-    ["closed", "Start a new conversation", "new_session"],
+    ["retryable", "Try again", "retry"],
+    ["unknown", "Check for a reply", "retry"],
+    ["failed", "Keep going", "continue"],
+    ["closed", "Start a new chat", "new_session"],
   ] as [DeliveryState, string, string][])("offers the %s action", async (state, buttonLabel, action) => {
     let settle: (accepted: boolean) => void = () => undefined;
     const recover = jest.fn(() => new Promise<boolean>(resolve => { settle = resolve; }));
@@ -443,6 +448,31 @@ describe("Chat recovery row", () => {
     expect(button).toBeDisabled();
     await act(async () => { settle(true); });
     expect(button).not.toBeDisabled();
+  });
+
+  it("words a policy refusal by its code, without the code, and keeps the failed action", () => {
+    const state: ChatConversationState = {
+      status: "error", recoveryOffered: true,
+      delivery: { id: "d1", messageId: "u1", state: "failed", code: "DEVELOPER_POLICY_BLOCKED" },
+    };
+    render(<Chat chat={makeChat({ state, recover: jest.fn() })} />);
+    const row = screen.getByTestId("chat-recovery");
+    expect(row).toHaveTextContent("I can't help with that message. Try asking another way.");
+    expect(row).not.toHaveTextContent("DEVELOPER_POLICY_BLOCKED");
+    expect(row.querySelector(".chat-recovery-code")).toBeNull();
+    expect(screen.getByTestId("chat-recovery-action")).toHaveTextContent("Keep going");
+  });
+
+  it("words a misuse pause by its code, shows the code, and keeps the retry action", () => {
+    const state: ChatConversationState = {
+      status: "error", recoveryOffered: true,
+      delivery: { id: "d1", messageId: "u1", state: "retryable", code: "DEVELOPER_MISUSE_REVIEW_REQUIRED" },
+    };
+    render(<Chat chat={makeChat({ state, recover: jest.fn() })} />);
+    const row = screen.getByTestId("chat-recovery");
+    expect(row).toHaveTextContent("The tutor is paused for now. Tell your teacher.");
+    expect(row.querySelector(".chat-recovery-code")).toHaveTextContent("(Code: DEVELOPER_MISUSE_REVIEW_REQUIRED)");
+    expect(screen.getByTestId("chat-recovery-action")).toHaveTextContent("Try again");
   });
 
   it("offers no button when the transport cannot recover", () => {
@@ -470,7 +500,7 @@ describe("Chat recovery row", () => {
 
   it("offers no button for a blocked delivery", () => {
     render(<Chat chat={makeChat({ state: offered("blocked"), recover: jest.fn() })} />);
-    expect(screen.getByTestId("chat-recovery")).toHaveTextContent("Support required");
+    expect(screen.getByTestId("chat-recovery")).toHaveTextContent("Tell your teacher.");
     expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
   });
 

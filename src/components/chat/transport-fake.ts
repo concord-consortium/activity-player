@@ -11,6 +11,12 @@ const kFakeCodes: Record<DeliveryState, string> = {
   blocked: "FAKE_IDEMPOTENCY_CONFLICT", closed: "FAKE_SESSION_ENDED",
 };
 
+// ForeverLearning's own codes for the outcomes whose line follows the code rather than the state.
+const kCodeCommands: Record<string, { state: DeliveryState; code: string }> = {
+  "/policy": { state: "failed", code: "DEVELOPER_POLICY_BLOCKED" },
+  "/paused": { state: "retryable", code: "DEVELOPER_MISUSE_COOLDOWN" },
+};
+
 export class FakeAssistantTransport implements ChatTransport {
   private turns: ChatTurn[] = [];
   private state: ChatConversationState = kIdleState;
@@ -45,14 +51,16 @@ export class FakeAssistantTransport implements ChatTransport {
 
   private reply(text: string, userId: string) {
     const command = text.trim().toLowerCase();
-    const failure = (["retryable", "unknown", "failed", "blocked", "closed"] as DeliveryState[])
+    const state = (["retryable", "unknown", "failed", "blocked", "closed"] as DeliveryState[])
       .find(s => command === `/${s}`);
+    const failure = Object.prototype.hasOwnProperty.call(kCodeCommands, command)
+      ? kCodeCommands[command] : state && { state, code: kFakeCodes[state] };
     if (failure) {
-      this.push({ sender: "system", text: noticeText(failure, undefined) });
+      this.push({ sender: "system", text: noticeText(failure.state, undefined) });
       const delivery: ChatDelivery = {
-        id: `fake-delivery-${this.seq++}`, messageId: userId, state: failure, code: kFakeCodes[failure],
+        id: `fake-delivery-${this.seq++}`, messageId: userId, state: failure.state, code: failure.code,
       };
-      this.setState({ status: failure === "closed" ? "idle" : "error", delivery, recoveryOffered: true });
+      this.setState({ status: failure.state === "closed" ? "idle" : "error", delivery, recoveryOffered: true });
     } else if (command === "/error") {
       this.setState({ status: "error", errorCode: "FAKE_ERROR", recoveryOffered: false });
     } else {

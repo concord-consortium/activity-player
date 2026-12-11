@@ -128,17 +128,24 @@ context("Chat tutor sidebar gate", () => {
 
     it("offers to continue after a failed message, then returns focus to the composer", () => {
       chat.getInput().type("/failed{enter}");
-      chat.getRecoveryAction().should("have.text", "Continue conversation");
+      chat.getRecoveryAction().should("have.text", "Keep going");
       chat.getInput().should("have.attr", "aria-disabled", "true");
       chat.getRecoveryAction().click();
       chat.getRecovery().should("not.exist");
       chat.getInput().should("not.have.attr", "aria-disabled", "true").and("have.focus");
     });
 
-    it("says support is required for a blocked message, with no action", () => {
+    it("tells the student to tell their teacher for a blocked message, with no action", () => {
       chat.getInput().type("/blocked{enter}");
-      chat.getRecovery().should("contain", "Support required");
+      chat.getRecovery().should("contain", "Tell your teacher.");
       chat.getRecoveryAction().should("not.exist");
+    });
+
+    it("words a policy refusal by its code, without showing the code", () => {
+      chat.getInput().type("/policy{enter}");
+      chat.getRecovery().should("contain", "I can't help with that message. Try asking another way.")
+        .and("not.contain", "DEVELOPER_POLICY_BLOCKED");
+      chat.getRecoveryAction().should("have.text", "Keep going");
     });
   });
 });

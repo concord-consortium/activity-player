@@ -156,22 +156,24 @@ The backend writes no student-facing text on any doc except `assistant.userText`
 
 | `delivery.state` | Meaning | AP offers | `action` | Backend on a valid control |
 |---|---|---|---|---|
-| `retryable` | the provider refused the request before accepting it, so sending it again can work | "Retry saved message" | `retry` | send the saved message again under a new idempotency key (`learn-guide-recovery.md`: a request refused at the door was never accepted) |
-| `unknown` | outcome not confirmed (in flight, stream lost, unclassified failure) | "Check for reply" | `retry` | resend the same reserved request (the provider replays or reports it); never a new identity |
-| `failed` | the provider confirmed the turn failed | "Continue conversation" | `continue` | consume the failed turn, advance the cursor, mark the notice `continued`, drain queued work |
-| `blocked` | conflicting identity, damaged reservation, or a refusal that resending can't fix | "support required" message, no button | none | nothing; support resolves it |
-| `closed` | the provider ended the session | "Start a new conversation" | `new_session` | clear the provider session, write a `new_session` notice, resume queued work under a new session. The ForeverLearning session is per class, so when it closes every conversation in that class gets `closed` ("Start a new conversation") when next used by a typed turn, not only the one that hit it; a quiet turn (REPORT-216) instead moves the conversation to the class's open session with no notice |
+| `retryable` | the provider refused the request before accepting it, so sending it again can work | "Try again" | `retry` | send the saved message again under a new idempotency key (`learn-guide-recovery.md`: a request refused at the door was never accepted) |
+| `unknown` | outcome not confirmed (in flight, stream lost, unclassified failure) | "Check for a reply" | `retry` | resend the same reserved request (the provider replays or reports it); never a new identity |
+| `failed` | the provider confirmed the turn failed | "Keep going" | `continue` | consume the failed turn, advance the cursor, mark the notice `continued`, drain queued work |
+| `blocked` | conflicting identity, damaged reservation, or a refusal that resending can't fix | "tell your teacher" message, no button | none | nothing; support resolves it |
+| `closed` | the provider ended the session | "Start a new chat" | `new_session` | clear the provider session, write a `new_session` notice, resume queued work under a new session. The ForeverLearning session is per class, so when it closes every conversation in that class gets `closed` ("Start a new chat") when next used by a typed turn, not only the one that hit it; a quiet turn (REPORT-216) instead moves the conversation to the class's open session with no notice |
 
 - The backend sets `delivery.state` from ForeverLearning's error `code`, not from the HTTP status (`learn-guide-errors.md`):
 
 | ForeverLearning `code` | `delivery.state` |
 |---|---|
-| `DEVELOPER_POLICY_BLOCKED` (403) | `failed`: a refused message the student continues past |
+| `DEVELOPER_POLICY_BLOCKED` (403) | `failed`: a refused message the student continues past; it is never resent |
 | `DEVELOPER_INVALID_REQUEST` (400) | `failed`: resending the same body can never succeed, so the student continues past it (decided 2026-12-04) |
 | `DEVELOPER_OPERATION_REFUSED` (403) | never resent. ForeverLearning returns it alike for a closed session and for an unknown session or request id, so the backend checks the session (`GET /v1/session/status`, REPORT-214): `closed` when the session is closed; `blocked` when it is still active or the check fails |
 | `DEVELOPER_WORKLOAD_REVIEW_REQUIRED` (403), `REQUEST_FAILED` (409), other refusals before acceptance | `retryable` |
+| `DEVELOPER_MISUSE_COOLDOWN` (429), `DEVELOPER_MISUSE_REVIEW_REQUIRED` (403) | `retryable`: ForeverLearning has paused the student; the conversation is not locked, and a retry works once the pause ends |
+| `DEVELOPER_WORKSPACE_NOT_READY` (503), 402 (balance or key budget used up) | `retryable`: nothing was accepted, so a retry works once the workspace is fixed |
 | `REQUEST_IN_PROGRESS` (409), `DEVELOPER_UNAVAILABLE` (503) | `unknown` |
-| `DEVELOPER_WORKSPACE_NOT_READY` (503), `IDEMPOTENCY_KEY_REUSED` (422), 402 | `blocked` |
+| `IDEMPOTENCY_KEY_REUSED` (422) | `blocked` |
 | any other code, or none | `unknown` |
 
 - A control is valid only if its owner fields match the parent's, its `recoveryId` equals the current `delivery.id` and its `action` is the one offered for the current state; otherwise the backend marks it `stale_or_invalid` and changes no `delivery`, cursor or provider state, then drains as usual.
@@ -181,7 +183,12 @@ The backend writes no student-facing text on any doc except `assistant.userText`
 
 ### C6. Error and delivery codes
 
-Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim and never branches on its value (recovery follows `delivery.state`, not `code`), so the backend may add codes without an AP release.
+Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim, small, beside the line for its state. Recovery follows `delivery.state`, never `code`, so the backend may add codes without an AP release. Only the wording follows a few codes:
+
+| `delivery.code` | Line AP shows | Code shown |
+|---|---|---|
+| `DEVELOPER_POLICY_BLOCKED` | "I can't help with that message. Try asking another way." | no |
+| `DEVELOPER_MISUSE_COOLDOWN`, `DEVELOPER_MISUSE_REVIEW_REQUIRED` | "The tutor is paused for now. Tell your teacher." | yes |
 
 | Code | Where | Meaning |
 |---|---|---|
@@ -198,7 +205,7 @@ Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim 
 | `INTERNAL_ERROR` | `errorCode` | anything else, including the drain's turn limit |
 | `CLIENT_TIMEOUT` | AP only, never stored | no reply within AP's 75-second reply timeout |
 | `CLIENT_READ_FAILED` | AP only, never stored | AP could not read the conversation |
-| `FAKE_ERROR`, other `FAKE_` codes | fake assistant only | the fake's `/error` command, and the fake's `failed`, `blocked` and `closed` delivery codes (its other states use `HTTP_429` and `DELIVERY_UNCONFIRMED`) |
+| `FAKE_ERROR`, other `FAKE_` codes | fake assistant only | the fake's `/error` command, and the fake's `failed`, `blocked` and `closed` delivery codes (its other states use `HTTP_429` and `DELIVERY_UNCONFIRMED`, and its `/policy` and `/paused` commands use `DEVELOPER_POLICY_BLOCKED` and `DEVELOPER_MISUSE_COOLDOWN`) |
 
 ### C7. Highlights
 
@@ -254,7 +261,7 @@ The code is in `src/components/chat/`. These are the rules it follows that the c
   - A rejected `reserved` write, a refusal, `historyOnly`, and any final receipt but `rendered` make the reply a quiet turn: it stays in the history, but never scrolls the panel and is never announced. A silent reply (`userText: null`) is never reserved.
   - A receipt about another tab's page visit waits for that tab. Each tab holds a Web Lock named for its current page visit, which the browser releases when the tab closes, crashes or reloads (`visit-locks.ts`). A tab that would write `stale` or `unknown` for a reply bound to another tab's visit first checks that lock: while another tab holds it, that tab is left to report the reply; once it is released, the decision is made again shortly after (`kVisitEndSettleMs`), after that tab's own receipt has had time to land. So a second tab open on the same offering never hides a reply from the tab the student asked in, and a reply cut off by a reload is reported at once.
   - Known limitation: locks do not span browsers or devices, and a browser without Web Locks reads every other visit as ended, so two devices open on one offering at once can still mark each other's held replies `stale`.
-- **Accessibility:** the live region announces only a reply after the student's last message that answers it, with its highlight labels ("Tutor points to: ..."). The recovery row appears inside an always-mounted status region, never moves focus when it appears, and returns focus to the composer only when it clears after an action the student took and focus went with it. Delivery notices are a past-tense record; the recovery row says what to do, and names the page of the affected message when the current view hides it.
+- **Accessibility:** the live region announces only a reply after the student's last message that answers it, with its highlight labels ("Tutor points to: ..."). The recovery row appears inside an always-mounted status region, never moves focus when it appears, and returns focus to the composer only when it clears after an action the student took and focus went with it. Tutor notices are a past-tense record; the recovery row says what to do, and names the page of the affected message when the current view hides it.
 - **The fake** (`?chatDebug=fake`): no backend, per page, with no lookup. Its send and recover calls resolve before the reply or outcome arrives, as a real backend's do, so a caller that learns a turn when the send resolves never misses its reply.
 
 - **Release order:** the learner path works only once report-service's rules, indexes and functions for it are deployed to the matching Firebase project, so an AP release that uses it follows that deploy. From that release every eligible portal learner moves to the offering conversation, matched or not, and their earlier per-page conversations are no longer shown; the tutor stays OpenAI until an assistant entry matches their activity.

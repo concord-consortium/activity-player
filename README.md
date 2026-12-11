@@ -331,6 +331,8 @@ The documents the chat exchanges with report-service are described in [docs/chat
   * `/highlight`: a reply that points to two labels.
   * `/error`: a tutor error with an error code.
   * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action (none for `/blocked`).
+  * `/policy`: a message the tutor refuses to help with (`DEVELOPER_POLICY_BLOCKED`, failed, with no code shown).
+  * `/paused`: a student the tutor has paused for now (`DEVELOPER_MISUSE_COOLDOWN`, retryable).
 
 #### Internal parameters (used in Cypress tests)
 * __cypressLoggedIn:  triggers logged in code path for Cypress tests

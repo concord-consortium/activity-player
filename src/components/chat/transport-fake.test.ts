@@ -68,6 +68,17 @@ describe("FakeAssistantTransport", () => {
     expect(state).toMatchObject({ status, recoveryOffered: true, delivery: { state: deliveryState, code, messageId: turns[0].id } });
   });
 
+  it.each([
+    ["/policy", "failed", "DEVELOPER_POLICY_BLOCKED", "continue"],
+    ["/paused", "retryable", "DEVELOPER_MISUSE_COOLDOWN", "retry"],
+  ] as const)("offers %s with ForeverLearning's code and its state's action", async (command, deliveryState, code, action) => {
+    await send(command);
+    expect(turns[1]).toMatchObject({ sender: "system", text: noticeText(deliveryState, undefined) });
+    expect(state).toMatchObject({ status: "error", recoveryOffered: true, delivery: { state: deliveryState, code } });
+    await recover(action);
+    expect(state.recoveryOffered).toBe(false);
+  });
+
   it("refuses a send while recovery is offered", async () => {
     await send("/failed");
     await expect(transport.sendUserMessage("again")).rejects.toThrow();

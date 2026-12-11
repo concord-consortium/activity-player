@@ -643,7 +643,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     });
     this.reviveParent();
     // Messages sent after the failed turn queue behind it in the backend, so the newest one's wait
-    // starts afresh here, and a "Check for reply" in progress shows the typing indicator rather than
+    // starts afresh here, and a "Check for a reply" in progress shows the typing indicator rather than
     // the old error.
     this.pendingUserId = undefined;
     this.updateReplyTimeout(this.awaitingReply ? this.lastUserId : undefined);

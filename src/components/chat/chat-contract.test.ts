@@ -1,15 +1,15 @@
 import {
   DeliveryState, deliveryMessage, kChatDefaultView, noticeText, readChatDelivery, readChatView, readErrorCode,
-  readHighlights, recoveryAction, recoveryButtonLabel, unavailableMessage
+  readHighlights, recoveryAction, recoveryButtonLabel, showsDeliveryCode
 } from "./chat-contract";
 
 describe("chat contract", () => {
   it("maps every delivery state to its action and button, and blocked to neither", () => {
     const cases: [DeliveryState, string | undefined, string | undefined][] = [
-      ["retryable", "retry", "Retry saved message"],
-      ["unknown", "retry", "Check for reply"],
-      ["failed", "continue", "Continue conversation"],
-      ["closed", "new_session", "Start a new conversation"],
+      ["retryable", "retry", "Try again"],
+      ["unknown", "retry", "Check for a reply"],
+      ["failed", "continue", "Keep going"],
+      ["closed", "new_session", "Start a new chat"],
       ["blocked", undefined, undefined],
     ];
     expect(cases).toHaveLength(5);
@@ -100,18 +100,35 @@ describe("chat contract", () => {
 
   it("words each delivery state for the student", () => {
     const cases: [DeliveryState, string][] = [
-      ["failed", "The tutor could not complete this message. It is saved here. Continue when you are ready to move on."],
-      ["retryable", "The tutor is temporarily unavailable. Retry this saved message to continue."],
-      ["unknown", "We could not confirm a reply. Check for the reply before sending another message."],
-      ["blocked", "Support required: this message needs help before the conversation can continue. Your messages are saved."],
-      ["closed", "This conversation is closed. Start a new conversation to continue."],
+      ["failed", "The tutor couldn't answer that message. You can keep going."],
+      ["retryable", "The tutor is busy right now. Your message is saved."],
+      ["unknown", "We're not sure the tutor got your message. Check before you send another one."],
+      ["blocked", "Something went wrong with the tutor. Tell your teacher. Your messages are saved."],
+      ["closed", "This chat has ended."],
     ];
     expect(cases).toHaveLength(5);
-    cases.forEach(([state, text]) => expect(deliveryMessage(state)).toBe(text));
+    cases.forEach(([state, text]) => {
+      expect(deliveryMessage(state)).toBe(text);
+      expect(deliveryMessage(state, "HTTP_429")).toBe(text);
+    });
   });
 
-  it("appends the error code to the unavailable message when there is one", () => {
-    expect(unavailableMessage()).toBe("The tutor is currently unavailable. Please try again.");
-    expect(unavailableMessage("X")).toBe("The tutor is currently unavailable. Please try again. (Error code: X)");
+  it.each([
+    ["DEVELOPER_POLICY_BLOCKED", "failed", "I can't help with that message. Try asking another way."],
+    ["DEVELOPER_MISUSE_COOLDOWN", "retryable", "The tutor is paused for now. Tell your teacher."],
+    ["DEVELOPER_MISUSE_REVIEW_REQUIRED", "retryable", "The tutor is paused for now. Tell your teacher."],
+  ] as [string, DeliveryState, string][])("words %s by its code rather than its state", (code, state, text) => {
+    expect(deliveryMessage(state, code)).toBe(text);
+    expect(deliveryMessage(state, code)).not.toBe(deliveryMessage(state));
+  });
+
+  it("does not take a code's line from the object prototype", () => {
+    expect(deliveryMessage("failed", "toString")).toBe(deliveryMessage("failed"));
+  });
+
+  it("hides only the policy refusal's code", () => {
+    expect(showsDeliveryCode("DEVELOPER_POLICY_BLOCKED")).toBe(false);
+    expect(showsDeliveryCode("DEVELOPER_MISUSE_COOLDOWN")).toBe(true);
+    expect(showsDeliveryCode("HTTP_429")).toBe(true);
   });
 });

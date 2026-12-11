@@ -7,12 +7,14 @@
 // (DebugTransport here; FirestoreTransport).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn, kIdleState } from "./transport";
-import { RecoveryAction, unavailableMessage } from "./chat-contract";
+import { kTutorUnavailable, RecoveryAction } from "./chat-contract";
 
 export interface UseChatResult {
   turns: ChatTurn[];
   status: ChatStatus;
   error: string | null;
+  // The code behind `error`, shown small beside it; absent for a send or recovery failure.
+  errorCode?: string;
   pending: boolean;
   sendMessage: (text: string) => Promise<void>;
   header: string;
@@ -48,9 +50,9 @@ export function useChat({ transport, header }: UseChatOptions): UseChatResult {
   // An authoritative `status:"error"` shows as the unavailable message (rather than an infinite
   // spinner) unless the recovery row is explaining it. Derived, so it clears when the status does,
   // while a send failure is separate state that survives a status change.
-  const statusError = conversationState.status === "error" && !conversationState.recoveryOffered
-    ? unavailableMessage(conversationState.errorCode) : null;
-  const error = sendError ?? statusError;
+  const statusError = conversationState.status === "error" && !conversationState.recoveryOffered;
+  const error = sendError ?? (statusError ? kTutorUnavailable : null);
+  const errorCode = !sendError && statusError ? conversationState.errorCode : undefined;
 
   // Typing indicator follows the (effective) status. The live transport folds its optimistic
   // "a just-sent user message awaits a reply" check into the status it emits — computed from the raw
@@ -85,7 +87,7 @@ export function useChat({ transport, header }: UseChatOptions): UseChatResult {
   }, [transport]);
 
   return {
-    turns, status: conversationState.status, error, pending, sendMessage, header, state: conversationState,
+    turns, status: conversationState.status, error, ...(errorCode ? { errorCode } : {}), pending, sendMessage, header, state: conversationState,
     ...(transport.recover ? { recover } : {}),
   };
 }
