@@ -41,6 +41,8 @@ export interface ChatLocation {
 
 export type ChatDividerLabel = (at: ChatLocation, withActivity: boolean) => string;
 
+export const kUnlistedPageLabel = "Earlier page";
+
 const kEmptyText: Record<ChatView, string> = {
   page: "Ask the tutor about this page.",
   activity: "Ask the tutor about this activity.",
@@ -276,7 +278,8 @@ export const Chat: React.FC<IProps> = (props) => {
     const source = allTurns.find(t => t.id === messageId);
     if (source?.pageId == null) return undefined;
     const withActivity = source.activityId !== current?.activityId;
-    return dividerLabel({ activityId: source.activityId, pageId: source.pageId }, withActivity);
+    const place = dividerLabel({ activityId: source.activityId, pageId: source.pageId }, withActivity);
+    return place === kUnlistedPageLabel ? "an earlier page" : place;
   }, [state.delivery?.messageId, dividerLabel, turns, allTurns, current?.activityId]);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);

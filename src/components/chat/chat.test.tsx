@@ -1,6 +1,6 @@
 import React from "react";
 import { act, configure, fireEvent, render, screen } from "@testing-library/react";
-import { Chat, ChatLocation, buildChatTranscript, textBoldSegments } from "./chat";
+import { Chat, ChatLocation, buildChatTranscript, kUnlistedPageLabel, textBoldSegments } from "./chat";
 import { UseChatResult } from "./use-chat";
 import { ChatConversationState, ChatTurn } from "./transport";
 import { ChatDelivery, DeliveryState, kTutorUnavailable } from "./chat-contract";
@@ -496,6 +496,16 @@ describe("Chat recovery row", () => {
     rerender(<Chat chat={makeChat({ turns, state })} view="activity" current={{ activityId: kA, pageId: 2 }}
       dividerLabel={label} />);
     expect(screen.queryByTestId("chat-recovery-place")).not.toBeInTheDocument();
+  });
+
+  it("names a page the outline doesn't list as an earlier page", () => {
+    const turns: ChatTurn[] = [
+      { id: "u1", sender: "user", text: "one", activityId: kA, pageId: 1 },
+      { id: "u2", sender: "user", text: "two", activityId: kA, pageId: 2 },
+    ];
+    render(<Chat chat={makeChat({ turns, state: offered("blocked") })} view="page"
+      current={{ activityId: kA, pageId: 2 }} dividerLabel={() => kUnlistedPageLabel} />);
+    expect(screen.getByTestId("chat-recovery-place")).toHaveTextContent(/^Your message is on an earlier page\.$/);
   });
 
   it("offers no button for a blocked delivery", () => {

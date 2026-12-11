@@ -20,7 +20,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Page } from "../../types";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatDebugMode, resolveChatDebugMode } from "../../utilities/chat-flag";
-import { Chat, ChatDividerLabel } from "./chat";
+import { Chat, ChatDividerLabel, kUnlistedPageLabel } from "./chat";
 import { useChat } from "./use-chat";
 import { ChatTransport, DebugTransport } from "./transport";
 import { FakeAssistantTransport } from "./transport-fake";
@@ -65,7 +65,7 @@ export const outlineDividerLabel = (outline: ChatOutlineActivity[]): ChatDivider
   const activityIndex = outline.findIndex(a => a.id != null && a.id === at.activityId);
   const activity = activityIndex >= 0 ? outline[activityIndex] : undefined;
   const pageIndex = activity ? activity.pages.findIndex(p => p.id === at.pageId) : -1;
-  if (!activity || pageIndex < 0) return "Earlier page";
+  if (!activity || pageIndex < 0) return kUnlistedPageLabel;
   const pageName = activity.pages[pageIndex].name?.trim();
   const pageLabel = `${pageIndex + 1}${pageName ? `: ${pageName}` : ""}`;
   return withActivity ? `Activity ${activityIndex + 1}: ${activity.name}, page ${pageLabel}` : `Page ${pageLabel}`;
