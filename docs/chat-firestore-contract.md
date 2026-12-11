@@ -200,7 +200,7 @@ Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim,
 | `PAGE_NOT_FOUND` | `errorCode` | the message's `pageId` matches no visible page (`findPage`) |
 | `PROVIDER_UNAVAILABLE` | `errorCode` | the matched assistant entry names a provider this deploy lacks; AP shows the generic error with the code |
 | `PAGE_NOT_ENABLED` | `errorCode` | a `user` doc's `pageId` is not in the assistant's `pageIds` (C9) |
-| `PROVIDER_ERROR` | `errorCode` | the provider call failed outside the delivery states (both providers) |
+| `PROVIDER_ERROR` | `errorCode` | the provider call failed outside the delivery states (both providers), before the turn could have reached the provider. Once a ForeverLearning turn may have been accepted, a failure is `delivery.state: "unknown"` instead, so the same request is checked rather than a new one sent |
 | `SESSION_BUSY` | `errorCode` | the class's ForeverLearning session was busy with another turn too long, so nothing was sent (REPORT-214) |
 | `INTERNAL_ERROR` | `errorCode` | anything else, including the drain's turn limit |
 | `CLIENT_TIMEOUT` | AP only, never stored | no reply within AP's 75-second reply timeout |
