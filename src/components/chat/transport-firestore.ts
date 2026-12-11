@@ -377,14 +377,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       return "quiet";
     }
     if (!receipts?.reserved) {
-      if (!visit) {
-        toWrite.push([reply, "unknown"]);
-        return "quiet";
-      }
-      if (visit.pageVisitId !== live.pageVisitId) {
-        toWrite.push([reply, "stale", visit.pageVisitId]);
-        return "quiet";
-      }
+      // ForeverLearning refuses a final receipt for a reply nobody reserved, so one that can no longer be
+      // reserved on its own visit just stays quiet.
+      if (!visit || visit.pageVisitId !== live.pageVisitId) return "quiet";
       if (live.panelOpen) toWrite.push([reply, "reserved"]);
       return "held";
     }
@@ -403,9 +398,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     return { pageVisitId, ...placeFields(source) };
   }
 
+  // A receipt is bound to the page visit of the turn the reply answers, so a reply with none gets none.
   private writeReceipt(reply: MessageDoc, status: ReceiptStatus, byId: Map<string, any>) {
     const key = receiptKey(reply.id, status);
-    if (this.receiptsWritten.has(key)) return;
+    const visit = this.replyVisit(reply.data, byId);
+    if (this.receiptsWritten.has(key) || !visit) return;
     this.receiptsWritten.add(key);
     if (status === "reserved") {
       this.reservedHere.add(reply.id);
@@ -414,8 +411,6 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       this.clearReserveTimer(reply.id);
     }
     const live = this.opts.getLive();
-    const visit = this.replyVisit(reply.data, byId)
-      ?? { pageVisitId: live.pageVisitId, activityId: this.opts.activityId, pageId: live.pageId };
     const receipt = {
       kind: "receipt",
       createdAt: chatServerTimestamp(),

@@ -836,12 +836,25 @@ describe("FirestoreTransport", () => {
       expect(statuses()).toEqual(["reserved"]);
     });
 
-    it("writes stale for a reply to an earlier page visit and shows it quietly", async () => {
+    it("writes no receipt for an unreserved reply to an earlier page visit, and shows it quietly", async () => {
       open();
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("writes stale, bound to the turn's own visit, for a reply reserved on an earlier visit", async () => {
+      open();
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved")]);
       await settle();
       expect(statuses()).toEqual(["stale"]);
       expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
@@ -1118,7 +1131,7 @@ describe("FirestoreTransport", () => {
         live = { ...live, pageVisitId: "visit-2" };
         const transport = makeLearnerTransport();
         subscribe(transport);
-        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
         await settle();
         expect(receipts()).toHaveLength(0);
         expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
@@ -1281,7 +1294,7 @@ describe("FirestoreTransport", () => {
         live = { ...live, pageVisitId: "visit-2" };
         const transport = makeLearnerTransport();
         subscribe(transport);
-        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
         await settle();
         expect(locks.isWaiting("ap-chat-visit-visit-1")).toBe(true);
         transport.dispose();
@@ -1301,11 +1314,11 @@ describe("FirestoreTransport", () => {
         live = { ...live, pageVisitId: "visit-2" };
         const transport = makeLearnerTransport();
         subscribe(transport);
-        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
         await settle();
         transport.dispose();
         subscribe(transport);
-        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
         await settle();
         expect(receipts()).toHaveLength(0);
         releaseOther();
@@ -1323,7 +1336,7 @@ describe("FirestoreTransport", () => {
         subscribe(transport);
         emitMessages([user]);
         live = { ...live, pageVisitId: "visit-2" };
-        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
         await settle();
         expect(statuses()).toEqual(["stale"]);
         transport.dispose();
@@ -1342,15 +1355,28 @@ describe("FirestoreTransport", () => {
       expect(receipts()).toHaveLength(0);
     });
 
-    it("writes unknown for a reply whose source carries no page visit", () => {
+    it("writes no receipt for a reply whose source carries no page visit, and shows it quietly", () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }, reply()]);
-      expect(statuses()).toEqual(["unknown"]);
-      expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 9, pageId: 2000 });
+      expect(receipts()).toHaveLength(0);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       transport.dispose();
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("never binds a receipt to the current visit when the turn's own is missing", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([
+        { id: "u1", data: { kind: "user", text: "hi" } }, reply(), receipt("r1", "reserved", { mayPresent: true }),
+      ]);
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
     });
 
     it("writes a receipt once across snapshots that arrive before it lands", () => {
