@@ -836,55 +836,94 @@ describe("FirestoreTransport", () => {
       expect(statuses()).toEqual(["reserved"]);
     });
 
-    it("writes no receipt for an unreserved reply to an earlier page visit, and shows it quietly", async () => {
-      open();
+    it("reserves a reply that arrives after its visit ended on that visit, then writes stale once granted", async () => {
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
       await settle();
-      expect(receipts()).toHaveLength(0);
+      expect(statuses()).toEqual(["reserved"]);
+      expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      expect(receipts()[1]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       transport.dispose();
-      expect(receipts()).toHaveLength(0);
     });
 
-    it("writes stale, bound to the turn's own visit, for a reply reserved on an earlier visit", async () => {
+    it("writes nothing more for a late reservation that is refused", async () => {
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      await settle();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: false })]);
+      await settle();
+      expect(statuses()).toEqual(["reserved"]);
+      transport.dispose();
+      expect(statuses()).toEqual(["reserved"]);
+    });
+
+    it("writes stale, bound to the turn's own visit, once a reservation on an earlier visit is granted", async () => {
       open();
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply(), receipt("r1", "reserved")]);
       await settle();
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
       expect(statuses()).toEqual(["stale"]);
       expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
-      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       transport.dispose();
     });
 
-    it("writes stale when the page visit changes after reserving", () => {
+    it("writes stale only once granted when the page visit changes after reserving", () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
       live = { ...live, pageVisitId: "visit-2" };
       transport.presentationChanged();
-      expect(statuses()).toEqual(["reserved", "stale"]);
+      expect(statuses()).toEqual(["reserved"]);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "stale"]);
       transport.dispose();
       expect(statuses()).toEqual(["reserved", "stale"]);
     });
 
-    it("writes unavailable when the panel closes after reserving", () => {
+    it("writes unavailable only once granted when the panel closes after reserving", () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
       live = { ...live, panelOpen: false };
       transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
       expect(statuses()).toEqual(["reserved", "unavailable"]);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
+    it("shows a reply whose panel reopens before the reservation is answered", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      live = { ...live, panelOpen: false };
+      transport.presentationChanged();
+      open();
+      transport.presentationChanged();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+      expect(lastTurns()[1].quiet).toBeUndefined();
       transport.dispose();
     });
 
@@ -900,7 +939,7 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
-    it("gives up a reservation with no grant after the reply timeout", () => {
+    it("gives up a reservation with no answer after the reply timeout, and writes unavailable once granted", () => {
       jest.useFakeTimers();
       open();
       const transport = makeLearnerTransport();
@@ -909,11 +948,13 @@ describe("FirestoreTransport", () => {
       jest.advanceTimersByTime(kReplyTimeoutMs - 1);
       expect(lastStatus()).toBe("generating");
       jest.advanceTimersByTime(1);
-      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(statuses()).toEqual(["reserved"]);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       expect(lastStatus()).toBe("idle");
-      transport.dispose();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
       expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
       jest.useRealTimers();
     });
 
@@ -983,13 +1024,13 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
-    it("reports stale on unsubscribe for a reservation still waiting", () => {
+    it("writes nothing on unsubscribe for a reservation still waiting for its answer", () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
       transport.dispose();
-      expect(statuses()).toEqual(["reserved", "stale"]);
+      expect(statuses()).toEqual(["reserved"]);
     });
 
     it("writes no receipt when a subscriber disposes the transport while it handles the turns", () => {
@@ -1038,16 +1079,18 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
-    it("writes stale for a reservation found on load still waiting, ending the wait", async () => {
+    it("ends the wait for a reservation found on load still waiting, and writes stale once granted", async () => {
       open();
       live = { ...live, pageVisitId: "visit-2" };
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply(), receipt("r1", "reserved")]);
       await settle();
-      expect(statuses()).toEqual(["stale"]);
+      expect(receipts()).toHaveLength(0);
       expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
       expect(lastStatus()).toBe("idle");
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["stale"]);
       transport.dispose();
       expect(statuses()).toEqual(["stale"]);
     });
@@ -1068,16 +1111,38 @@ describe("FirestoreTransport", () => {
       warn.mockRestore();
     });
 
-    it("writes a reply's final receipt at its fixed id and its reservation at a new one", async () => {
+    it("writes a reply's reservation and its final receipt at their fixed ids", async () => {
       open();
       const transport = makeLearnerTransport();
       subscribe(transport);
       emitMessages([user, reply()]);
-      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
       await flush();
       expect(statuses()).toEqual(["reserved", "rendered"]);
-      expect(messageSetIds).toEqual(["a1-final"]);
+      expect(messageSetIds).toEqual(["a1-reserved", "a1-final"]);
       transport.dispose();
+    });
+
+    it("follows another tab's reservation of a late reply when its own is refused at the same id", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1-reserved");
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      await settle();
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+      await settle();
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      expect(warn).not.toHaveBeenCalled();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["stale"]);
+      transport.dispose();
+      warn.mockRestore();
+      jest.useRealTimers();
     });
 
     it("takes a refused final receipt as already recorded when another tab's final arrives", async () => {
@@ -1140,7 +1205,53 @@ describe("FirestoreTransport", () => {
         expect(receipts()).toHaveLength(0);
         jest.advanceTimersByTime(kVisitEndSettleMs);
         await settle();
+        expect(receipts()).toHaveLength(0);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
         expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("leaves a late reply's reservation to the other tab while it holds the visit", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["reserved"]);
+        expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1" });
+        transport.dispose();
+      });
+
+      it("does not reserve a late reply the other tab reserved as its visit ended", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        const query = locks.query.bind(locks);
+        const answers: Array<(value: { held: { name: string }[] }) => void> = [];
+        locks.query = () => new Promise(resolve => { answers.push(resolve); });
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(answers).toHaveLength(1);
+        emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+        locks.query = query;
+        answers.forEach(answer => answer({ held: [] }));
+        await settle();
+        expect(receipts()).toHaveLength(0);
         transport.dispose();
       });
 
@@ -1178,6 +1289,7 @@ describe("FirestoreTransport", () => {
         expect(receipts()).toHaveLength(0);
         jest.advanceTimersByTime(kVisitEndSettleMs);
         await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
         expect(statuses()).toEqual(["stale"]);
         transport.dispose();
       });
@@ -1203,6 +1315,7 @@ describe("FirestoreTransport", () => {
         locks.query = query;
         jest.advanceTimersByTime(kVisitEndSettleMs);
         await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
         expect(statuses()).toEqual(["stale"]);
         transport.dispose();
       });
@@ -1325,11 +1438,12 @@ describe("FirestoreTransport", () => {
         await settle();
         jest.advanceTimersByTime(kVisitEndSettleMs);
         await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
         expect(statuses()).toEqual(["stale"]);
         transport.dispose();
       });
 
-      it("writes at once for this tab's own earlier visit, though its lock is not yet released", async () => {
+      it("decides at once for this tab's own earlier visit, though its lock is not yet released", async () => {
         const releaseOwn = holdVisitLock("visit-1");
         await settle();
         const transport = makeLearnerTransport();
@@ -1338,6 +1452,7 @@ describe("FirestoreTransport", () => {
         live = { ...live, pageVisitId: "visit-2" };
         emitMessages([user, reply(), receipt("r1", "reserved")]);
         await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
         expect(statuses()).toEqual(["stale"]);
         transport.dispose();
         releaseOwn();

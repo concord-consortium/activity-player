@@ -57,9 +57,10 @@ interface ReplyReceipts {
 }
 
 const receiptKey = (replyId: string, status: ReceiptStatus) => `${replyId}:${status}`;
-// A reply's final receipt is written at one fixed id, so only the first tab to decide records it: the
-// rules refuse any later write to that id as an update. A refusal is reported only when no final receipt
-// for the reply arrives soon after, since then something else refused it.
+// A reply's reservation and its final receipt are each written at one fixed id, so only the first tab
+// to write one records it: the rules refuse any later write to that id as an update. A refusal is
+// reported only when no doc arrives at that id soon after, since then something else refused it.
+const reservedReceiptId = (replyId: string) => `${replyId}-reserved`;
 const finalReceiptId = (replyId: string) => `${replyId}-final`;
 const splitReceiptKey = (key: string) => {
   const at = key.lastIndexOf(":");
@@ -116,7 +117,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private receiptsWritten = new Set<string>();
   // Replies whose `reserved` write was rejected: they can never be granted, so they show quietly.
   private reserveFailed = new Set<string>();
-  // A reservation still waiting for its grant when this fires is given up as `unavailable`.
+  // Replies whose reservation had no answer within the reply timeout: quiet, and `unavailable` once granted.
+  private reserveTimedOut = new Set<string>();
   private reserveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // Page visits this transport has been on: their replies' receipts are written at once.
   private ownVisits = new Set<string>();
@@ -124,6 +126,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private watchedVisits = new Set<string>();
   // Other tabs' visits that just ended, whose own receipts may still be landing.
   private settlingVisits = new Set<string>();
+  // Replies reserved on another visit that ended before the answer, so a grant makes them `stale`.
+  private endedBeforeAnswer = new Set<string>();
   // Replies already shown here as past messages, which a later receipt never turns into new arrivals.
   private quietReplies = new Set<string>();
   private watchAbort = new AbortController();
@@ -357,34 +361,40 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     if (receipts?.mayPresent === false) return "quiet";
     if (this.reserveFailed.has(reply.id)) return "quiet";
     const visit = this.replyVisit(d, byId);
+    // A final receipt waits for the reservation's answer: the backend relays each receipt on its own, so
+    // one written sooner could reach ForeverLearning before the reservation it follows.
+    const granted = receipts?.mayPresent === true;
     if (this.reservedHere.has(reply.id)) {
       if (visit?.pageVisitId !== live.pageVisitId) {
-        toWrite.push([reply, "stale"]);
+        if (granted) toWrite.push([reply, "stale"]);
         return "quiet";
       }
-      if (!live.panelOpen) {
+      const timedOut = this.reserveTimedOut.has(reply.id);
+      if (!granted) return timedOut ? "quiet" : "held";
+      if (!live.panelOpen || timedOut) {
         toWrite.push([reply, "unavailable"]);
         return "quiet";
       }
-      if (receipts?.mayPresent === true) {
-        toWrite.push([reply, "rendered"]);
-        return "shown";
-      }
-      return "held";
+      toWrite.push([reply, "rendered"]);
+      return "shown";
     }
-    if (receipts?.mayPresent === true) {
-      toWrite.push([reply, "unknown", visit?.pageVisitId]);
+    if (granted) {
+      if (this.endedBeforeAnswer.has(reply.id)) toWrite.push([reply, "stale"]);
+      else toWrite.push([reply, "unknown", visit?.pageVisitId]);
       return "quiet";
     }
+    if (!visit) return "quiet";
     if (!receipts?.reserved) {
-      // ForeverLearning refuses a final receipt for a reply nobody reserved, so one that can no longer be
-      // reserved on its own visit just stays quiet.
-      if (!visit || visit.pageVisitId !== live.pageVisitId) return "quiet";
-      if (live.panelOpen) toWrite.push([reply, "reserved"]);
-      return "held";
+      if (visit.pageVisitId === live.pageVisitId) {
+        if (live.panelOpen) toWrite.push([reply, "reserved"]);
+        return "held";
+      }
+      // A reply that arrives after its visit ended is still reserved on that visit, and then is `stale`.
+      toWrite.push([reply, "reserved", visit.pageVisitId]);
+      return "quiet";
     }
-    if (visit?.pageVisitId !== live.pageVisitId) {
-      toWrite.push([reply, "stale", visit?.pageVisitId]);
+    if (visit.pageVisitId !== live.pageVisitId) {
+      toWrite.push([reply, "stale", visit.pageVisitId]);
       return "quiet";
     }
     return "held";
@@ -423,35 +433,33 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       pageId: visit.pageId ?? live.pageId,
       ...this.opts.ownerFields,
     };
-    const write = status === "reserved"
-      ? this.messagesRef().add(receipt)
-      : this.messagesRef().doc(finalReceiptId(reply.id)).set(receipt);
-    write.catch((e: { code?: string, message?: string }) => {
-      if (status !== "reserved" && e?.code === "permission-denied") {
-        this.warnUnlessRecorded(reply.id, status, e.message);
-        return;
-      }
-      console.warn(`[chat] ${status} receipt failed:`, e?.message);
+    const docId = status === "reserved" ? reservedReceiptId(reply.id) : finalReceiptId(reply.id);
+    this.messagesRef().doc(docId).set(receipt).catch((e: { code?: string, message?: string }) => {
+      const taken = e?.code === "permission-denied";
+      if (taken) this.warnUnlessRecorded(docId, status, e.message);
+      else console.warn(`[chat] ${status} receipt failed:`, e?.message);
       if (status !== "reserved") return;
       this.clearReserveTimer(reply.id);
       this.reservedHere.delete(reply.id);
-      this.reserveFailed.add(reply.id);
+      // A taken id off the live visit is another tab's reservation, which this tab then follows.
+      if (!taken || visit.pageVisitId === this.opts.getLive().pageVisitId) this.reserveFailed.add(reply.id);
       if (!this.disposed && this.onTurns) this.update();
     });
   }
 
-  private warnUnlessRecorded(replyId: string, status: ReceiptStatus, message?: string) {
+  private warnUnlessRecorded(docId: string, status: ReceiptStatus, message?: string) {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
-      if (this.docs.some(doc => doc.id === finalReceiptId(replyId))) return;
+      if (this.docs.some(doc => doc.id === docId)) return;
       console.warn(`[chat] ${status} receipt failed:`, message);
     }, kVisitEndSettleMs);
     this.retryTimers.add(timer);
   }
 
-  // Writes a receipt for a reply bound to another page visit at once when the visit was this tab's,
+  // Decides a receipt for a reply bound to another page visit at once when the visit was this tab's,
   // and otherwise only once no tab holds it, so a second tab open on the conversation leaves the reply
-  // to the tab the student asked from.
+  // to the tab the student asked from. `stale` for a reservation still unanswered is only noted here,
+  // and written once the grant arrives.
   private async writeIfVisitEnded(reply: MessageDoc, status: ReceiptStatus, pageVisitId: string) {
     if (this.receiptsWritten.has(receiptKey(reply.id, status)) || this.settlingVisits.has(pageVisitId)) return;
     const signal = this.watchAbort.signal;
@@ -461,8 +469,12 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     }
     if (signal.aborted || this.settlingVisits.has(pageVisitId)) return;
     const found = this.readReceipts(this.docs).get(reply.id);
-    // A grant that arrived meanwhile makes the reply `unknown`, written by the call that grant queued.
-    if (found?.final || (status === "stale" && found?.mayPresent === true)) return;
+    if (found?.final || (status === "reserved" && found?.reserved)) return;
+    if (status === "stale") {
+      // A grant that arrived meanwhile makes the reply `unknown`, written by the call that grant queued.
+      if (found?.mayPresent === undefined) this.endedBeforeAnswer.add(reply.id);
+      return;
+    }
     this.writeReceipt(reply, status, this.docsById());
   }
 
@@ -493,7 +505,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const reply = this.docs.find(doc => doc.id === id);
     const found = this.readReceipts(this.docs).get(id);
     if (!reply || found?.final || found?.mayPresent !== undefined) return;
-    this.writeReceipt(reply, "unavailable", this.docsById());
+    this.reserveTimedOut.add(id);
     if (this.onTurns) this.update();
   }
 
@@ -673,19 +685,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     })();
   }
 
+  // A reservation still waiting for its answer is left to the next tab or load that sees the answer.
   dispose(): void {
-    // Best effort: disposal ends the page visit, so a reservation still waiting on its outcome is
-    // `stale`. A refused one needs no further receipt.
-    if (!this.disposed) {
-      const byId = this.docsById();
-      const receipts = this.readReceipts(this.docs);
-      this.docs.forEach(doc => {
-        const found = receipts.get(doc.id);
-        if (this.reservedHere.has(doc.id) && !found?.final && found?.mayPresent !== false) {
-          this.writeReceipt(doc, "stale", byId);
-        }
-      });
-    }
     this.disposed = true;
     this.unsubMessages?.();
     this.unsubParent?.();
