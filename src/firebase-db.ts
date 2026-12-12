@@ -10,6 +10,7 @@
 import firebase from "firebase/compat/app";
 import "firebase/compat/auth";
 import "firebase/compat/firestore";
+import "firebase/compat/functions";
 import { anonymousPortalData } from "./portal-api";
 import { IAnonymousPortalData, IPortalData, isPortalData } from "./portal-types";
 import { getLegacyLinkedRefMap, LegacyLinkedRefMap, refIdToAnswersQuestionId } from "./utilities/embeddable-utils";
@@ -21,6 +22,7 @@ import { queryValueBoolean } from "./utilities/url-query";
 import { RequestTracker } from "./utilities/request-tracker";
 import { ILaraData } from "./components/lara-data-context";
 import { getReportUrl } from "./utilities/report-utils";
+import type { ChatPath } from "./components/chat/chat-contract";
 
 export type FirebaseAppName = "report-service-dev" | "report-service-pro";
 
@@ -35,19 +37,25 @@ const interactiveStateHistoryPath = (historyId?: string) =>
 const interactiveStateHistoryStatePath = (historyId?: string) =>
   `sources/${portalData?.database.sourceKey}/interactive_state_history_states${historyId ? "/" + historyId : ""}`;
 
-// Chat: per-page conversation paths (mirrors the `answersPath` style). `{source}` is the
-// same `database.sourceKey`; `{key}` = learnerKey ?? runKey; `{activityId}` + `{pageId}` scope the
-// conversation to one page (page ids collide across a sequence, so the activity id is required).
-const chatPageBasePath = (key: string, activityId: string | number, pageId: string | number) =>
-  `sources/${portalData?.database.sourceKey}/chats/${key}/activities/${activityId}/pages/${pageId}`;
-
-export const getChatParentRef = (key: string, activityId: string | number, pageId: string | number) =>
-  getFirestoreDb().doc(chatPageBasePath(key, activityId, pageId));
-
-export const getChatMessagesRef = (key: string, activityId: string | number, pageId: string | number) =>
-  getFirestoreDb().collection(`${chatPageBasePath(key, activityId, pageId)}/messages`);
+export const chatParentPath = (path: ChatPath) => {
+  if (path.kind === "anonymous") {
+    return `sources/${path.source}/chats/${path.key}/activities/${path.activityId}/pages/${path.pageId}`;
+  }
+  return `sources/${path.source}/chats/${path.uid}/offerings/${path.offeringId}`;
+};
+export const getChatParentRef = (path: ChatPath) => getFirestoreDb().doc(chatParentPath(path));
+export const getChatMessagesRef = (path: ChatPath) =>
+  getFirestoreDb().collection(`${chatParentPath(path)}/messages`);
 
 export const chatServerTimestamp = () => firebase.firestore.FieldValue.serverTimestamp();
+
+// The rules compare the learner path's uid with request.auth.uid, so read it from the signed-in user.
+export const getFirebaseUid = (): string | undefined => app?.auth().currentUser?.uid ?? undefined;
+
+export const callMatchAssistant = async (resourceUrl: string): Promise<unknown> => {
+  const result = await app.functions().httpsCallable("matchAssistant")({ resourceUrl });
+  return result.data;
+};
 
 const teacherFeedbackPath = (level: "activity" | "question") => {
   if (!isPortalData(portalData)) {
@@ -150,6 +158,8 @@ export async function initializeDB({ name, preview }: { name: FirebaseAppName, p
   if (queryValueBoolean("emulator")) {
     console.warn("[FirebaseDB] Using Firebase Firestore emulator at localhost:9090");
     app.firestore().useEmulator("localhost", 9090);
+    console.warn("[FirebaseDB] Using Firebase Functions emulator at localhost:5001");
+    app.functions().useEmulator("localhost", 5001);
   }
 
   // The following flags are useful for tests. It makes it possible to clear the persistence

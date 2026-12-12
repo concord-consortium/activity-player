@@ -34,6 +34,18 @@ class Chat {
   getUserRows() {
     return cy.get("[data-cy=chat-row-user]");
   }
+  getAssistantRows() {
+    return cy.get("[data-cy=chat-row-assistant]");
+  }
+  getHighlights() {
+    return cy.get("[data-cy=chat-highlights]");
+  }
+  getRecovery() {
+    return cy.get("[data-cy=chat-recovery]");
+  }
+  getRecoveryAction() {
+    return cy.get("[data-cy=chat-recovery-action]");
+  }
 }
 
 export default Chat;

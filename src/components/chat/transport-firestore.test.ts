@@ -1,13 +1,21 @@
 import {
-  FirestoreTransport, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs,
+  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs, kVisitEndSettleMs,
 } from "./transport-firestore";
-import { ChatStatus, ChatTurn } from "./transport";
+import { holdVisitLock } from "./visit-locks";
+import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
+import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
+import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
+import { ChatOwnerFields } from "./chat-eligibility";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
-let parentExists = false;
-const parentSet = jest.fn(async (data: any) => { parentSetData = data; parentExists = true; });
-let parentSetData: any;
+// The paths the ref helpers were called with, so a test can assert which conversation is read.
+const refPaths: ChatPath[] = [];
+// The ids of docs written with `doc(id).set`; a second write to one is refused, as the rules refuse
+// every client update to a message.
+const messageSetIds: string[] = [];
+// Returns true for a doc whose `add` should reject, as a rules rejection would.
+let rejectAdd: ((doc: any) => boolean) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
 let messagesErrorCb: ((err: any) => void) | undefined;
 let parentSnapshotCb: ((doc: any) => void) | undefined;
@@ -30,29 +38,61 @@ jest.mock("../../firebase-db", () => {
       return () => { messagesSnapshotCb = undefined; messagesErrorCb = undefined; };
     },
   };
+  // No `set`, `update` or `get`: AP never writes or probes the parent, so a call would throw.
   return {
-    getChatMessagesRef: () => ({ ...query, add: async (doc: any) => { messageAdds.push(doc); } }),
-    getChatParentRef: () => ({
-      onSnapshot: (cb: (doc: any) => void, err: (e: any) => void) => {
-        parentAttachCount++;
-        parentSnapshotCb = cb; parentErrorCb = err;
-        return () => { parentSnapshotCb = undefined; parentErrorCb = undefined; };
-      },
-      get: async () => ({ exists: parentExists }),
-      set: parentSet,
-    }),
+    getChatMessagesRef: (path: ChatPath) => {
+      refPaths.push(path);
+      const denied = () => Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" });
+      return {
+        ...query,
+        add: async (doc: any) => {
+          if (rejectAdd?.(doc)) throw denied();
+          messageAdds.push(doc);
+        },
+        doc: (id: string) => ({
+          set: async (doc: any) => {
+            if (rejectAdd?.(doc) || messageSetIds.includes(id)) throw denied();
+            messageSetIds.push(id);
+            messageAdds.push(doc);
+          },
+        }),
+      };
+    },
+    getChatParentRef: (path: ChatPath) => {
+      refPaths.push(path);
+      return {
+        onSnapshot: (cb: (doc: any) => void, err: (e: any) => void) => {
+          parentAttachCount++;
+          parentSnapshotCb = cb; parentErrorCb = err;
+          return () => { parentSnapshotCb = undefined; parentErrorCb = undefined; };
+        },
+      };
+    },
     chatServerTimestamp: () => "SERVER_TS",
   };
 });
 
-const makeTransport = () => new FirestoreTransport({
-  key: "run-key-123456",
+const kActivityUrl = "https://authoring.concord.org/activities/9.json";
+const kHints = {
+  sequenceTitle: "Seq", activityTitle: "Act", activityIndex: 1, activityCount: 3, pageNumber: 2, pageCount: 5,
+};
+const kAnonymousPath: ChatPath = { kind: "anonymous", source: "s", key: "run-key-123456", activityId: 9, pageId: 2000 };
+const kLearnerPath: ChatPath = { kind: "learner", source: "s", uid: "uid-1", offeringId: "77" };
+const kLearnerOwner: ChatOwnerFields = {
+  platform_id: "https://portal", platform_user_id: "555", context_id: "class-hash", resource_link_id: "77",
+};
+
+let live: ChatLiveContext;
+
+const makeTransport = (path: ChatPath = kAnonymousPath,
+    ownerFields: ChatOwnerFields = { run_key: "run-key-123456" }) => new FirestoreTransport({
+  path,
+  ownerFields,
   activityId: 9,
-  pageId: 2000,
-  ownerFields: { run_key: "run-key-123456" },
-  activityUrl: "https://authoring.concord.org/activities/9.json",
-  hints: { sequenceTitle: "Seq", activityTitle: "Act", activityIndex: 1, activityCount: 3 },
+  activityUrl: kActivityUrl,
+  getLive: () => live,
 });
+const makeLearnerTransport = () => makeTransport(kLearnerPath, kLearnerOwner);
 
 const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>) => {
   messagesSnapshotCb?.({
@@ -64,6 +104,8 @@ const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>)
       })),
   });
 };
+
+const emitParent = (data?: any) => parentSnapshotCb?.({ exists: !!data, data: () => data });
 
 // Firestore TERMINATES an onSnapshot listener after invoking its error callback: it can never fire
 // again, and NOTHING arrives on that listener until something re-attaches. Model that contract by
@@ -83,12 +125,15 @@ const emitMessagesError = (err: any) => {
   cb?.(err);
 };
 
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
 describe("FirestoreTransport", () => {
   beforeEach(() => {
     messageAdds.length = 0;
-    parentExists = false;
-    parentSetData = undefined;
-    parentSet.mockClear();
+    messageSetIds.length = 0;
+    rejectAdd = undefined;
+    refPaths.length = 0;
+    live = { pageId: 2000, pageVisitId: "visit-1", hints: kHints };
     messagesWhere = [];
     messagesAttachCount = 0;
     parentAttachCount = 0;
@@ -106,13 +151,11 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
-  it("treats a permission-denied PARENT read as idle (conversation not created yet), not error", () => {
+  it("treats a permission-denied PARENT read as idle, not error", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
-    // A fresh page's parent doc doesn't exist yet; the anonymous read is denied — benign, not a tutor
-    // outage.
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitParentError({ code: "permission-denied", message: "denied" });
     expect(statuses[statuses.length - 1]).toBe("idle");
     // The listener is now dead, so the re-attach must happen before another error can be delivered.
@@ -125,14 +168,14 @@ describe("FirestoreTransport", () => {
     jest.useRealTimers();
   });
 
-  // The parent listener carries the ONLY authoritative tutor-error signal. Attached once in
-  // subscribe(), it dies on the fresh-page denial and, without a re-attach, status:"error" is
-  // unreachable for the life of the mount — the student watches a typing indicator forever.
+  // The parent listener carries the ONLY authoritative tutor-error signal. Once an error terminates
+  // it, status:"error" is unreachable without a re-attach, and the student watches a typing
+  // indicator forever.
   it("re-attaches the parent listener after it is terminated, and then sees status:error", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     expect(parentAttachCount).toBe(1);
 
     emitParentError({ code: "permission-denied", message: "denied" });
@@ -155,7 +198,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessagesError({ code: "permission-denied", message: "denied" });
     expect(statuses[statuses.length - 1]).toBe("error");
     // and it re-subscribes rather than leaving the conversation dead
@@ -169,7 +212,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessagesError({ code: "unavailable", message: "network" });
     expect(statuses[statuses.length - 1]).toBe("error");
     jest.advanceTimersByTime(kResubscribeBaseMs);
@@ -217,7 +260,7 @@ describe("FirestoreTransport", () => {
   it("folds an unanswered user message into generating, and a silent reply clears it", () => {
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     parentSnapshotCb?.({ exists: false, data: () => undefined }); // parent idle
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     // newest raw doc is an unanswered user message → effective generating
@@ -238,7 +281,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     expect(statuses[statuses.length - 1]).toBe("generating");
 
@@ -255,7 +298,7 @@ describe("FirestoreTransport", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
 
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     jest.advanceTimersByTime(kReplyTimeoutMs);
@@ -287,7 +330,7 @@ describe("FirestoreTransport", () => {
     // outstanding). That must NOT show the typing indicator — only an outstanding user turn does.
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     parentSnapshotCb?.({ exists: true, data: () => ({ status: "generating" }) });
     parentSnapshotCb?.({ exists: true, data: () => ({ status: "error" }) });
     parentSnapshotCb?.({ exists: false, data: () => undefined });
@@ -299,7 +342,7 @@ describe("FirestoreTransport", () => {
   it("keeps typing on when a log doc lands mid-wait, and clears it on the reply", () => {
     const transport = makeTransport();
     const statuses: ChatStatus[] = [];
-    transport.subscribe(() => undefined, s => statuses.push(s));
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
     emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
     expect(statuses[statuses.length - 1]).toBe("generating");
     // a forwarded telemetry log lands AFTER the user message but before the reply → still awaiting
@@ -318,79 +361,398 @@ describe("FirestoreTransport", () => {
     transport.dispose();
   });
 
-  it("creates the parent with owner fields ONLY (never status) then writes a user doc", async () => {
-    const transport = makeTransport();
-    await transport.sendUserMessage("what is this?");
-    // parent created with owner fields, no status/lock fields
-    expect(parentSetData).toEqual({ run_key: "run-key-123456" });
-    // user message carries refs + display-only hints + owner fields, and no status
-    expect(messageAdds).toHaveLength(1);
-    expect(messageAdds[0]).toMatchObject({
-      kind: "user",
-      text: "what is this?",
-      createdAt: "SERVER_TS",
-      activityUrl: "https://authoring.concord.org/activities/9.json",
-      activityId: 9,
-      pageId: 2000,
-      sequenceTitle: "Seq",
-      activityTitle: "Act",
-      activityIndex: 1,
-      activityCount: 3,
-      run_key: "run-key-123456",
+  describe("on a learner path", () => {
+    it("reads and writes the learner offering conversation", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      await transport.sendUserMessage("hi");
+      expect(refPaths.length).toBeGreaterThan(0);
+      refPaths.forEach(path => expect(path).toEqual(kLearnerPath));
+      expect(messagesWhere).toContainEqual(["platform_user_id", "==", "555"]);
+      expect(messagesWhere).toContainEqual(["platform_id", "==", "https://portal"]);
+      transport.dispose();
     });
-    expect(messageAdds[0].status).toBeUndefined();
+
+    it("stamps the activity, page, visit and offering on user, log and recovery docs", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      await transport.sendUserMessage("hi");
+      transport.forwardLog({ interactive_id: "int-1", interactive_url: "u", action: "changed" });
+      await flush();
+      emitParent({ status: "error", delivery: { id: "d1", messageId: "m1", state: "failed", code: "X" } });
+      await transport.recover("continue");
+      expect(messageAdds.map(d => d.kind)).toEqual(["user", "log", "recovery"]);
+      messageAdds.forEach(doc => expect(doc).toMatchObject({
+        activityId: 9, pageId: 2000, pageVisitId: "visit-1", resource_link_id: "77", platform_user_id: "555",
+      }));
+      expect(messageAdds[0].activityUrl).toBe(kActivityUrl);
+      expect(messageAdds[1].activityUrl).toBe(kActivityUrl);
+      transport.dispose();
+    });
+
+    it("reads the page at write time, so one transport serves every page", async () => {
+      const transport = makeLearnerTransport();
+      await transport.sendUserMessage("on page one");
+      live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+      await transport.sendUserMessage("on page two");
+      expect(messageAdds.map(d => [d.pageId, d.pageVisitId])).toEqual([[2000, "visit-1"], [2001, "visit-2"]]);
+    });
   });
 
-  // The common real-world sequence: subscribe on a fresh page (parent absent → denied → listener
-  // dead), then the student sends. Creating the parent makes it readable again, so revive the
-  // listener immediately rather than waiting out the backoff.
-  it("revives the dead parent listener as soon as ensureParent creates the doc", async () => {
+  describe("on the anonymous path", () => {
+    it("stamps the run key and visit, and no offering", async () => {
+      const transport = makeTransport();
+      await transport.sendUserMessage("hi");
+      transport.forwardLog({ interactive_id: "int-1", interactive_url: "u", action: "changed" });
+      await flush();
+      expect(messageAdds).toHaveLength(2);
+      messageAdds.forEach(doc => {
+        expect(doc).toMatchObject({ run_key: "run-key-123456", pageVisitId: "visit-1" });
+        expect(doc).not.toHaveProperty("resource_link_id");
+      });
+      expect(messageAdds[1]).toMatchObject({ kind: "log", activityId: 9, pageId: 2000, activityUrl: kActivityUrl });
+      expect(refPaths.length).toBeGreaterThan(0);
+      refPaths.forEach(path => expect(path).toEqual(kAnonymousPath));
+    });
+
+    it("carries a read-back turn's activity and page", () => {
+      const transport = makeTransport();
+      const turns: ChatTurn[][] = [];
+      transport.subscribe(t => turns.push(t), () => undefined);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi", activityId: 9, pageId: 2000 } }]);
+      expect(turns[turns.length - 1][0]).toMatchObject({ activityId: 9, pageId: 2000 });
+      transport.dispose();
+    });
+
+    it("drops an activity or page that is not a number", () => {
+      const transport = makeTransport();
+      const turns: ChatTurn[][] = [];
+      transport.subscribe(t => turns.push(t), () => undefined);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi", activityId: "9", pageId: "2000" } }]);
+      const [turn] = turns[turns.length - 1];
+      expect(turn).not.toHaveProperty("activityId");
+      expect(turn).not.toHaveProperty("pageId");
+      transport.dispose();
+    });
+  });
+
+  it.each([
+    ["a learner", makeLearnerTransport, [
+      "platform_id", "platform_user_id", "context_id", "resource_link_id",
+    ]],
+    ["an anonymous run", () => makeTransport(), ["run_key"]],
+  ])("writes exactly the user doc fields for %s, never the page number hints", async (_, make, owner) => {
+    const transport = make();
+    await transport.sendUserMessage("what is this?");
+    expect(messageAdds).toHaveLength(1);
+    expect(Object.keys(messageAdds[0]).sort()).toEqual([
+      "kind", "text", "createdAt", "activityUrl", "activityId", "pageId", "pageVisitId",
+      "sequenceTitle", "activityTitle", "activityIndex", "activityCount", ...owner,
+    ].sort());
+    expect(messageAdds[0]).toMatchObject({
+      kind: "user", text: "what is this?", createdAt: "SERVER_TS", sequenceTitle: "Seq", activityTitle: "Act",
+      activityIndex: 1, activityCount: 3,
+    });
+  });
+
+  it("never writes the parent", async () => {
     const transport = makeTransport();
     transport.subscribe(() => undefined, () => undefined);
     emitParentError({ code: "permission-denied", message: "denied" });
-    expect(parentSnapshotCb).toBeUndefined();
-
-    await transport.sendUserMessage("what is this?");
-    expect(parentAttachCount).toBe(2);
-    expect(parentSnapshotCb).toBeDefined();
+    await transport.sendUserMessage("hi");
+    expect(messageAdds).toHaveLength(1);
     transport.dispose();
   });
 
-  // The denial schedules a retry AND ensureParent() revives the listener on the first send, so on a
-  // fresh page both race to re-attach. Whichever loses must not tear down the live listener: that is an
-  // unsubscribe plus a fresh Firestore listen, and a re-delivered snapshot that can bounce the status.
-  it("does not re-attach the parent listener when ensureParent already revived it", async () => {
+  it("maps highlights, keeping valid labels only", () => {
+    const transport = makeTransport();
+    const turns: ChatTurn[][] = [];
+    transport.subscribe(t => turns.push(t), () => undefined);
+    emitMessages([
+      { id: "a1", data: { kind: "assistant", userText: "look", highlights: [{ label: "Wind", op: "focus" }, { label: " " }] } },
+      { id: "a2", data: { kind: "assistant", userText: "plain", highlights: [] } },
+    ]);
+    const [a1, a2] = turns[turns.length - 1];
+    expect(a1.highlights).toEqual([{ label: "Wind", op: "focus" }]);
+    expect(a2).not.toHaveProperty("highlights");
+    transport.dispose();
+  });
+
+  it("shows a delivery notice as a system turn in the contract's wording", () => {
+    const transport = makeTransport();
+    const turns: ChatTurn[][] = [];
+    transport.subscribe(t => turns.push(t), () => undefined);
+    emitMessages([{ id: "n1", data: { kind: "delivery", notice: "unknown", resolved: true, resolution: "recovered", pageId: 2000 } }]);
+    expect(turns[turns.length - 1]).toEqual([
+      { id: "n1", sender: "system", text: noticeText("unknown", "recovered"), pageId: 2000 },
+    ]);
+    transport.dispose();
+  });
+
+  it("ends the wait on a resolved notice, but not on an unresolved one", () => {
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    const user = { id: "u1", data: { kind: "user", text: "hi" } };
+    emitMessages([user, { id: "n1", data: { kind: "delivery", notice: "unknown", resolved: false } }]);
+    expect(statuses[statuses.length - 1]).toBe("generating");
+    emitMessages([user, { id: "n1", data: { kind: "delivery", notice: "failed", resolved: true, resolution: "continued" } }]);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    transport.dispose();
+  });
+
+  it("marks a reply to an earlier log turn that lands after the student's message", () => {
+    let turns: ChatTurn[] = [];
+    const transport = makeTransport();
+    transport.subscribe(t => { turns = t; }, () => undefined);
+    const log = { id: "l1", data: { kind: "log" } };
+    const user = { id: "u1", data: { kind: "user", text: "hi" } };
+    emitMessages([log, user, { id: "a1", data: { kind: "assistant", userText: "about the log", sourceMessageId: "l1" } },
+      { id: "a2", data: { kind: "assistant", userText: "hello", sourceMessageId: "u1" } }]);
+    expect(turns.map(t => [t.id, !!t.answersEarlier])).toEqual([["u1", false], ["a1", true], ["a2", false]]);
+    transport.dispose();
+  });
+
+  it("revives a stopped parent listener after the first send, with a fresh retry budget", async () => {
     jest.useFakeTimers();
     const transport = makeTransport();
     transport.subscribe(() => undefined, () => undefined);
-    expect(parentAttachCount).toBe(1);
-
-    emitParentError({ code: "permission-denied", message: "denied" }); // schedules a retry
-    await transport.sendUserMessage("what is this?");                  // revives it first
-    expect(parentAttachCount).toBe(2);
-
-    jest.advanceTimersByTime(kResubscribeBaseMs * 4); // the pending retry fires...
-    expect(parentAttachCount).toBe(2);                // ...and finds the listener already live
-    expect(parentSnapshotCb).toBeDefined();           // the live listener was left intact
+    for (let attempt = 1; attempt <= kMaxResubscribeAttempts + 1; attempt++) {
+      emitParentError({ code: "permission-denied", message: "denied" });
+      jest.advanceTimersByTime(kResubscribeBaseMs * Math.pow(2, attempt - 1));
+    }
+    const attached = parentAttachCount;
+    expect(parentSnapshotCb).toBeUndefined();
+    await transport.sendUserMessage("hi");
+    expect(parentAttachCount).toBe(attached + 1);
+    emitParentError({ code: "permission-denied", message: "denied" });
+    jest.advanceTimersByTime(kResubscribeBaseMs);
+    expect(parentAttachCount).toBe(attached + 2);
     transport.dispose();
     jest.useRealTimers();
   });
 
-  it("does not re-create the parent when it already exists", async () => {
-    parentExists = true;
+  it("keeps waiting on the student's message when a reply to an earlier log turn lands after it", () => {
+    jest.useFakeTimers();
     const transport = makeTransport();
-    await transport.sendUserMessage("hello");
-    expect(parentSet).not.toHaveBeenCalled();
-    expect(messageAdds).toHaveLength(1);
+    const states: ChatConversationState[] = [];
+    transport.subscribe(() => undefined, s => states.push(s));
+    const log = { id: "l1", data: { kind: "log" } };
+    const user = { id: "u1", data: { kind: "user", text: "hi" } };
+    emitMessages([log, user, { id: "a1", data: { kind: "assistant", userText: "about the log", sourceMessageId: "l1" } }]);
+    expect(states[states.length - 1].status).toBe("generating");
+    jest.advanceTimersByTime(kReplyTimeoutMs);
+    expect(states[states.length - 1]).toMatchObject({ status: "error", errorCode: "CLIENT_TIMEOUT" });
+    emitMessages([log, user,
+      { id: "a1", data: { kind: "assistant", userText: "about the log", sourceMessageId: "l1" } },
+      { id: "a2", data: { kind: "assistant", userText: "hello", sourceMessageId: "u1" } }]);
+    expect(states[states.length - 1].status).toBe("idle");
+    transport.dispose();
+    jest.useRealTimers();
   });
 
-  it("forwards a log as a kind:log doc with owner fields", async () => {
-    parentExists = true;
+  it("keeps waiting when a resolved notice about an earlier message lands after the student's new one", () => {
     const transport = makeTransport();
-    transport.forwardLog({ interactive_id: "int-1", interactive_url: "https://wildfire.concord.org/", action: "changed", value: 2, data: { a: 1 } });
-    // forwardLog is fire-and-forget; flush the async chain (ensureParent + add).
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(messageAdds.some(d => d.kind === "log" && d.interactive_id === "int-1" && d.run_key === "run-key-123456")).toBe(true);
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    const earlier = { id: "u0", data: { kind: "user", text: "first" } };
+    const user = { id: "u1", data: { kind: "user", text: "second" } };
+    emitMessages([earlier, user, { id: "n1", data: {
+      kind: "delivery", notice: "failed", resolved: true, resolution: "continued", sourceMessageId: "u0",
+    } }]);
+    expect(statuses[statuses.length - 1]).toBe("generating");
+    transport.dispose();
+  });
+
+  it("ends the closed turn's wait on a new session, but not the wait on a message queued behind it", () => {
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    const first = { id: "u1", data: { kind: "user", text: "first" } };
+    const closed = { id: "n1", data: { kind: "delivery", notice: "closed", resolved: false, sourceMessageId: "u1" } };
+    const newSession = { id: "n2", data: { kind: "delivery", notice: "new_session", resolved: true } };
+    emitMessages([first, closed, newSession]);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    const queued = { id: "u2", data: { kind: "user", text: "second" } };
+    emitMessages([first, queued, closed, newSession]);
+    expect(statuses[statuses.length - 1]).toBe("generating");
+    transport.dispose();
+  });
+
+  describe("conversation state", () => {
+    const delivery = (state: DeliveryState) => ({ id: "d1", messageId: "u1", state, code: "CODE" });
+    const subscribe = (transport: FirestoreTransport) => {
+      const states: ChatConversationState[] = [];
+      transport.subscribe(() => undefined, s => states.push(s));
+      return () => states[states.length - 1];
+    };
+
+    it("reports the parent's error code with status:error", () => {
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+      expect(last()).toEqual({ status: "error", errorCode: "PROVIDER_ERROR", recoveryOffered: false });
+      emitParent({ status: "error", errorCode: "provider error" });
+      expect(last()).toEqual({ status: "error", recoveryOffered: false });
+      transport.dispose();
+    });
+
+    it("reports a read error as CLIENT_READ_FAILED", () => {
+      jest.useFakeTimers();
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitMessagesError({ code: "unavailable", message: "network" });
+      expect(last()).toMatchObject({ status: "error", errorCode: "CLIENT_READ_FAILED" });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("reports a timeout with no delivery as CLIENT_TIMEOUT", () => {
+      jest.useFakeTimers();
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      expect(last()).toEqual({ status: "error", errorCode: "CLIENT_TIMEOUT", recoveryOffered: false });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("does not offer recovery while the turn is generating, until the reply timeout", () => {
+      jest.useFakeTimers();
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+      emitParent({ status: "generating", delivery: delivery("unknown") });
+      expect(last()).toMatchObject({ status: "generating", recoveryOffered: false });
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      expect(last()).toMatchObject({ status: "error", recoveryOffered: true });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("offers recovery for a delivery with status:error", () => {
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitParent({ status: "error", errorCode: "PROVIDER_ERROR", delivery: delivery("retryable") });
+      expect(last()).toEqual({
+        status: "error", errorCode: "PROVIDER_ERROR", delivery: delivery("retryable"), recoveryOffered: true,
+      });
+      transport.dispose();
+    });
+
+    it("offers a closed session with status:idle", () => {
+      const transport = makeTransport();
+      const last = subscribe(transport);
+      emitParent({ status: "idle", delivery: delivery("closed") });
+      expect(last()).toEqual({ status: "idle", delivery: delivery("closed"), recoveryOffered: true });
+      transport.dispose();
+    });
+
+    it.each(["retryable", "unknown", "blocked", "failed", "closed"] as DeliveryState[])(
+      "round-trips the %s delivery state", state => {
+        const transport = makeTransport();
+        const last = subscribe(transport);
+        emitParent({ status: "idle", delivery: { ...delivery(state), requestId: "r1" } });
+        expect(last().delivery).toEqual({ ...delivery(state), requestId: "r1" });
+        transport.dispose();
+      });
+  });
+
+  describe("recover", () => {
+    it("writes the control with the current delivery id", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+      await transport.recover("retry");
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ kind: "recovery", action: "retry", recoveryId: "d7", createdAt: "SERVER_TS" });
+      transport.dispose();
+    });
+
+    it("refuses a mismatched action and a missing delivery", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
+      emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "failed", code: "X" } });
+      await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
+      emitParent({ status: "error", delivery: { id: "d8", messageId: "u1", state: "blocked", code: "X" } });
+      await expect(transport.recover("continue")).rejects.toThrow(kRecoveryUnavailable);
+      expect(messageAdds).toHaveLength(0);
+      transport.dispose();
+    });
+
+    it("revives a stopped parent listener, so the cleared delivery reaches the student", async () => {
+      jest.useFakeTimers();
+      const transport = makeLearnerTransport();
+      const states: ChatConversationState[] = [];
+      transport.subscribe(() => undefined, s => states.push(s));
+      emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+      for (let attempt = 1; attempt <= kMaxResubscribeAttempts + 1; attempt++) {
+        emitParentError({ code: "unavailable", message: "down" });
+        jest.advanceTimersByTime(kResubscribeBaseMs * Math.pow(2, attempt - 1));
+      }
+      expect(parentSnapshotCb).toBeUndefined();
+      await transport.recover("retry");
+      emitParent({ status: "idle" });
+      expect(states[states.length - 1].recoveryOffered).toBe(false);
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("restarts the reply timeout for the pending message", async () => {
+      jest.useFakeTimers();
+      const transport = makeLearnerTransport();
+      const statuses: ChatStatus[] = [];
+      transport.subscribe(() => undefined, s => statuses.push(s.status));
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      emitParent({ status: "generating", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+      expect(statuses[statuses.length - 1]).toBe("error");
+      await transport.recover("retry");
+      expect(statuses[statuses.length - 1]).toBe("generating");
+      jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+      expect(statuses[statuses.length - 1]).toBe("generating");
+      jest.advanceTimersByTime(1);
+      expect(statuses[statuses.length - 1]).toBe("error");
+      transport.dispose();
+      jest.useRealTimers();
+    });
+  });
+
+  it("refuses a send while the recovery row shows, but not while a turn is merely in progress", async () => {
+    const transport = makeLearnerTransport();
+    transport.subscribe(() => undefined, () => undefined);
+    emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+    emitParent({ status: "generating", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+    await transport.sendUserMessage("still thinking?");
+    emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+    await expect(transport.sendUserMessage("hello?")).rejects.toThrow(kSendWhileRecoveryOffered);
+    expect(messageAdds).toHaveLength(1);
+    transport.dispose();
+  });
+
+  it("reports the live page and visit to the log forwarder", () => {
+    const transport = makeTransport();
+    expect(transport.currentPageId()).toBe(2000);
+    expect(transport.currentPageVisitId()).toBe("visit-1");
+    live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+    expect(transport.currentPageId()).toBe(2001);
+    expect(transport.currentPageVisitId()).toBe("visit-2");
+  });
+
+  it("forwards a log stamped with the page it was queued on", async () => {
+    const transport = makeTransport();
+    live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+    transport.forwardLog({
+      interactive_id: "int-1", interactive_url: "https://wildfire.concord.org/", action: "changed", value: 2,
+      data: { a: 1 }, pageId: 2000, pageVisitId: "visit-1",
+    });
+    await flush();
+    expect(messageAdds).toHaveLength(1);
+    expect(messageAdds[0]).toMatchObject({
+      kind: "log", interactive_id: "int-1", pageId: 2000, pageVisitId: "visit-1", run_key: "run-key-123456",
+    });
   });
 
   // The subscription stays alive while the panel is closed (the launcher's pending dot needs it), so
@@ -408,5 +770,756 @@ describe("FirestoreTransport", () => {
     transport.setLogForwarding(false);
     expect(getChatLogSink()).toBeNull();
     transport.dispose();
+  });
+
+  describe("delivery receipts", () => {
+    // An activity and page unlike the transport's and the live ones, so a receipt shows whose it carries.
+    const user = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+    const reply = (extra: any = {}) =>
+      ({ id: "a1", data: { kind: "assistant", userText: "hello", sourceMessageId: "u1", needsReservation: true, ...extra } });
+    const receipt = (id: string, status: string, extra: any = {}) =>
+      ({ id, data: { kind: "receipt", sourceMessageId: "a1", component: "message", stepId: "", status, ...extra } });
+    const receipts = () => messageAdds.filter(d => d.kind === "receipt");
+    const statuses = () => receipts().map(d => d.status);
+
+    let turns: ChatTurn[][];
+    let states: ChatConversationState[];
+    const lastTurns = () => turns[turns.length - 1];
+    // Lets the lock checks that precede a receipt about another page visit resolve.
+    const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+    const lastStatus = () => states[states.length - 1].status;
+    const open = () => { live = { ...live, panelOpen: true }; };
+    const subscribe = (transport: FirestoreTransport) => {
+      turns = []; states = [];
+      transport.subscribe(t => turns.push(t), st => states.push(st));
+    };
+
+    it("shows a reply without needsReservation with no receipt", () => {
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply({ needsReservation: undefined })]);
+      expect(lastTurns().map(t => t.id)).toEqual(["u1", "a1"]);
+      expect(lastTurns()[1].quiet).toBeUndefined();
+      expect(receipts()).toHaveLength(0);
+      transport.dispose();
+    });
+
+    it("reserves a reply in the open panel and shows it once the reservation is granted", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      expect(lastTurns().map(t => t.id)).toEqual(["u1"]);
+      expect(receipts()).toEqual([{
+        kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "message", stepId: "",
+        status: "reserved", pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...kLearnerOwner,
+      }]);
+      emitMessages([user, reply(), receipt("r1", "reserved")]);
+      expect(lastTurns().map(t => t.id)).toEqual(["u1"]);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(lastTurns().map(t => t.id)).toEqual(["u1", "a1"]);
+      expect(lastTurns()[1].quiet).toBeUndefined();
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+      transport.dispose();
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+    });
+
+    it("shows a refused reply as a quiet turn and writes nothing more", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: false })]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+      expect(statuses()).toEqual(["reserved"]);
+    });
+
+    it("reserves a reply that arrives after its visit ended on that visit, then writes stale once granted", async () => {
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      await settle();
+      expect(statuses()).toEqual(["reserved"]);
+      expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      expect(receipts()[1]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+    });
+
+    it("writes nothing more for a late reservation that is refused", async () => {
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      await settle();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: false })]);
+      await settle();
+      expect(statuses()).toEqual(["reserved"]);
+      transport.dispose();
+      expect(statuses()).toEqual(["reserved"]);
+    });
+
+    it("writes stale, bound to the turn's own visit, once a reservation on an earlier visit is granted", async () => {
+      open();
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved")]);
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["stale"]);
+      expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1", activityId: 10, pageId: 3000 });
+      transport.dispose();
+    });
+
+    it("writes stale only once granted when the page visit changes after reserving", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      live = { ...live, pageVisitId: "visit-2" };
+      transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      transport.dispose();
+      expect(statuses()).toEqual(["reserved", "stale"]);
+    });
+
+    it("writes unavailable only once granted when the panel closes after reserving", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      live = { ...live, panelOpen: false };
+      transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
+    it("shows a reply whose panel reopens before the reservation is answered", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      live = { ...live, panelOpen: false };
+      transport.presentationChanged();
+      open();
+      transport.presentationChanged();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+      expect(lastTurns()[1].quiet).toBeUndefined();
+      transport.dispose();
+    });
+
+    it("writes unavailable for a grant that arrives after the panel closed, before it was told", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      live = { ...live, panelOpen: false };
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+    });
+
+    it("gives up a reservation with no answer after the reply timeout, and writes unavailable once granted", () => {
+      jest.useFakeTimers();
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+      expect(lastStatus()).toBe("generating");
+      jest.advanceTimersByTime(1);
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      expect(lastStatus()).toBe("idle");
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("does not give up a reservation granted before the reply timeout", () => {
+      jest.useFakeTimers();
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+      transport.dispose();
+      jest.useRealTimers();
+    });
+
+    it("waits to reserve a reply that arrives while the panel is closed until it opens", () => {
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns().map(t => t.id)).toEqual(["u1"]);
+      expect(lastStatus()).toBe("generating");
+      open();
+      transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      transport.dispose();
+    });
+
+    it("holds a reply to a log-started turn without the typing indicator", () => {
+      const log = { id: "l1", data: { kind: "log", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([log, reply({ sourceMessageId: "l1" })]);
+      expect(lastTurns()).toEqual([]);
+      expect(lastStatus()).toBe("idle");
+      open();
+      transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
+    it("keeps the typing indicator for a held reply whose turn took in the student's message and a later log", () => {
+      const log = { id: "l1", data: { kind: "log", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, log, reply({ sourceMessageId: "l1" })]);
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastStatus()).toBe("generating");
+      emitMessages([user, log, reply({ sourceMessageId: "l1" }), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1" });
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
+    it("holds a reply to a log turn after an answered message without the typing indicator", () => {
+      const answeredReply = { id: "a0", data: { kind: "assistant", userText: "earlier", sourceMessageId: "u1" } };
+      const log = { id: "l1", data: { kind: "log", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, answeredReply, log, reply({ sourceMessageId: "l1" })]);
+      expect(statuses()).toEqual(["reserved"]);
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+    });
+
+    it("writes nothing on unsubscribe for a reservation still waiting for its answer", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      transport.dispose();
+      expect(statuses()).toEqual(["reserved"]);
+    });
+
+    it("writes no receipt when a subscriber disposes the transport while it handles the turns", () => {
+      open();
+      const transport = makeLearnerTransport();
+      turns = []; states = [];
+      transport.subscribe(t => {
+        turns.push(t);
+        if (t.length) transport.dispose();
+      }, st => states.push(st));
+      emitMessages([user, reply()]);
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("shows a historyOnly reply quietly and never reserves it", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply({ historyOnly: true })]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      expect(receipts()).toHaveLength(0);
+      transport.dispose();
+    });
+
+    it.each([false, true])("ends the wait on a silent reply with no receipt (panel open: %s)", panelOpen => {
+      live = { ...live, panelOpen };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user]);
+      expect(lastStatus()).toBe("generating");
+      emitMessages([user, reply({ userText: null })]);
+      expect(lastStatus()).toBe("idle");
+      expect(lastTurns().map(t => t.id)).toEqual(["u1"]);
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("writes unknown for a granted reservation found on load and shows the reply quietly", async () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["unknown"]);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+    });
+
+    it("ends the wait for a reservation found on load still waiting, and writes stale once granted", async () => {
+      open();
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved")]);
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      expect(lastStatus()).toBe("idle");
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["stale"]);
+      transport.dispose();
+      expect(statuses()).toEqual(["stale"]);
+    });
+
+    it("shows the reply quietly and ends the wait when the reserved write is rejected", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "receipt" && doc.status === "reserved";
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      expect(lastStatus()).toBe("generating");
+      await flush();
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
+      warn.mockRestore();
+    });
+
+    it("writes a reply's reservation and its final receipt at their fixed ids", async () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      await flush();
+      expect(statuses()).toEqual(["reserved", "rendered"]);
+      expect(messageSetIds).toEqual(["a1-reserved", "a1-final"]);
+      transport.dispose();
+    });
+
+    it("follows another tab's reservation of a late reply when its own is refused at the same id", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1-reserved");
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      await settle();
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+      await settle();
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      expect(warn).not.toHaveBeenCalled();
+      emitMessages([user, reply(), receipt("a1-reserved", "reserved", { mayPresent: true })]);
+      expect(statuses()).toEqual(["stale"]);
+      transport.dispose();
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("takes a refused final receipt as already recorded when another tab's final arrives", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1-final");
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await settle();
+      await settle();
+      expect(receipts()).toHaveLength(0);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("a1-final", "unknown")]);
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      expect(warn).not.toHaveBeenCalled();
+      transport.dispose();
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("reports a refused final receipt when no final for the reply arrives", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "receipt" && doc.status === "unknown";
+      live = { ...live, pageVisitId: "visit-2" };
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      await settle();
+      await settle();
+      expect(statuses()).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      expect(warn).toHaveBeenCalledWith("[chat] unknown receipt failed:", "Missing or insufficient permissions.");
+      transport.dispose();
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    describe("with another tab on the conversation", () => {
+      let locks: FakeLockManager;
+      beforeEach(() => { locks = installFakeLocks(); });
+      afterEach(() => { removeFakeLocks(); jest.useRealTimers(); });
+
+      it("leaves a reply to the other tab while it holds the visit, then decides once it ends", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        open();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        releaseOther();
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("leaves a late reply's reservation to the other tab while it holds the visit", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["reserved"]);
+        expect(receipts()[0]).toMatchObject({ pageVisitId: "visit-1" });
+        transport.dispose();
+      });
+
+      it("does not reserve a late reply the other tab reserved as its visit ended", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        await settle();
+        const query = locks.query.bind(locks);
+        const answers: Array<(value: { held: { name: string }[] }) => void> = [];
+        locks.query = () => new Promise(resolve => { answers.push(resolve); });
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(answers).toHaveLength(1);
+        emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+        locks.query = query;
+        answers.forEach(answer => answer({ held: [] }));
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("writes nothing when the other tab's own receipt lands as its visit ends", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        releaseOther();
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved"), receipt("r2", "stale")]);
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("writes nothing for a snapshot that lands while the other tab's visit is settling", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        releaseOther();
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("writes nothing when the other tab's visit starts settling during the lock check", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        const query = locks.query.bind(locks);
+        let answerQuery: (value: { held: { name: string }[] }) => void = () => undefined;
+        locks.query = () => new Promise(resolve => { answerQuery = resolve; });
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        releaseOther();
+        await settle();
+        answerQuery({ held: [] });
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        locks.query = query;
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("writes unknown, not stale, when the grant arrives during the lock check", async () => {
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        const answers: Array<(value: { held: { name: string }[] }) => void> = [];
+        const query = locks.query.bind(locks);
+        locks.query = () => new Promise(resolve => { answers.push(resolve); });
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        locks.query = query;
+        expect(answers).toHaveLength(2);
+        answers[0]({ held: [] });
+        await settle();
+        answers[1]({ held: [] });
+        await settle();
+        expect(statuses()).toEqual(["unknown"]);
+        transport.dispose();
+      });
+
+      it("writes nothing for a lock check that ends after a dispose and a new subscribe", async () => {
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        let answerQuery: (value: { held: { name: string }[] }) => void = () => undefined;
+        const query = locks.query.bind(locks);
+        locks.query = () => new Promise(resolve => { answerQuery = resolve; });
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        locks.query = query;
+        transport.dispose();
+        subscribe(transport);
+        answerQuery({ held: [] });
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("keeps a reply quiet here when the other tab renders it", async () => {
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        open();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        await settle();
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        transport.dispose();
+        releaseOther();
+      });
+
+      it("writes at once for a visit no tab holds", async () => {
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        await settle();
+        expect(statuses()).toEqual(["unknown"]);
+        transport.dispose();
+      });
+
+      it("leaves an unknown receipt to the other tab while it holds the visit", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(statuses()).toEqual(["unknown"]);
+        transport.dispose();
+      });
+
+      it("stops waiting on the other tab when disposed", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        expect(locks.isWaiting("ap-chat-visit-visit-1")).toBe(true);
+        transport.dispose();
+        await settle();
+        expect(locks.isWaiting("ap-chat-visit-visit-1")).toBe(false);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+      });
+
+      it("waits on the other tab again when subscribed after a dispose", async () => {
+        jest.useFakeTimers();
+        const releaseOther = holdVisitLock("visit-1");
+        await settle();
+        live = { ...live, pageVisitId: "visit-2" };
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        transport.dispose();
+        subscribe(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        expect(receipts()).toHaveLength(0);
+        releaseOther();
+        await settle();
+        jest.advanceTimersByTime(kVisitEndSettleMs);
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+      });
+
+      it("decides at once for this tab's own earlier visit, though its lock is not yet released", async () => {
+        const releaseOwn = holdVisitLock("visit-1");
+        await settle();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user]);
+        live = { ...live, pageVisitId: "visit-2" };
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        await settle();
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        expect(statuses()).toEqual(["stale"]);
+        transport.dispose();
+        releaseOwn();
+      });
+    });
+
+    it("shows a rendered reply found on load with no new receipt", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+      expect(lastTurns()[1].id).toBe("a1");
+      expect(lastTurns()[1].quiet).toBeUndefined();
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("writes no receipt for a reply whose source carries no page visit, and shows it quietly", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }, reply()]);
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("never binds a receipt to the current visit when the turn's own is missing", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([
+        { id: "u1", data: { kind: "user", text: "hi" } }, reply(), receipt("r1", "reserved", { mayPresent: true }),
+      ]);
+      expect(receipts()).toHaveLength(0);
+      expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+      transport.dispose();
+      expect(receipts()).toHaveLength(0);
+    });
+
+    it("writes a receipt once across snapshots that arrive before it lands", () => {
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user, reply()]);
+      emitMessages([user, reply()]);
+      transport.presentationChanged();
+      expect(statuses()).toEqual(["reserved"]);
+      transport.dispose();
+    });
+
+    it("ends the reply timeout on a held reply and stays generating until it is shown", () => {
+      jest.useFakeTimers();
+      open();
+      const transport = makeLearnerTransport();
+      subscribe(transport);
+      emitMessages([user]);
+      jest.advanceTimersByTime(kReplyTimeoutMs / 2);
+      emitMessages([user, reply()]);
+      jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+      expect(lastStatus()).toBe("generating");
+      expect(states[states.length - 1].errorCode).toBeUndefined();
+      emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+      expect(lastStatus()).toBe("idle");
+      transport.dispose();
+      jest.useRealTimers();
+    });
   });
 });

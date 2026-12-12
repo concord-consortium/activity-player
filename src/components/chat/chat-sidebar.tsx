@@ -11,103 +11,162 @@
 // `ap-chat-push-open`, which additionally reflows the activity itself.
 //
 // The mount gate (concrete content page + learner/anon identity) lives in app.tsx; this component
-// assumes it is mounted only when appropriate, so `page.id` and identity are defined.
+// assumes it is mounted only when appropriate, so `page.id` and identity are defined. ChatSidebar
+// asks which assistant matches the activity first, since that decides the pages the chat shows on,
+// its initial view and log forwarding; ChatPanel builds one transport per conversation: a learner's
+// offering conversation spans the activity's pages, while anonymous runs, the dry run and the fake
+// are per page.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Page } from "../../types";
 import { OrientationHints } from "../../utilities/chat-context";
-import { resolveChatDebug } from "../../utilities/chat-flag";
-import { Chat } from "./chat";
+import { ChatDebugMode, resolveChatDebugMode } from "../../utilities/chat-flag";
+import { Chat, ChatDividerLabel, kUnlistedPageLabel } from "./chat";
 import { useChat } from "./use-chat";
 import { ChatTransport, DebugTransport } from "./transport";
+import { FakeAssistantTransport } from "./transport-fake";
+import { holdVisitLock } from "./visit-locks";
 import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
+import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
+import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
 
 import "./chat-sidebar.scss";
+
+// One activity of the offering, with the pages a student can visit, for divider labels.
+export interface ChatOutlineActivity {
+  id?: number | null;
+  name: string;
+  pages: Page[];
+}
 
 interface IProps {
   fullWidth: boolean;       // true → responsive activity → push; false → fixed-width → overlay
   activity: Activity;
   page: Page;
   hints: OrientationHints;  // carries the authoritative 1-based pageNumber / pageCount (see app.tsx)
-  identity: ChatIdentity;   // {source, key, ownerFields, activityUrl}
+  identity: ChatIdentity;
+  // The offering's activities in order: the sequence's, or just this activity.
+  outline: ChatOutlineActivity[];
 }
 
-// djb2 — a stable, dependency-free string hash. Only used to namespace conversations for an activity
-// with no `id` (see `activityId` below); nothing security-relevant depends on it.
-const hashString = (s: string): string => {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) {
-    h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
-  }
-  return h.toString(36);
+interface IPanelProps extends IProps {
+  debugMode: ChatDebugMode;
+  match: AssistantMatch | null;
+}
+
+export const chatViews = (multiActivity: boolean): ChatView[] =>
+  multiActivity ? ["page", "activity", "sequence"] : ["page", "activity"];
+
+// The sequence view means the activity view in an offering of one activity.
+export const shownView = (view: ChatView, multiActivity: boolean): ChatView =>
+  view === "sequence" && !multiActivity ? "activity" : view;
+
+export const outlineDividerLabel = (outline: ChatOutlineActivity[]): ChatDividerLabel => (at, withActivity) => {
+  const activityIndex = outline.findIndex(a => a.id != null && a.id === at.activityId);
+  const activity = activityIndex >= 0 ? outline[activityIndex] : undefined;
+  const pageIndex = activity ? activity.pages.findIndex(p => p.id === at.pageId) : -1;
+  if (!activity || pageIndex < 0) return kUnlistedPageLabel;
+  const pageName = activity.pages[pageIndex].name?.trim();
+  const pageLabel = `${pageIndex + 1}${pageName ? `: ${pageName}` : ""}`;
+  return withActivity ? `Activity ${activityIndex + 1}: ${activity.name}, page ${pageLabel}` : `Page ${pageLabel}`;
 };
 
 export const ChatSidebar: React.FC<IProps> = (props) => {
-  const { fullWidth, activity, page, hints, identity } = props;
+  const debugMode = resolveChatDebugMode();
+  const { activityUrl, learner } = props.identity;
+  const lookupUrl = debugMode === "off" && learner ? activityUrl : undefined;
+  const [match, setMatch] = useState<AssistantLookup | undefined>(lookupUrl ? undefined : null);
+  useEffect(() => {
+    if (!lookupUrl) return;
+    let current = true;
+    matchAssistant(lookupUrl).then(result => { if (current) setMatch(result); });
+    return () => { current = false; };
+  }, [lookupUrl]);
+  // The match decides which pages the panel shows on and which view it opens in, so a learner's
+  // panel waits for it, and a failed lookup hides the chat.
+  if (match === undefined || match === kLookupFailed) return null;
+  if (match?.pageIds && !match.pageIds.includes(props.page.id)) return null;
+  return <ChatPanel {...props} debugMode={debugMode} match={match} />;
+};
+
+const ChatPanel: React.FC<IPanelProps> = (props) => {
+  const { fullWidth, activity, page, hints, identity, outline, debugMode, match } = props;
+  const { source, runKey, activityUrl, learner } = identity;
+  const { run_key, platform_user_id, platform_id, context_id, resource_link_id } = identity.ownerFields;
+  const uid = learner?.uid;
+  const offeringId = learner?.offeringId;
+  const activityId = activity.id;
   const push = fullWidth;
   const [open, setOpen] = useState(false);
   const launcherRef = useRef<HTMLButtonElement>(null);
 
-  // An id-less activity falls back to a hash of its URL rather than a shared "standalone" literal,
-  // which would namespace every id-less activity into the SAME conversation bucket. Unreachable on
-  // the live path today (id-less sample activities have no activityUrl, so they take the debug
-  // transport, and the server needs a real id) — this is just a safe default if that ever changes.
-  const activityId = activity.id
-    ?? (identity.activityUrl ? `url-${hashString(identity.activityUrl)}` : "standalone");
-  // Chat requires a real URL-based activity fetchable server-side; the bundled sample activities
-  // aren't, so fall back to the debug transport when there's no activityUrl (or ?chatDebug).
-  const useDebug = resolveChatDebug() || !identity.activityUrl;
+  const visit = useRef<{ pageId: number; id: string }>();
+  if (visit.current?.pageId !== page.id) visit.current = { pageId: page.id, id: newPageVisitId() };
+  // The latest page, visit, hints and open state, read by the transport when it writes.
+  const live = useRef({ page, hints, pageVisitId: visit.current.id, open });
+  live.current = { page, hints, pageVisitId: visit.current.id, open };
 
-  // Re-key the transport per page (activityId + pageId) → hard conversation swap on navigation.
+  // Chat requires an activity URL and a numeric activity id; an activity without one, such as most
+  // bundled samples, takes the dry run.
+  const isLive = debugMode === "off" && !!activityUrl && typeof activityId === "number";
+  // A learner has one conversation for the offering; anonymous runs, the dry run and the fake are
+  // per page.
+  const offeringConversation = isLive && !!learner;
+  const pageScopedId = offeringConversation ? undefined : page.id;
+
   const transport: ChatTransport = useMemo(() => {
-    if (useDebug) {
-      return new DebugTransport({ activity, page, hints });
-    }
-    return new FirestoreTransport({
-      key: identity.key,
-      activityId,
-      pageId: page.id,
-      ownerFields: identity.ownerFields,
-      // NOTE: consumed HOST-ONLY server-side — `resolveActivityUrl` rebuilds
-      // `https://{host}/api/v1/activities/{id}.json` from the authoritative path param rather than
-      // fetching what this anonymously-writable doc says (confused-deputy hardening). That is why the
-      // two identity branches can hand over differently-shaped URLs harmlessly. Do not "normalize"
-      // these into something the server's AUTHORING_HOSTS allowlist would reject.
-      activityUrl: identity.activityUrl,
-      hints,
+    const getLive = () => ({
+      pageId: live.current.page.id, pageVisitId: live.current.pageVisitId, hints: live.current.hints,
+      panelOpen: live.current.open,
     });
-    // Depend on the PRIMITIVE hint/owner-field values (not the object identities) so the transport
-    // rebuilds and picks up fresh orientation metadata when it loads asynchronously (e.g. sequence
-    // title/index arriving after mount) — while still hard-swapping the conversation on page nav.
-    // `identity.source` is deliberately in the deps but NOT passed to the transport: the Firestore
-    // paths come from module-level `portalData`, so a change of effective source must rebuild the
-    // transport (re-resolving those paths) even though nothing reads it here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    useDebug, identity.source, identity.key, activityId, page.id,
-    identity.ownerFields.run_key, identity.ownerFields.platform_user_id,
-    identity.ownerFields.platform_id, identity.ownerFields.context_id,
-    hints.sequenceTitle, hints.activityTitle, hints.activityIndex, hints.activityCount,
-  ]);
+    if (debugMode === "fake") return new FakeAssistantTransport();
+    const path: ChatPath | undefined = !isLive || typeof activityId !== "number" ? undefined
+      : uid && offeringId ? { kind: "learner", source, uid, offeringId }
+      : runKey ? { kind: "anonymous", source, key: runKey, activityId, pageId: pageScopedId as number }
+      : undefined;
+    if (!path || typeof activityId !== "number") {
+      return new DebugTransport({ activity, page: live.current.page, hints: live.current.hints });
+    }
+    const ownerFields = { run_key, platform_user_id, platform_id, context_id, resource_link_id };
+    // `activityUrl` is consumed host-only server-side: the backend rebuilds the activity URL from the
+    // host and the doc's activityId rather than fetching what a learner-writable doc says. Do not
+    // "normalize" it into something the server's allowed authoring hosts would reject.
+    return new FirestoreTransport({ path, activityId, ownerFields, activityUrl, getLive });
+  }, [debugMode, isLive, activity, source, runKey, uid, offeringId, activityId, pageScopedId, activityUrl,
+      run_key, platform_user_id, platform_id, context_id, resource_link_id]);
 
-  // Note: teardown (Firestore unsubscribe + log-sink unregister) happens via the cleanup returned
-  // from transport.subscribe(), which useChat calls on transport change / unmount — no separate
-  // dispose effect is needed here.
+  const pageVisitId = visit.current.id;
+  // Tells other tabs on this conversation that this visit is still open (see visit-locks).
+  useEffect(() => holdVisitLock(pageVisitId), [pageVisitId]);
+  // The transport reads the open state and the page visit to decide when a held reply may show.
+  useEffect(() => {
+    transport.presentationChanged?.();
+  }, [transport, open, pageVisitId]);
 
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });
 
-  // Forward interactive logs ONLY while the panel is open. The subscription itself stays alive when
-  // closed (the launcher's pending dot reads it), but forwarding while closed wrote a Firestore doc
-  // and billed an OpenAI turn for every interactive log a student generated without ever opening the
-  // tutor — and the panel re-closes on every page nav, so most of that spend was on conversations
-  // nobody read. It also contradicts the spec's reason for keeping student answers out of the system
-  // prompt, which is that chat-closed work is unobserved.
+  // Interactive logs are forwarded while the panel is open, and for the life of the transport when
+  // the assistant asks for them while closed. Keyed on `forwarding` rather than `open`, so toggling
+  // the panel of such an assistant never unregisters the sink and discards queued logs.
+  const forwardLogsWhileClosed = !!match?.forwardLogsWhileClosed;
+  const forwarding = open || forwardLogsWhileClosed;
   useEffect(() => {
-    if (!open) return;
+    if (!forwarding) return;
     transport.setLogForwarding(true);
     return () => transport.setLogForwarding(false);
-  }, [transport, open]);
+  }, [transport, forwarding]);
+
+  const multiActivity = outline.length > 1;
+  const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
+  const [view, setView] = useState<ChatView>(initialView);
+  const views = match?.studentCanChooseView ? chatViews(multiActivity) : [initialView];
+  const dividerLabel = useMemo(() => outlineDividerLabel(outline), [outline]);
+  const current = useMemo(
+    () => (typeof activityId === "number" ? { activityId, pageId: page.id } : undefined), [activityId, page.id]);
+  const viewProps = offeringConversation
+    ? { view, views, onViewChange: setView, current, dividerLabel }
+    : {};
 
   // Scope line prepended to the copied transcript so a pasted conversation is self-describing.
   // (Only used for copy output; the visible header stays "Ask the Tutor".) The page number comes from
@@ -115,17 +174,26 @@ export const ChatSidebar: React.FC<IProps> = (props) => {
   // "Page N of M" can never disagree.
   const pageTitle = page.name?.trim();
   const pageLabel = hints.pageNumber != null ? `, Page ${hints.pageNumber}` : "";
-  const transcriptTitle = pageTitle
+  const pageTranscriptTitle = pageTitle
     ? `${activity.name}${pageLabel}: ${pageTitle}`
     : `${activity.name}${pageLabel}`;
+  const shown = offeringConversation ? view : "page";
+  const transcriptTitle = shown === "page" ? pageTranscriptTitle
+    : shown === "activity" ? activity.name
+    : hints.sequenceTitle ?? activity.name;
 
-  // Default to closed whenever the conversation swaps (page nav) or the wrapper changes. Mark the
-  // close as nav-driven so focus is NOT yanked to the launcher (see the focus effect).
+  // A page change closes the panel for a per-page conversation, and in the page view, since what it
+  // shows changes with the page; the wider views keep it open across the activity's pages. Marked
+  // as nav-driven so focus is NOT yanked to the launcher (see the focus effect). The view is read
+  // through a ref so switching views never closes the panel.
   const closedByNav = useRef(false);
+  const closesOnPageChange = useRef(false);
+  closesOnPageChange.current = !offeringConversation || view === "page";
   useEffect(() => {
+    if (!closesOnPageChange.current) return;
     closedByNav.current = true;
     setOpen(false);
-  }, [activityId, page.id, push]);
+  }, [page.id]);
 
   // Focus management: on a user-initiated open, focus lands on the composer input (autofocused by
   // <Chat> on mount), which sits inside this labeled panel. On a user-initiated close, restore focus
@@ -181,7 +249,8 @@ export const ChatSidebar: React.FC<IProps> = (props) => {
       onKeyDown={e => { if (e.key === "Escape") setOpen(false); }}
       data-cy="chat-sidebar"
     >
-      <Chat chat={chat} onClose={() => setOpen(false)} closeLabel="Close chat" transcriptTitle={transcriptTitle} />
+      <Chat chat={chat} onClose={() => setOpen(false)} closeLabel="Close chat" transcriptTitle={transcriptTitle}
+        intro={match?.intro} {...viewProps} />
     </div>
   );
 };

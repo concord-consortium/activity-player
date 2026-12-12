@@ -1,9 +1,10 @@
-// Cross-component bridge for forwarding interactive logs into the active page chat.
+// Cross-component bridge for forwarding interactive logs into the active chat.
 //
 // `managed-interactive`'s `handleLog` lives in a different subtree from the ChatSidebar, so the
-// mounted transport registers itself here as the single "active log sink" for the current page.
+// mounted transport registers itself here as the single "active log sink" while it forwards logs.
 // handleLog builds an (MC-enriched, spam-filtered) payload and hands it to the sink. When no chat
-// is mounted (flag off, unsupported page, etc.) there is no sink and forwarding is a no-op.
+// is forwarding (flag off, unsupported page, panel closed, etc.) there is no sink and forwarding is
+// a no-op.
 
 export interface ChatLogPayload {
   interactive_id: string;
@@ -11,10 +12,15 @@ export interface ChatLogPayload {
   action: string;
   value?: unknown;
   data?: unknown;
+  // The page and page visit the emitting interactive was on when the log was queued.
+  pageId?: number;
+  pageVisitId?: string;
 }
 
 export interface ChatLogSink {
   forwardLog(payload: ChatLogPayload): void;
+  currentPageId?(): number;
+  currentPageVisitId?(): string;
 }
 
 // Viewport-visibility log actions emitted by the shared interactive runtime (not by any sim's domain
@@ -73,11 +79,12 @@ export const buildForwardedLog = (params: {
 // per-log Firestore write and function invocation, and a steady trickle at idle bills a turn each time.
 export const kLogCoalesceMs = 3000;
 
-// Keyed by interactive AND action: a burst of the same action (a slider dragged across its range)
-// collapses to one forwarded doc carrying the latest state, while two genuinely different actions
-// from the same interactive both survive. Keying on the interactive alone would silently discard the
-// earlier of two distinct actions.
-const coalesceKey = (payload: ChatLogPayload): string => `${payload.interactive_id}::${payload.action}`;
+// Keyed by page visit, interactive AND action: a burst of the same action (a slider dragged across
+// its range) collapses to one forwarded doc carrying the latest state, while two genuinely
+// different actions from the same interactive both survive. Keying on the interactive alone would
+// silently discard the earlier of two distinct actions.
+const coalesceKey = (payload: ChatLogPayload): string =>
+  `${payload.pageVisitId ?? ""}::${payload.interactive_id}::${payload.action}`;
 
 interface PendingLog {
   payload: ChatLogPayload;
@@ -112,8 +119,15 @@ export const forwardInteractiveLog = (params: {
 }): void => {
   const sink = getChatLogSink();
   if (!sink) return;
-  const payload = buildForwardedLog(params);
-  if (!payload) return;
+  const built = buildForwardedLog(params);
+  if (!built) return;
+  // Stamped now: only the current page's interactives are mounted, so the log came from it, and a
+  // page change before the coalesce window closes must not move it to the next page.
+  const pageId = sink.currentPageId?.();
+  const pageVisitId = sink.currentPageVisitId?.();
+  const payload: ChatLogPayload = {
+    ...built, ...(pageId != null ? { pageId } : {}), ...(pageVisitId != null ? { pageVisitId } : {}),
+  };
   const key = coalesceKey(payload);
   const entry = pendingLogs.get(key);
   if (entry) {

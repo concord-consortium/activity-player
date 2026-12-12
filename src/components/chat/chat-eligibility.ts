@@ -1,34 +1,38 @@
 // Identity gate + path inputs for live chat.
 //
-// The conversation `{key}` is `learnerKey ?? runKey`. `learnerKey` is populated only for
-// authenticated learners; teachers/researchers have no valid `{key}` and every chat write is
-// rejected by both rule branches. Anonymous PREVIEW runs go offline (disableNetwork()) so the
-// trigger never fires — and "preview" is too short for the anonymous rules (`run_key` > 10 chars).
+// A learner's conversation is keyed on the Firebase uid and the offering; an anonymous run's on its
+// run key. `learnerKey` is populated only for authenticated learners, so teachers/researchers get
+// no identity, and every chat write from them would be rejected by the rules anyway. Anonymous
+// PREVIEW runs go offline (disableNetwork()) so the trigger never fires, and "preview" is too short
+// for the anonymous rules (`run_key` > 10 chars).
 // So live chat is for authenticated learners and real online anonymous runs ONLY.
 import { IPortalData, IAnonymousPortalData } from "../../portal-types";
 
 // Owner fields carried on every browser-written chat doc — the subset of the identity fields `answers`
 // docs carry that chat scopes/ownership-checks on (snake_case, value-checked against the auth token by
-// the Firestore rules). `answers` docs carry additional context fields (e.g. `resource_link_id`) that
-// chat does not need.
+// the Firestore rules).
 export interface ChatOwnerFields {
   run_key?: string;
   platform_user_id?: string;
   platform_id?: string;
   context_id?: string;
+  resource_link_id?: string;
 }
 
 export interface ChatIdentity {
   source: string;              // {source} = database.sourceKey
-  key: string;                 // {key} = learnerKey ?? runKey
+  runKey?: string;             // an anonymous run's run key: its conversation {key}
   ownerFields: ChatOwnerFields;
-  activityUrl?: string;        // public activity/sequence URL the function fetches server-side
+  activityUrl?: string;        // activity/sequence URL; the backend uses only its host
+  // An authenticated learner's conversation is keyed on the Firebase uid and the offering.
+  learner?: { uid: string; offeringId: string };
 }
 
 const kMinRunKeyLength = 10; // anonymousCreate() requires run_key > 10 chars
 
 export function getChatIdentity(
-  portalData: IPortalData | IAnonymousPortalData | null | undefined
+  portalData: IPortalData | IAnonymousPortalData | null | undefined,
+  uid?: string
 ): ChatIdentity | null {
   if (!portalData) return null;
 
@@ -38,21 +42,24 @@ export function getChatIdentity(
     if (!runKey || runKey === "preview" || runKey.length <= kMinRunKeyLength) return null;
     return {
       source: portalData.database.sourceKey,
-      key: runKey,
+      runKey,
       ownerFields: { run_key: runKey },
       activityUrl: portalData.resourceUrl,
     };
   }
 
-  // authenticated: learners only
-  if (portalData.userType !== "learner" || !portalData.learnerKey) return null;
+  // authenticated: signed-in learners in an offering only, since the conversation path needs the uid
+  // and the offering
+  if (portalData.userType !== "learner" || !portalData.learnerKey || !uid || !portalData.resourceLinkId) {
+    return null;
+  }
   return {
     source: portalData.database.sourceKey,
-    key: portalData.learnerKey,
     ownerFields: {
       platform_user_id: portalData.platformUserId?.toString(),
       platform_id: portalData.platformId,
       context_id: portalData.contextId,
+      resource_link_id: portalData.resourceLinkId,
     },
     // resourceUrl, NOT offering.activityUrl. The offering's `activity_url` is the Portal's LAUNCH url
     // (`https://activity-player.concord.org/?activity=<encoded authoring url>`), whose host is not on the
@@ -62,6 +69,7 @@ export function getChatIdentity(
     // and never validates this field, which is what masked it in production. resourceUrl is the same
     // getResourceUrl() value the anonymous branch sends, and it resolves to the authoring URL.
     activityUrl: portalData.resourceUrl,
+    learner: { uid, offeringId: portalData.resourceLinkId },
   };
 }
 

@@ -6,8 +6,9 @@
 import { Activity, Page } from "../../types";
 import { assemblePageContext, renderPageContext, OrientationHints } from "../../utilities/chat-context";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import { ChatDelivery, ChatHighlight, RecoveryAction } from "./chat-contract";
 
-// Authoritative per-conversation status, mirrored from the per-page parent doc in the live path.
+// Authoritative per-conversation status, mirrored from the parent doc in the live path.
 export type ChatStatus = "idle" | "generating" | "error";
 
 // A segment of a debug turn's body: `note` is explanatory wrapper text; `payload` is the verbatim
@@ -20,10 +21,17 @@ export interface DebugSegment {
 
 export interface ChatTurn {
   id: string;
-  sender: "user" | "assistant";
+  sender: "user" | "assistant" | "system";
   text: string;
   // optimistic user turn not yet confirmed by the backend (live path only)
   pending?: boolean;
+  activityId?: number;
+  pageId?: number;
+  highlights?: ChatHighlight[];
+  // A past message that is never a new arrival: it neither scrolls the panel nor is announced.
+  quiet?: boolean;
+  // A reply to something before the student's latest message, so it is never announced as its answer.
+  answersEarlier?: boolean;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
   // renders these as a distinct diagnostic panel rather than a tutor bubble, and excludes them from
   // the "Tutor said:" live-region announcement. Absent on all live-path turns.
@@ -36,17 +44,31 @@ export interface ChatTurn {
 // Join debug segments into the flat `text` used for copy + text assertions (blank line between).
 const segmentsToText = (segments: DebugSegment[]): string => segments.map(s => s.text).join("\n\n");
 
+export interface ChatConversationState {
+  status: ChatStatus;
+  // the parent's errorCode, or a client code from chat-contract
+  errorCode?: string;
+  delivery?: ChatDelivery;
+  // the recovery row shows: a delivery is present and its turn is no longer in progress
+  recoveryOffered: boolean;
+}
+
+export const kIdleState: ChatConversationState = { status: "idle", recoveryOffered: false };
+
 export interface ChatTransport {
-  // Subscribe to turn + status changes. Implementations should immediately emit current state.
+  // Subscribe to turn + state changes. Implementations should immediately emit current state.
   // Returns an unsubscribe function.
-  subscribe(onTurns: (turns: ChatTurn[]) => void, onStatus: (status: ChatStatus) => void): () => void;
+  subscribe(onTurns: (turns: ChatTurn[]) => void, onState: (state: ChatConversationState) => void): () => void;
   // Write a user message (live path) / render what would be sent (debug path).
   sendUserMessage(text: string): Promise<void>;
-  // Start/stop forwarding interactive logs into THIS conversation. Deliberately separate from
-  // subscribe(): the sidebar keeps the subscription alive while closed (the launcher's pending dot
-  // needs it) but must NOT forward logs then — a closed panel that still wrote a log doc per
-  // interactive log billed an OpenAI turn for a conversation nobody was reading.
+  // Start/stop forwarding interactive logs into THIS conversation. Separate from subscribe(): the
+  // subscription stays alive while the panel is closed (the launcher's pending dot needs it), while
+  // logs are forwarded only when the panel is open or the assistant asks for them while closed.
   setLogForwarding(enabled: boolean): void;
+  // Ask the backend to act on the current delivery; absent on the dry run.
+  recover?(action: RecoveryAction): Promise<void>;
+  // Tells the transport the panel opened or closed or the page visit changed (live path only).
+  presentationChanged?(): void;
 }
 
 export interface DebugTransportOptions {
@@ -64,7 +86,7 @@ export class DebugTransport implements ChatTransport, ChatLogSink {
   private turns: ChatTurn[] = [];
   private status: ChatStatus = "idle";
   private turnListeners = new Set<(turns: ChatTurn[]) => void>();
-  private statusListeners = new Set<(status: ChatStatus) => void>();
+  private stateListeners = new Set<(state: ChatConversationState) => void>();
   private seq = 0;
 
   constructor(private options: DebugTransportOptions) {
@@ -118,22 +140,22 @@ export class DebugTransport implements ChatTransport, ChatLogSink {
     ];
   }
 
-  subscribe(onTurns: (turns: ChatTurn[]) => void, onStatus: (status: ChatStatus) => void): () => void {
+  subscribe(onTurns: (turns: ChatTurn[]) => void, onState: (state: ChatConversationState) => void): () => void {
     this.turnListeners.add(onTurns);
-    this.statusListeners.add(onStatus);
+    this.stateListeners.add(onState);
     onTurns([...this.turns]);
-    onStatus(this.status);
+    onState({ status: this.status, recoveryOffered: false });
     return () => {
       this.turnListeners.delete(onTurns);
-      this.statusListeners.delete(onStatus);
+      this.stateListeners.delete(onState);
       // Belt-and-braces: the sidebar disables forwarding on close, but an unmount must never leave
       // a stale sink registered.
       unregisterChatLogSink(this);
     };
   }
 
-  // Registered only while the panel is open, so the dry-run view surfaces the would-be log payload
-  // exactly when the live path would actually write one.
+  // Driven by the sidebar exactly as for the live path, so the dry-run view surfaces the would-be log
+  // payload exactly when the live path would write one.
   setLogForwarding(enabled: boolean): void {
     if (enabled) {
       registerChatLogSink(this);
@@ -149,7 +171,7 @@ export class DebugTransport implements ChatTransport, ChatLogSink {
 
   private setStatus(status: ChatStatus) {
     this.status = status;
-    this.statusListeners.forEach(l => l(status));
+    this.stateListeners.forEach(l => l({ status, recoveryOffered: false }));
   }
 
   async sendUserMessage(text: string): Promise<void> {
