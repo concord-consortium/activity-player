@@ -192,19 +192,22 @@ The backend writes no student-facing text on any doc except `assistant.userText`
 | `blocked` | conflicting identity, damaged reservation, or a refusal that resending can't fix | "tell your teacher" message, no button | none | nothing; support resolves it |
 | `closed` | the provider ended the session | "Start a new chat" | `new_session` | clear the provider session, write a `new_session` notice, resume queued work under a new session. The ForeverLearning session is per class, so when it closes every conversation in that class gets `closed` ("Start a new chat") when next used by a typed turn, not only the one that hit it; a quiet turn (REPORT-216) instead moves the conversation to the class's open session with no notice |
 
-- The backend sets `delivery.state` from ForeverLearning's error `code`, not from the HTTP status (`learn-guide-errors.md`):
+- The backend sets `delivery.state` from ForeverLearning's error `code`, not from the HTTP status, except a 402 and a refusal whose code is missing or outside the table (`learn-guide-errors.md`; REPORT-214's `refusalFailure` and `streamFailure` in `fl/errors.ts`):
 
 | ForeverLearning `code` | `delivery.state` |
 |---|---|
 | `DEVELOPER_POLICY_BLOCKED` (403) | `failed`: a refused message the student continues past; it is never resent |
 | `DEVELOPER_INVALID_REQUEST` (400) | `failed`: resending the same body can never succeed, so the student continues past it (decided 2026-12-04) |
 | `DEVELOPER_OPERATION_REFUSED` (403) | never resent. ForeverLearning returns it alike for a closed session and for an unknown session or request id, so the backend checks the session (`GET /v1/session/status`, REPORT-214): `closed` when the session is closed; `blocked` when it is still active or the check fails |
-| `DEVELOPER_WORKLOAD_REVIEW_REQUIRED` (403), `REQUEST_FAILED` (409), other refusals before acceptance | `retryable` |
+| `DEVELOPER_WORKLOAD_REVIEW_REQUIRED` (403), `REQUEST_FAILED` (409) | `retryable` |
 | `DEVELOPER_MISUSE_COOLDOWN` (429), `DEVELOPER_MISUSE_REVIEW_REQUIRED` (403) | `retryable`: ForeverLearning has paused the student; the conversation is not locked, and a retry works once the pause ends |
 | `DEVELOPER_WORKSPACE_NOT_READY` (503), 402 (balance or key budget used up) | `retryable`: nothing was accepted, so a retry works once the workspace is fixed |
 | `REQUEST_IN_PROGRESS` (409), `DEVELOPER_UNAVAILABLE` (503) | `unknown` |
 | `IDEMPOTENCY_KEY_REUSED` (422) | `blocked` |
-| any other code, or none | `unknown` |
+| any other code, on a refusal below HTTP 500 | `retryable`: nothing was accepted, so a retry works (ForeverLearning, 2026-12-11) |
+| any other code, on a refusal from HTTP 500 | `unknown` |
+| any other code, or none, in a stream `error` event | `unknown`, with the code `DELIVERY_UNCONFIRMED` |
+| no code, on a refusal | `unknown`, with the code `HTTP_<status>` (402 excepted, above) |
 
 - A control is valid only if its owner fields match the parent's, its `recoveryId` equals the current `delivery.id` and its `action` is the one offered for the current state; otherwise the backend marks it `stale_or_invalid` and changes no `delivery`, cursor or provider state, then drains as usual.
 - While a turn is dispatched the backend may hold `delivery.state:"unknown"` (code `REQUEST_PENDING`) with `status:"generating"`; AP shows the recovery row only once the status leaves `generating` or AP's reply timeout elapses. The typing indicator shows only while the student's own message is unanswered, so a turn started by logs alone shows neither.
@@ -224,7 +227,7 @@ Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim,
 |---|---|---|
 | `REQUEST_PENDING` | `delivery.code` | request dispatched, outcome not yet known (`unknown`) |
 | `DELIVERY_UNCONFIRMED` | `delivery.code` | outcome could not be confirmed (`unknown`, or `blocked` without a reservation) |
-| ForeverLearning's error codes | `delivery.code` | passed through as sent (for example `DEVELOPER_POLICY_BLOCKED`); C5 maps them to states |
+| ForeverLearning's error codes | `delivery.code` | passed through as sent (for example `DEVELOPER_POLICY_BLOCKED`), except an unlisted code in a stream `error` event, which C5 records as `DELIVERY_UNCONFIRMED`; C5 maps them to states |
 | `HTTP_<status>` | `delivery.code` | an HTTP failure with no ForeverLearning code (`unknown`; `HTTP_402` is `retryable`, as C5 maps 402) |
 | `ACTIVITY_FETCH_FAILED` | `errorCode` | the activity could not be fetched, parsed or allowed (`fetch-activity.ts` failures) |
 | `PAGE_NOT_FOUND` | `errorCode` | the message's `pageId` matches no visible page (`findPage`) |
