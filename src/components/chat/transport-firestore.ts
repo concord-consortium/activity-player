@@ -169,6 +169,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
 
   private lastUserId?: string;
   private holdingReply = false;
+  private replyWaiting = false;
   private docs: MessageDoc[] = [];
   // Receipt targets (by receiptKey) this transport reserved, and every receipt it has written, so each is
   // written once.
@@ -200,6 +201,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   // Replies seen in a snapshot, and whether the first messages snapshot (the history) has been read, so only a
   // reply that arrives in a later snapshot is a new arrival.
   private seenReplies = new Set<string>();
+  private historyReplies = new Set<string>();
   private historyRead = false;
   private learnerRequests = new Map<string, LearnerRequest>();
   private saveBeforeTurn = false;
@@ -228,6 +230,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.recoveryOffered = recoveryOffered;
     const state: ChatConversationState = {
       status, recoveryOffered, ...(errorCode ? { errorCode } : {}), ...(delivery ? { delivery } : {}),
+      ...(this.replyWaiting ? { replyWaiting: true } : {}),
     };
     this.onState?.(state);
     this.failUnansweredTurn();
@@ -377,6 +380,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     let lastUserId: string | undefined;
     const userIdxs: number[] = [];
     let holding = false;
+    let waiting = false;
     docs.forEach((doc, idx) => {
       const d = doc.data;
       if (d.kind === "user" || d.kind === "interactive") {
@@ -426,8 +430,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         }
         const arrived = this.historyRead && !this.seenReplies.has(doc.id);
         this.seenReplies.add(doc.id);
+        if (!this.historyRead) this.historyReplies.add(doc.id);
         if (helpLine) turns.push(helpLine);
         if (!turn) return;
+        if (this.historyReplies.has(doc.id)) turn.fromHistory = true;
         if (sourceIdx < lastUserIdx && idx > lastUserIdx) turn.answersEarlier = true;
         const found = receipts.get(key);
         const shown = this.presentation(doc, found, byId, live, toWrite);
@@ -442,6 +448,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         if (shown === "held") {
           // Only a reply whose turn includes the student's own message keeps the typing indicator on.
           if (userIdxs.some(u => u > prevAnsweredIdx && u <= sourceIdx)) holding = true;
+          if (!found?.reserved) waiting = true;
         } else {
           if (shown === "quiet") this.quietReplies.add(doc.id);
           turns.push(shown === "quiet" ? { ...turn, quiet: true } : turn);
@@ -467,6 +474,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.awaitingReply = lastUserIdx > lastAnsweredIdx;
     userIdxs.forEach(idx => { if (idx <= lastAnsweredIdx) this.learnerRequests.delete(docs[idx].id); });
     this.holdingReply = holding;
+    this.replyWaiting = waiting;
     this.lastUserId = lastUserId;
     this.updateReplyTimeout(this.awaitingReply ? lastUserId : undefined);
     this.onTurns?.(turns);
@@ -914,12 +922,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.pendingUserId = undefined;
     this.lastUserId = undefined;
     this.holdingReply = false;
+    this.replyWaiting = false;
     this.docs = [];
     this.messagesAttempts = 0;
     this.parentAttempts = 0;
     this.parentStopped = false;
     this.quietReplies.clear();
     this.seenReplies.clear();
+    this.historyReplies.clear();
     this.historyRead = false;
     this.unsubHost?.();
     const unsubStatus = addReplyStatusListener(this.onReplyStatus);

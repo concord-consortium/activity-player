@@ -177,6 +177,26 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });
 
+  // A reply that arrives while the panel is closed stays unread until the panel opens. A held reply is
+  // unread only while it waits, so one that turns quiet first clears the dot.
+  const lastReplyId = useMemo(() => {
+    for (let i = chat.turns.length - 1; i >= 0; i--) {
+      const turn = chat.turns[i];
+      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet && !turn.fromHistory) return turn.id;
+    }
+    return undefined;
+  }, [chat.turns]);
+  const seenReplyId = useRef(lastReplyId);
+  const [replyUnread, setReplyUnread] = useState(false);
+  useEffect(() => { setReplyUnread(false); }, [transport]);
+  useEffect(() => {
+    const arrived = lastReplyId !== seenReplyId.current;
+    seenReplyId.current = lastReplyId;
+    if (open) setReplyUnread(false);
+    else if (arrived && lastReplyId) setReplyUnread(true);
+  }, [lastReplyId, open]);
+  const unread = !open && (replyUnread || !!chat.state.replyWaiting);
+
   // Interactive logs are forwarded while the panel is open, and for the life of the transport when
   // the assistant asks for them while closed. Keyed on `forwarding` rather than `open`, so toggling
   // the panel of such an assistant never unregisters the sink and discards queued logs.
@@ -263,20 +283,28 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
 
   if (!open) {
     return (
-      <button
-        ref={launcherRef}
-        type="button"
-        className={`chat-launcher ${push ? "push" : "overlay"}`}
-        aria-expanded={false}
-        aria-label="Open activity tutor chat"
-        onClick={() => setOpen(true)}
-        data-cy="chat-launcher"
-      >
-        <span aria-hidden="true">💬</span>
-        <span className="chat-launcher-label">Tutor</span>
-        {chat.pending &&
-          <span className="chat-launcher-unread" role="status" aria-label="Tutor is typing" data-cy="chat-launcher-unread" />}
-      </button>
+      <>
+        <button
+          ref={launcherRef}
+          type="button"
+          className={`chat-launcher ${push ? "push" : "overlay"}`}
+          aria-expanded={false}
+          aria-label={unread ? "Open activity tutor chat, new reply" : "Open activity tutor chat"}
+          onClick={() => setOpen(true)}
+          data-cy="chat-launcher"
+        >
+          <span aria-hidden="true">💬</span>
+          <span className="chat-launcher-label">Tutor</span>
+          {chat.pending &&
+            <span className="chat-launcher-unread" role="status" aria-label="Tutor is typing" data-cy="chat-launcher-unread" />}
+          {unread && <span className="chat-launcher-reply" aria-hidden="true" data-cy="chat-launcher-reply" />}
+        </button>
+        {/* Outside the button, whose aria-label would hide it. The text stays while the reply is unread:
+            emptying a live region at once can cut its announcement off. */}
+        <span className="chat-launcher-status" role="status" data-cy="chat-launcher-status">
+          {unread ? "New reply from the tutor" : ""}
+        </span>
+      </>
     );
   }
 

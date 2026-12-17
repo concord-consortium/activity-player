@@ -34,6 +34,8 @@ export interface ChatTurn {
   quiet?: boolean;
   // A reply to something before the student's latest message, so it is never announced as its answer.
   answersEarlier?: boolean;
+  // A reply already in the conversation when it loaded, so never counted as a new reply.
+  fromHistory?: true;
   // A student turn an interactive started, which may have no text.
   fromInteractive?: true;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
@@ -55,6 +57,8 @@ export interface ChatConversationState {
   delivery?: ChatDelivery;
   // the recovery row shows: a delivery is present and its turn is no longer in progress
   recoveryOffered: boolean;
+  // A reply on the current page visit waits for the panel to open before it is reserved and shown.
+  replyWaiting?: boolean;
 }
 
 export const kIdleState: ChatConversationState = { status: "idle", recoveryOffered: false };

@@ -287,8 +287,20 @@ describe("FirestoreTransport", () => {
     const last = turns[turns.length - 1];
     expect(last).toEqual([
       { id: "u1", sender: "user", text: "hi", pending: false },
-      { id: "a1", sender: "assistant", text: "hello there" },
+      { id: "a1", sender: "assistant", text: "hello there", fromHistory: true },
     ]);
+    transport.dispose();
+  });
+
+  it("marks only the replies in the first snapshot as history, in every later snapshot too", () => {
+    const transport = makeTransport();
+    const turns: ChatTurn[][] = [];
+    transport.subscribe(t => turns.push(t), () => undefined);
+    const old = [{ id: "u1", data: { kind: "user", text: "hi" } }, { id: "a1", data: { kind: "assistant", userText: "one" } }];
+    emitMessages(old);
+    emitMessages([...old, { id: "a2", data: { kind: "assistant", userText: "two" } }]);
+    const last = turns[turns.length - 1];
+    expect(last.map(t => [t.id, t.fromHistory])).toEqual([["u1", undefined], ["a1", true], ["a2", undefined]]);
     transport.dispose();
   });
 
@@ -1017,6 +1029,47 @@ describe("FirestoreTransport", () => {
       transport.presentationChanged();
       expect(statuses()).toEqual(["reserved"]);
       transport.dispose();
+    });
+
+    describe("a reply waiting", () => {
+      const waiting = () => states[states.length - 1].replyWaiting;
+
+      it("is reported while a held reply on the current visit is not yet reserved", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user]);
+        expect(waiting()).toBeUndefined();
+        emitMessages([user, reply()]);
+        expect(waiting()).toBe(true);
+        open();
+        transport.presentationChanged();
+        expect(statuses()).toEqual(["reserved"]);
+        emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+        expect(waiting()).toBeUndefined();
+        transport.dispose();
+      });
+
+      it("ends when the held reply turns quiet after a page change", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        expect(waiting()).toBe(true);
+        live = { ...live, pageVisitId: "visit-2" };
+        transport.presentationChanged();
+        expect(waiting()).toBeUndefined();
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        transport.dispose();
+      });
+
+      it("is never reported for a reply that needs no reservation", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user]);
+        emitMessages([user, reply({ needsReservation: undefined })]);
+        expect(lastTurns().map(t => t.id)).toEqual(["u1", "a1"]);
+        expect(states.some(st => st.replyWaiting)).toBe(false);
+        transport.dispose();
+      });
     });
 
     it("holds a reply to a log-started turn without the typing indicator", () => {
@@ -2121,6 +2174,7 @@ describe("FirestoreTransport", () => {
       let turnId: string;
       let turnDoc: { id: string; data: any };
       let turns: ChatTurn[][];
+      let states: ChatConversationState[];
       let sendReply: jest.SpyInstance;
       const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
       const replies = () => phone.postsOf("aiReply").map(p => p.content);
@@ -2144,7 +2198,8 @@ describe("FirestoreTransport", () => {
         hostDeclaring();
         transport = makeLearnerTransport();
         turns = [];
-        transport.subscribe(t => turns.push(t), () => undefined);
+        states = [];
+        transport.subscribe(t => turns.push(t), st => states.push(st));
         setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
         phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo, text, context: { wind: 4 } });
         await settle();
@@ -2174,6 +2229,18 @@ describe("FirestoreTransport", () => {
         phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
         jest.advanceTimersByTime(kReplyTimeoutMs);
         expect(statuses()).toEqual([]);
+      });
+
+      it("maps a held reply that arrives while the panel is closed as a quiet turn, never waiting for the panel", async () => {
+        await begin();
+        expect(live.panelOpen).toBeFalsy();
+        await deliver();
+        await deliver(reply({ needsReservation: true }));
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1"]);
+        expect(lastTurns()[1]).toMatchObject({ sender: "assistant", quiet: true });
+        expect(lastTurns()[1].fromHistory).toBeUndefined();
+        expect(states.length).toBeGreaterThan(0);
+        expect(states.some(st => st.replyWaiting)).toBe(false);
       });
 
       it("sends a silent reply once as noReply", async () => {

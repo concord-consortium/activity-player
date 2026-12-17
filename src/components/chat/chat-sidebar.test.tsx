@@ -35,6 +35,9 @@ const answerForwardingCalls: boolean[] = [];
 let presentationChanges = 0;
 // The listener the panel's directive presenter subscribed with, standing in for a reply shown as a new arrival.
 let presentReply: ((reply: IPresentedReply) => void) | undefined;
+// The latest subscriber's callbacks, standing in for the transport's snapshots.
+let emitTurns: (turns: ChatTurn[]) => void = () => undefined;
+let emitState: (state: ChatConversationState) => void = () => undefined;
 jest.mock("./transport-firestore", () => {
   const forwarder = jest.requireActual("./chat-log-forwarder");
   return {
@@ -42,6 +45,7 @@ jest.mock("./transport-firestore", () => {
       constructed.push(opts);
       const transport: any = {
         subscribe: (onTurns: (t: ChatTurn[]) => void, onState: (s: ChatConversationState) => void) => {
+          emitTurns = onTurns; emitState = onState;
           onTurns([]); onState({ status: "idle", recoveryOffered: false });
           return () => forwarder.unregisterChatLogSink(transport);
         },
@@ -701,6 +705,110 @@ describe("ChatSidebar on the live path", () => {
     expect(typing()).toBe(true);
     act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
     expect(typing()).toBe(false);
+  });
+
+  describe("unread indicator", () => {
+    const kOpenName = "Open activity tutor chat";
+    const kUnreadName = "Open activity tutor chat, new reply";
+    const kAnnouncement = "New reply from the tutor";
+    const question: ChatTurn = { id: "u1", sender: "user", text: "Why?" };
+    const answer: ChatTurn = { id: "a1", sender: "assistant", text: "Because." };
+    const send = (turns: ChatTurn[]) => act(() => { emitTurns(turns); });
+    const waiting = (replyWaiting: boolean) =>
+      act(() => { emitState({ status: "idle", recoveryOffered: false, replyWaiting }); });
+    const launcher = () => screen.getByTestId("chat-launcher");
+    const dot = () => screen.queryByTestId("chat-launcher-reply");
+    const status = () => screen.getByTestId("chat-launcher-status");
+    const expectRead = () => {
+      expect(dot()).toBeNull();
+      expect(status()).toHaveTextContent(/^$/);
+      expect(launcher()).toHaveAttribute("aria-label", kOpenName);
+    };
+    const expectUnread = () => {
+      expect(dot()).toBeInTheDocument();
+      expect(status()).toHaveTextContent(kAnnouncement);
+      expect(launcher()).toHaveAttribute("aria-label", kUnreadName);
+    };
+    const close = () => act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+    const mount = async (props: ILiveProps = {}) => {
+      mockMatch.mockResolvedValue(match({ view: "activity" }));
+      const result = render(liveSidebar(props));
+      await settle();
+      return result;
+    };
+
+    it("sets the dot, the announcement and the launcher's name for a reply that arrives while closed, and opening clears them", async () => {
+      await mount();
+      send([question]);
+      expectRead();
+      send([question, answer]);
+      expectUnread();
+      expect(status()).toHaveAttribute("role", "status");
+      expect(launcher()).not.toContainElement(status());
+      expect(document.activeElement).toBe(document.body);
+      openChat();
+      expect(dot()).toBeNull();
+      close();
+      expectRead();
+    });
+
+    it("sets nothing for a reply in the history, a quiet reply, a debug turn or one that arrived while open", async () => {
+      await mount();
+      send([{ ...answer, id: "h1", fromHistory: true }]);
+      expectRead();
+      send([{ ...answer, id: "h1", fromHistory: true }, question, { ...answer, quiet: true }]);
+      expectRead();
+      send([question, { ...answer, id: "d1", variant: "debug" }]);
+      expectRead();
+      openChat();
+      send([question, answer]);
+      close();
+      expectRead();
+      send([question, answer, { ...question, id: "u2" }]);
+      expectRead();
+    });
+
+    it("sets the dot for a reply waiting for the panel, and clears it when the reply stops waiting first", async () => {
+      await mount();
+      waiting(true);
+      expectUnread();
+      waiting(false);
+      expectRead();
+      waiting(true);
+      openChat();
+      expect(dot()).toBeNull();
+    });
+
+    it("keeps the dot for an arrived reply when a waiting reply turns quiet", async () => {
+      await mount();
+      send([question, answer]);
+      waiting(true);
+      waiting(false);
+      expectUnread();
+    });
+
+    it("clears the dot when a page change brings an anonymous run's next conversation", async () => {
+      const { rerender } = await mount({ identity: anonymousIdentity, p: page1 });
+      send([question, answer]);
+      expectUnread();
+      rerender(liveSidebar({ identity: anonymousIdentity, p: page2 }));
+      await settle();
+      expect(constructed).toHaveLength(2);
+      expectRead();
+    });
+
+    it("draws the reply dot apart from the typing dot, each with its own name", async () => {
+      await mount();
+      send([question, answer]);
+      act(() => { emitState({ status: "generating", recoveryOffered: false }); });
+      const typing = screen.getByTestId("chat-launcher-unread");
+      expect(typing).toHaveAttribute("aria-label", "Tutor is typing");
+      expect(dot()).not.toBe(typing);
+      expect(dot()).toHaveAttribute("aria-hidden", "true");
+      expect(dot()).toHaveClass("chat-launcher-reply");
+      expect(typing).not.toHaveClass("chat-launcher-reply");
+      expect(launcher()).toHaveAttribute("aria-label", kUnreadName);
+    });
   });
 });
 

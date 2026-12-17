@@ -567,16 +567,16 @@ The panel already fits: it chooses recovery from `delivery.state` alone (`chat-c
 **Summary**: The closed launcher shows a reply-waiting dot and announces it once (R26, R29).
 
 **Files affected**:
-- `src/components/chat/transport.ts`: `ChatConversationState.replyWaiting?: boolean`.
+- `src/components/chat/transport.ts`: `ChatConversationState.replyWaiting?: boolean`, and `ChatTurn.fromHistory`, set on the replies of the first messages snapshot and kept in later ones, so the history a panel mounts with never counts as a new reply.
 - `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`: `replyWaiting` is true while a held reply (needing a reservation, not yet reserved) is bound to the current page visit.
 - `src/components/chat/chat-sidebar.tsx`, `chat-sidebar.scss`, `chat-sidebar.test.tsx`
 
 **Estimated diff size**: ~170 lines.
 
-- `ChatPanel` keeps `unread` state: set when the panel is closed and either the last non-quiet assistant turn's id changes or `state.replyWaiting` turns true; cleared when the panel opens and when `replyWaiting` turns false with no new non-quiet turn (the held reply became quiet). A ref holds the last seen turn id, so an effect on `[chat.turns, chat.state.replyWaiting, open]` compares ids without re-announcing.
-- Launcher: `{unread && <span className="chat-launcher-reply" data-cy="chat-launcher-reply" aria-hidden="true" />}` beside the typing dot, a different style (`chat-sidebar.scss`, a solid dot against the typing dot's pulse); the launcher's `aria-label` becomes "Open activity tutor chat, new reply" while `unread`; a visually hidden `role="status"` span rendered beside the launcher (not inside the button, whose name is its `aria-label`) holds "New reply from the tutor" while `unread` and is empty otherwise; a live region announces a change of its text, so the message is announced once per unread reply and staying in place does not repeat it, where emptying it right after the render can cut the announcement off in some screen readers. Focus never moves.
+- `ChatPanel` shows the dot when the panel is closed and either a non-quiet, non-history assistant turn arrived while it was closed (state, cleared when the panel opens and reset when the transport changes, so an anonymous run's next conversation starts clean) or `state.replyWaiting` is true (read directly, so a held reply turning quiet clears it without clearing a different reply that already arrived). A reply reserved but not yet granted is not waiting: the panel was open when it was reserved.
+- Launcher: `{unread && <span className="chat-launcher-reply" data-cy="chat-launcher-reply" aria-hidden="true" />}` beside the typing dot, a different style (`chat-sidebar.scss`: a larger white dot ringed in orange, against the typing dot's plain orange); the launcher's `aria-label` becomes "Open activity tutor chat, new reply" while `unread`; a visually hidden `role="status"` span rendered beside the launcher (not inside the button, whose name is its `aria-label`) holds "New reply from the tutor" while `unread` and is empty otherwise; a live region announces a change of its text, so the message is announced once per unread reply and staying in place does not repeat it, where emptying it right after the render can cut the announcement off in some screen readers. Focus never moves.
 
-Tests: a reply arriving while closed sets the dot, the status text and the label; opening clears all three; a quiet turn, an interactive reply and a reply while open set nothing; `replyWaiting` sets the dot, and its turning false before the panel opens clears it; the typing dot and the reply dot are separate elements with separate names.
+Tests: a reply arriving while closed sets the dot, the status text and the label; opening clears all three; a history reply, a quiet turn and a reply while open set nothing, and the transport marks a reply to an interactive's own turn quiet and never waiting; `replyWaiting` sets the dot, and its turning false before the panel opens clears it; the typing dot and the reply dot are separate elements with separate names.
 
 ---
 
