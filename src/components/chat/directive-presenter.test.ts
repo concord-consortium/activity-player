@@ -1,8 +1,10 @@
+import { GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
 import { DirectiveChannel, DirectivePresenter, IPresentedReply } from "./directive-presenter";
 import { FinalReceipt, IReceiptTarget } from "./receipts";
-import { ITargetedHighlight, ITutorDirective } from "./chat-contract";
+import { ITargetedHighlight, ITutorDirective, ITutorTour } from "./chat-contract";
 import {
-  addHostedInteractive, basisOf, removeHostedInteractive, resetInteractiveHostForTests, setHostedSupport
+  addHostedInteractive, addStepStatusListener, basisOf, guidanceManager, removeHostedInteractive,
+  resetInteractiveHostForTests, setHostedSupport, tourRunner
 } from "../interactive-host/interactive-host";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
@@ -13,7 +15,10 @@ const flush = async () => {
 };
 
 // A receipt channel that records calls, answers each reservation when the test says, and, as the transport
-// does, holds a final receipt until its grant and drops it on a refusal.
+// does, holds a final receipt until its grant and drops it on a refusal. Targets are named by their component,
+// and by `component/stepId` when they have a step id.
+const nameOf = (target: IReceiptTarget) => target.stepId ? `${target.component}/${target.stepId}` : target.component;
+
 class FakeChannel implements DirectiveChannel {
   public pageVisitId = "visit-1";
   public calls: string[] = [];
@@ -25,15 +30,21 @@ class FakeChannel implements DirectiveChannel {
   currentPageVisitId() { return this.pageVisitId; }
 
   reserve(target: IReceiptTarget) {
-    this.calls.push(`reserve ${target.component}`);
-    return new Promise<boolean>(resolve => this.answers.set(target.component, resolve));
+    this.calls.push(`reserve ${nameOf(target)}`);
+    return new Promise<boolean>(resolve => this.answers.set(nameOf(target), resolve));
   }
 
   report(target: IReceiptTarget, status: FinalReceipt) {
-    this.calls.push(`report ${target.component} ${status}`);
-    const granted = this.granted.get(target.component);
-    if (granted === true) this.written.push(`${target.component} ${status}`);
-    else if (granted === undefined) this.held.set(target.component, status);
+    const name = nameOf(target);
+    this.calls.push(`report ${name} ${status}`);
+    const granted = this.granted.get(name);
+    if (granted === true) this.written.push(`${name} ${status}`);
+    else if (granted === undefined) this.held.set(name, status);
+  }
+
+  dismiss(target: IReceiptTarget) {
+    this.calls.push(`dismiss ${nameOf(target)}`);
+    this.written.push(`${nameOf(target)} dismissed`);
   }
 
   answer(component: string, granted: boolean) {
@@ -79,6 +90,7 @@ describe("DirectivePresenter", () => {
     epoch = basisOf("wild")!.stateEpoch;
     channel = new FakeChannel();
     presenter = new DirectivePresenter(channel);
+    addStepStatusListener(presenter.onStepStatus);
   });
   afterEach(() => {
     presenter.dispose();
@@ -337,5 +349,290 @@ describe("DirectivePresenter", () => {
     presenter.present(reply([highlight("d1")], false));
     await flush();
     expect(shows()).toHaveLength(0);
+  });
+  describe("tours", () => {
+    let tourEnds: GuidanceTourEnd[];
+
+    const tour = (tourId = "t1", extra: Partial<ITutorTour> = {}): ITutorDirective => ({
+      kind: "tour",
+      tour: {
+        tourId, basis: { stateEpoch: epoch, stateCursor: "0" }, order: 0,
+        steps: ["start", "wind", "speed"].map((targetId, i) => ({
+          interactiveId: "wild", targetId, text: `Step ${i}`, advance: "button" as const, receiptStepId: `s${i}`,
+        })),
+        ...extra,
+      },
+    });
+    const stepAt = (i: number) => shows()[i].stepId as string;
+    // Runs t1 from a reserved reply up to the reservation of step `index`, each earlier step granted, shown and
+    // completed.
+    const runTo = async (index: number) => {
+      presenter.present(reply([tour()]));
+      await flush();
+      for (let i = 0; i < index; i++) {
+        channel.answer(`t1/s${i}`, true);
+        await flush();
+        status(stepAt(i), "shown");
+        status(stepAt(i), "completed");
+        await flush();
+      }
+      expect(channel.isReserving(`t1/s${index}`)).toBe(true);
+    };
+
+    beforeEach(() => {
+      declare("start", "wind", "speed");
+      tourEnds = [];
+      const start = tourRunner.start.bind(tourRunner);
+      jest.spyOn(tourRunner, "start").mockImplementation(t => {
+        const done = start(t);
+        void done.then((end: GuidanceTourEnd) => tourEnds.push(end));
+        return done;
+      });
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it("reserves each step just before it is shown, and reports it rendered once shown", async () => {
+      presenter.present(reply([tour()]));
+      await flush();
+      expect(channel.calls).toEqual(["reserve t1/s0"]);
+      expect(shows()).toHaveLength(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      expect(shows()).toEqual([{
+        stepId: expect.any(String), targetId: "start", text: "Step 0", advance: "button",
+        tour: { tourId: "t1", index: 0, count: 3 },
+      }]);
+      status(stepAt(0), "shown");
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 rendered"]);
+      expect(channel.calls).toEqual(["reserve t1/s0", "report t1/s0 rendered"]);
+      status(stepAt(0), "completed");
+      await flush();
+      expect(channel.calls).toEqual(["reserve t1/s0", "report t1/s0 rendered", "reserve t1/s1"]);
+      expect(shows()).toHaveLength(1);
+      channel.answer("t1/s1", true);
+      await flush();
+      expect(shows().map(s => s.targetId)).toEqual(["start", "wind"]);
+    });
+
+    it("binds each step's receipt to the reply, the tour and the step's own id", async () => {
+      const reserve = jest.spyOn(channel, "reserve");
+      await runTo(1);
+      expect(reserve).toHaveBeenLastCalledWith(
+        { replyId: "a1", component: "t1", stepId: "s1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 } });
+    });
+
+    it("is running while a step waits for its reservation", async () => {
+      presenter.present(reply([tour()]));
+      await flush();
+      expect(shows()).toHaveLength(0);
+      expect(tourRunner.running).toBe(true);
+    });
+
+    it("fails the tour at a refused step, showing nothing and writing nothing more", async () => {
+      await runTo(1);
+      const calls = [...channel.calls];
+      channel.answer("t1/s1", false);
+      await flush();
+      expect(shows()).toHaveLength(1);
+      expect(tourEnds).toEqual([{ status: "failed", index: 1, step: { status: "notPermitted" } }]);
+      expect(channel.calls).toEqual(calls);
+      expect(tourRunner.running).toBe(false);
+    });
+
+    it("writes stale and fails the tour when a step's recheck fails", async () => {
+      await runTo(1);
+      addHostedInteractive("wild", phone);
+      setHostedSupport("wild", { guidance: true });
+      declare("start", "wind", "speed");
+      channel.answer("t1/s1", true);
+      await flush();
+      expect(shows()).toHaveLength(1);
+      expect(channel.written).toEqual(["t1/s0 rendered", "t1/s1 stale"]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 1, step: { status: "notPermitted" } }]);
+    });
+
+    it("writes unavailable and fails the tour when a step's target is no longer declared", async () => {
+      await runTo(1);
+      declare("start", "speed");
+      channel.answer("t1/s1", true);
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 rendered", "t1/s1 unavailable"]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 1, step: { status: "notPermitted" } }]);
+    });
+
+    it("shows a step whose cursor advanced since the tour while the target is still declared", async () => {
+      await runTo(1);
+      setHostedSupport("wild", { guidance: true, aiConversation: true });
+      phone.fakeMessage("aiContext", { context: { started: true } });
+      expect(basisOf("wild")?.stateCursor).toBe("1");
+      channel.answer("t1/s1", true);
+      await flush();
+      expect(shows().map(s => s.targetId)).toEqual(["start", "wind"]);
+    });
+
+    it("writes one dismissed receipt for the tour, with an empty step id, when a step is dismissed", async () => {
+      const dismiss = jest.spyOn(channel, "dismiss");
+      await runTo(1);
+      channel.answer("t1/s1", true);
+      await flush();
+      status(stepAt(1), "shown");
+      status(stepAt(1), "dismissed");
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 rendered", "t1/s1 rendered", "t1 dismissed"]);
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      expect(dismiss).toHaveBeenCalledWith(
+        { replyId: "a1", component: "t1", stepId: "", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 } });
+      expect(tourEnds).toEqual([{ status: "dismissed", index: 1 }]);
+    });
+
+    it("reports rendered for a step whose first status is completed, and reserves the next", async () => {
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      status(stepAt(0), "completed");
+      await flush();
+      expect(channel.calls).toEqual(["reserve t1/s0", "report t1/s0 rendered", "reserve t1/s1"]);
+      expect(channel.written).toEqual(["t1/s0 rendered"]);
+    });
+
+    it("reports rendered for a step whose first status is dismissed, before the tour's dismissal", async () => {
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      status(stepAt(0), "dismissed");
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 rendered", "t1 dismissed"]);
+    });
+
+    it("takes a step's host id only from the step's own interactive", async () => {
+      const other = new MockInteractivePhone();
+      addHostedInteractive("other", other);
+      setHostedSupport("other", { guidance: true });
+      other.fakeMessage("guidanceTargets", { targets: [{ id: "go", label: "Go", visible: true }] });
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      expect(shows()).toHaveLength(1);
+      const unrelated = guidanceManager.showStep("other", { targetId: "go", text: "Go", advance: "button" });
+      other.fakeMessage("guidanceStepStatus", { stepId: unrelated.stepId, status: "shown" });
+      await flush();
+      expect(channel.written).toEqual([]);
+      status(stepAt(0), "shown");
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 rendered"]);
+    });
+
+    it("writes nothing for waiting, and neither advances nor fails the tour", async () => {
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      status(stepAt(0), "waiting");
+      jest.advanceTimersByTime(10000);
+      await flush();
+      expect(channel.calls).toEqual(["reserve t1/s0"]);
+      expect(shows()).toHaveLength(1);
+      expect(tourEnds).toEqual([]);
+      expect(tourRunner.running).toBe(true);
+    });
+
+    it.each([
+      ["cannotShow", "unavailable", () => status(stepAt(0), "cannotShow")],
+      ["timeout", "unavailable", () => jest.advanceTimersByTime(5000)],
+      ["gone", "stale", () => addHostedInteractive("wild", new MockInteractivePhone())],
+    ])("writes %s's receipt, %s, for the failing step", async (failure, receipt, act) => {
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      act();
+      await flush();
+      expect(channel.written).toEqual([`t1/s0 ${receipt}`]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 0, step: expect.objectContaining({ status: failure }) }]);
+    });
+
+    it("writes unavailable for a step in an interactive that does not support guidance", async () => {
+      setHostedSupport("wild", { guidance: false });
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      expect(shows()).toHaveLength(0);
+      expect(channel.written).toEqual(["t1/s0 unavailable"]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 0, step: { status: "unsupported" } }]);
+    });
+
+    it("on a page change during a step's reservation, writes stale for that step only once granted", async () => {
+      await runTo(1);
+      const posts = phone.posts.length;
+      presenter.pageVisitEnded();
+      channel.pageVisitId = "visit-2";
+      await flush();
+      expect(tourEnds).toEqual([{ status: "canceled", index: 1 }]);
+      expect(channel.written).toEqual(["t1/s0 rendered"]);
+      channel.answer("t1/s1", true);
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 rendered", "t1/s1 stale"]);
+      expect(channel.calls.filter(c => c.startsWith("report") || c.startsWith("dismiss")))
+        .toEqual(["report t1/s0 rendered", "report t1/s1 stale"]);
+      expect(phone.posts).toHaveLength(posts);
+    });
+
+    it("on a page change, takes the shown step down and writes nothing for steps never reserved", async () => {
+      await runTo(1);
+      channel.answer("t1/s1", true);
+      await flush();
+      status(stepAt(1), "shown");
+      presenter.pageVisitEnded();
+      await flush();
+      expect(ends()).toEqual([{ stepId: stepAt(1) }]);
+      expect(channel.written).toEqual(["t1/s0 rendered", "t1/s1 rendered"]);
+      expect(channel.calls.filter(c => c.includes("s2"))).toEqual([]);
+    });
+
+    it("cancels a running tour when another reply's tour arrives, writing stale for its reserved, unshown step", async () => {
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      expect(shows()).toHaveLength(1);
+      presenter.present({ ...reply([tour("t2")]), replyId: "a2" });
+      await flush();
+      expect(tourEnds).toEqual([{ status: "canceled", index: 0 }]);
+      expect(ends()).toEqual([{ stepId: stepAt(0) }]);
+      expect(channel.written).toEqual(["t1/s0 stale"]);
+      expect(channel.calls).toEqual(["reserve t1/s0", "report t1/s0 stale", "reserve t2/s0"]);
+    });
+
+    it("runs a tour from a reply without needsReservation with the rechecks and no receipts", async () => {
+      declare("start", "speed");
+      presenter.present(reply([tour()], false));
+      await flush();
+      status(stepAt(0), "shown");
+      status(stepAt(0), "completed");
+      await flush();
+      expect(shows()).toHaveLength(1);
+      expect(tourEnds).toEqual([{ status: "failed", index: 1, step: { status: "notPermitted" } }]);
+      expect(channel.calls).toEqual([]);
+    });
+
+    it("skips a tour whose id is over 64 characters with a warning and no receipt", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      const id = "t".repeat(65);
+      presenter.present(reply([tour(id)]));
+      await flush();
+      expect(channel.calls).toEqual([]);
+      expect(shows()).toHaveLength(0);
+      expect(tourEnds).toEqual([{ status: "failed", index: 0, step: { status: "notPermitted" } }]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(id));
+    });
+
+    it("shows a highlight after the reply's tour before it is over", async () => {
+      presenter.present(reply([tour(), highlight("d1")], false));
+      await flush();
+      for (let i = 0; i < 3; i++) {
+        status(stepAt(i), "completed");
+        await flush();
+      }
+      expect(tourEnds).toEqual([{ status: "completed" }]);
+      expect(shows().map(s => s.tour?.tourId ?? s.text)).toEqual(["t1", "t1", "t1", "Look at d1"]);
+    });
   });
 });

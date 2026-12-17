@@ -1761,6 +1761,18 @@ describe("FirestoreTransport", () => {
       jest.useRealTimers();
     });
 
+    it("writes a tour's dismissal once at its fixed final id, with no reservation of its own", async () => {
+      const tour = { ...target, component: "t1", stepId: "" };
+      transport.dismiss(tour);
+      transport.dismiss(tour);
+      await settle();
+      expect(messageAdds.filter(d => d.kind === "receipt")).toEqual([{
+        kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "t1", stepId: "",
+        status: "dismissed", pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...kLearnerOwner,
+      }]);
+      expect(messageSetIds).toEqual(["a1:t1::final"]);
+    });
+
     it("writes unknown on load for a granted directive reservation with no final receipt", async () => {
       emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
       await settle();

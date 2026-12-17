@@ -1,7 +1,7 @@
 import { Logger } from "../../lib/logger";
+import { logStepStatus } from "./guidance-log";
 import { addStepStatusListener, addHostedInteractive, basisOf, resetInteractiveHostForTests, setHostedSupport }
   from "./interactive-host";
-import { logStepStatus } from "./guidance-log";
 import { DirectiveChannel, DirectivePresenter } from "../chat/directive-presenter";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
@@ -15,6 +15,7 @@ const channel: DirectiveChannel = {
   currentPageVisitId: () => "visit-1",
   reserve: () => Promise.resolve(true),
   report: () => undefined,
+  dismiss: () => undefined,
 };
 
 describe("guidance step logs", () => {
@@ -50,8 +51,8 @@ describe("guidance step logs", () => {
     addHostedInteractive("wild", phone);
     setHostedSupport("wild", { guidance: true });
     phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
-    addStepStatusListener(logStepStatus);
     presenter = new DirectivePresenter(channel);
+    addStepStatusListener(presenter.onStepStatus);
   });
   afterEach(() => {
     presenter.dispose();
@@ -124,5 +125,96 @@ describe("guidance step logs", () => {
     presenter.pageVisitEnded();
     await flush();
     expect(logged()).toHaveLength(1);
+  });
+  describe("for tour steps", () => {
+    const kTourStep = { targetId: "start", tourId: "t1", count: 2, directiveId: "t1" };
+    const showTour = async () => {
+      presenter.present({
+        replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: true,
+        directives: [{ kind: "tour", tour: {
+          tourId: "t1", basis: basisOf("wild")!, order: 0,
+          steps: ["s0", "s1"].map(receiptStepId =>
+            ({ interactiveId: "wild", targetId: "start", text: "Press Start", advance: "button", receiptStepId })),
+        } }],
+      });
+      await flush();
+      expect(shows()).toHaveLength(1);
+    };
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it("logs each status with the tour, the step's position and its ids", async () => {
+      await showTour();
+      const first = shows()[0].stepId;
+      status("shown");
+      status("completed");
+      await flush();
+      expect(shows()).toHaveLength(2);
+      const second = shows()[1].stepId;
+      status("waiting");
+      await flush();
+      expect(logged()).toEqual([
+        { event: "TutorGuidanceStep", interactive_id: "wild",
+          parameters: { ...kTourStep, stepId: first, status: "shown", index: 0, directiveStepId: "s0" } },
+        { event: "TutorGuidanceStep", interactive_id: "wild",
+          parameters: { ...kTourStep, stepId: first, status: "completed", index: 0, directiveStepId: "s0" } },
+        { event: "TutorGuidanceStep", interactive_id: "wild",
+          parameters: { ...kTourStep, stepId: second, status: "waiting", index: 1, directiveStepId: "s1" } },
+      ]);
+    });
+
+    it("logs a host-side end by the tour and position, without a host step id", async () => {
+      await showTour();
+      jest.advanceTimersByTime(5000);
+      await flush();
+      expect(logged()).toEqual([{ event: "TutorGuidanceStep", interactive_id: "wild",
+        parameters: { ...kTourStep, status: "timeout", index: 0, directiveStepId: "s0" } }]);
+    });
+
+    it("logs ended when the page visit cancels the tour during a step", async () => {
+      await showTour();
+      status("shown");
+      presenter.pageVisitEnded();
+      await flush();
+      expect(logged().map(l => l.parameters.status)).toEqual(["shown", "ended"]);
+      expect(logged()[1].parameters).toEqual({ ...kTourStep, status: "ended", index: 0, directiveStepId: "s0" });
+    });
+
+    it("logs notPermitted, with no host step id, for a step whose reservation is refused", async () => {
+      const reserve = jest.spyOn(channel, "reserve")
+        .mockReturnValueOnce(Promise.resolve(true)).mockReturnValueOnce(Promise.resolve(false));
+      await showTour();
+      status("completed");
+      await flush();
+      expect(reserve).toHaveBeenCalledTimes(2);
+      expect(shows()).toHaveLength(1);
+      expect(logged().map(l => l.parameters.status)).toEqual(["completed", "notPermitted"]);
+      expect(logged()[1].parameters).toEqual({ ...kTourStep, status: "notPermitted", index: 1, directiveStepId: "s1" });
+    });
+
+    it("forgets a tour's steps once the tour is over", async () => {
+      await showTour();
+      const first = shows()[0].stepId;
+      status("completed");
+      await flush();
+      status("completed");
+      await flush();
+      expect(logged().map(l => l.parameters.status)).toEqual(["completed", "completed"]);
+      logStepStatus("wild", { stepId: first, status: "shown" });
+      expect(logged()[2].parameters).toEqual({ stepId: first, status: "shown" });
+    });
+
+    it("logs nothing for a step canceled while it waits for its reservation", async () => {
+      const reserve = jest.spyOn(channel, "reserve")
+        .mockReturnValueOnce(Promise.resolve(true)).mockReturnValueOnce(new Promise(() => undefined));
+      await showTour();
+      status("completed");
+      await flush();
+      expect(reserve).toHaveBeenCalledTimes(2);
+      presenter.pageVisitEnded();
+      await flush();
+      expect(shows()).toHaveLength(1);
+      expect(logged().map(l => l.parameters.status)).toEqual(["completed"]);
+    });
   });
 });

@@ -680,6 +680,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     else this.heldReports.set(key, { target, status });
   }
 
+  dismiss(target: IReceiptTarget): void {
+    this.writeReceipt(target, "dismissed");
+  }
+
   private settleTurn(turn: InteractiveTurn) {
     turn.settled = true;
     if (turn.timer) clearTimeout(turn.timer);

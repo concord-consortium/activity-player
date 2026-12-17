@@ -3,7 +3,7 @@
 // interactive: its state basis and when it was last active. The AI manager keeps each interactive's latest run.
 import { v4 as uuidv4 } from "uuid";
 import {
-  AiManager, AiTurnHandler, GuidanceManager, GuidanceTourRunner, IInteractivePhone
+  AiManager, AiTurnHandler, GuidanceManager, GuidanceTourRunner, GuidanceTourStepCheck, IInteractivePhone
 } from "@concord-consortium/interactive-api-host";
 import {
   IAiReplyStatusMessage, IGuidanceStepStatusMessage, IGuidanceTarget, JsonObject
@@ -27,6 +27,7 @@ const listeners = new Set<Listener>();
 const replyStatusListeners = new Set<ReplyStatusListener>();
 const stepStatusListeners = new Set<StepStatusListener>();
 let turnHandler: AiTurnHandler | undefined;
+let tourStepGate: GuidanceTourStepCheck | undefined;
 
 const changed = () => listeners.forEach(l => l());
 const touch = (id: string) => { const e = interactives.get(id); if (e) e.lastActiveAt = Date.now(); };
@@ -48,7 +49,9 @@ export const aiManager = new AiManager({
   onTurnRequest: (id, request) => turnHandler ? turnHandler(id, request) : { error: "unavailable" },
   onReplyStatus: (id, status) => replyStatusListeners.forEach(l => l(id, status)),
 });
-export const tourRunner = new GuidanceTourRunner(guidanceManager);
+export const tourRunner = new GuidanceTourRunner(guidanceManager, {
+  beforeStep: (step, position) => tourStepGate ? tourStepGate(step, position) : true,
+});
 
 // Called on every hello: an interactive that reloaded starts a new epoch.
 export function addHostedInteractive(id: string, phone: IInteractivePhone) {
@@ -96,6 +99,8 @@ export const setTurnHandler = (handler: AiTurnHandler) => {
   turnHandler = handler;
   return () => { if (turnHandler === handler) turnHandler = undefined; };
 };
+// Awaited before each tour step is shown; false fails the tour at that step.
+export const setTourStepGate = (gate: GuidanceTourStepCheck | undefined) => { tourStepGate = gate; };
 export const addReplyStatusListener = (l: ReplyStatusListener) => {
   replyStatusListeners.add(l);
   return () => { replyStatusListeners.delete(l); };
@@ -112,4 +117,5 @@ export function resetInteractiveHostForTests() {
   replyStatusListeners.clear();
   stepStatusListeners.clear();
   turnHandler = undefined;
+  tourStepGate = undefined;
 }

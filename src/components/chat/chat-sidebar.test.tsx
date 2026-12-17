@@ -47,6 +47,7 @@ jest.mock("./transport-firestore", () => {
         startInteractiveTurn: async () => ({ turnId: `turn-${constructed.length}` }),
         reserve: async () => true,
         report: () => undefined,
+        dismiss: () => undefined,
         currentPageVisitId: () => opts.getLive().pageVisitId,
         onReplyPresented: (listener: (reply: IPresentedReply) => void) => {
           presentReply = listener;
@@ -404,6 +405,39 @@ describe("ChatSidebar on the live path", () => {
     rerender(liveSidebar({ p: page2 }));
     await settle();
     expect(phone.postsOf("endGuidanceStep").map(p => p.content)).toEqual([{ stepId: shown[0].content.stepId }]);
+  });
+
+  it("logs a tour step's status with the tour's details through the presenter's listener", async () => {
+    mockMatch.mockResolvedValue(match());
+    render(liveSidebar());
+    await settle();
+    const phone = new MockInteractivePhone();
+    addHostedInteractive("wild", phone);
+    setHostedSupport("wild", { guidance: true });
+    phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+    await act(async () => {
+      presentReply?.({
+        replyId: "a1", needsReservation: false,
+        visit: { pageVisitId: constructed[0].getLive().pageVisitId, activityId: 1, pageId: page1.id },
+        directives: [{ kind: "tour", tour: {
+          tourId: "t1", basis: basisOf("wild")!, order: 0,
+          steps: [{ interactiveId: "wild", targetId: "start", text: "Press Start", advance: "button", receiptStepId: "s0" }],
+        } }],
+      });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    const shown = phone.postsOf("showGuidanceStep");
+    expect(shown).toHaveLength(1);
+    const log = jest.spyOn(Logger, "log").mockImplementation(() => undefined);
+    phone.fakeMessage("guidanceStepStatus", { stepId: shown[0].content.stepId, status: "shown" });
+    expect(log.mock.calls.map(([params]) => params)).toEqual([{
+      event: "TutorGuidanceStep", interactive_id: "wild",
+      parameters: {
+        stepId: shown[0].content.stepId, status: "shown", targetId: "start", tourId: "t1", index: 0, count: 1,
+        directiveId: "t1", directiveStepId: "s0",
+      },
+    }]);
+    log.mockRestore();
   });
 
   it("takes down a shown highlight on unmount and logs no step status after", async () => {

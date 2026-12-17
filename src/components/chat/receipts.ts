@@ -8,7 +8,7 @@ export interface IReplyVisit { pageVisitId: string; activityId: number; pageId: 
 export interface IReceiptTarget {
   replyId: string;          // the assistant doc's id (the receipt's sourceMessageId)
   component: string;        // "message", or a directive id
-  stepId: string;           // "" for a message or a highlight, a tour step's id otherwise
+  stepId: string;           // "" for a message, a highlight or a whole tour, a tour step's id otherwise
   visit: IReplyVisit;
 }
 
@@ -20,6 +20,9 @@ export interface ReceiptChannel {
   // Writes the target's one final receipt at its fixed id once the reservation's mayPresent is true; never
   // after false, and a second final receipt for the same target is ignored.
   report(target: IReceiptTarget, status: FinalReceipt): void;
+  // Writes `dismissed` at a whole tour's fixed final id. The tour has no reservation of its own: the student
+  // dismissed it from a step that was granted and shown.
+  dismiss(target: IReceiptTarget): void;
 }
 
 type ReceiptId = Pick<IReceiptTarget, "replyId" | "component" | "stepId">;

@@ -30,7 +30,6 @@ import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
 import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
 import { addStepStatusListener, setTurnHandler } from "../interactive-host/interactive-host";
-import { logStepStatus } from "../interactive-host/guidance-log";
 import { DirectivePresenter, directiveChannelOf } from "./directive-presenter";
 
 import "./chat-sidebar.scss";
@@ -154,14 +153,14 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     return setTurnHandler((id, request) => startInteractiveTurn.call(transport, id, request));
   }, [transport]);
 
-  // Shows the highlights of replies shown here inside the page's interactives, and logs their steps.
+  // Shows the highlights and tours of replies shown here inside the page's interactives, and logs their steps.
   const presenter = useMemo(() => {
     const channel = directiveChannelOf(transport);
     return channel && transport.onReplyPresented ? new DirectivePresenter(channel) : undefined;
   }, [transport]);
   useEffect(() => {
     if (!presenter || !transport.onReplyPresented) return;
-    const unlog = addStepStatusListener(logStepStatus);
+    const unlog = addStepStatusListener(presenter.onStepStatus);
     const unsubscribe = transport.onReplyPresented(reply => presenter.present(reply));
     return () => {
       unsubscribe();

@@ -51,3 +51,11 @@ export function logHostEnd(stepId: string, end: GuidanceStepEnd) {
   if (!details || !kHostEnds.includes(end.status)) return;
   logGuidanceStep({ ...details, stepId, status: end.status });
 }
+
+// Logs a tour step's end when the host decided it. The runner reports that end only in the tour's result, by
+// position, so the log carries no host step id.
+export function logTourStepEnd(details: IGuidanceStepDetails & { interactiveId: string }, end: { status: string }) {
+  if (kHostEnds.includes(end.status)) logGuidanceStep({ ...details, status: end.status });
+}
+
+export const untrackStep = (stepId: string) => { tracked.delete(stepId); };

@@ -1,11 +1,16 @@
-// Shows a reply's highlights inside interactives, one at a time and in order, once the reply itself was shown.
-// Each is rechecked against the page visit, the interactive's state basis and its declared targets, then shown;
-// for a reply that needs reservations it is reserved first and its result reported.
-import { GuidanceShowResult } from "@concord-consortium/interactive-api-host";
-import { basisOf, guidanceManager, isHosted, targetsOf } from "../interactive-host/interactive-host";
-import { logHostEnd, trackStep } from "../interactive-host/guidance-log";
+// Shows a reply's highlights and tours inside interactives, one at a time and in order, once the reply itself was
+// shown. Each highlight and tour step is rechecked against the page visit, the interactive's state basis and its
+// declared targets, then shown; for a reply that needs reservations it is reserved first and its result reported.
+import { GuidanceShowResult, GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
+import { IGuidanceStepStatusMessage } from "@concord-consortium/lara-interactive-api";
+import {
+  basisOf, guidanceManager, isHosted, setTourStepGate, targetsOf, tourRunner
+} from "../interactive-host/interactive-host";
+import {
+  IGuidanceStepDetails, logGuidanceStep, logHostEnd, logStepStatus, logTourStepEnd, trackStep, untrackStep
+} from "../interactive-host/guidance-log";
 import { FinalReceipt, fitsReceiptLimits, IReceiptTarget, IReplyVisit, ReceiptChannel, receiptKey } from "./receipts";
-import { IDirectiveBasis, ITargetedHighlight, ITutorDirective } from "./chat-contract";
+import { IDirectiveBasis, ITargetedHighlight, ITutorDirective, ITutorTour } from "./chat-contract";
 
 export interface IPresentedReply {
   replyId: string;
@@ -20,7 +25,7 @@ export interface DirectiveChannel extends ReceiptChannel {
 
 export const directiveChannelOf = (transport: object): DirectiveChannel | undefined => {
   const t = transport as Partial<DirectiveChannel>;
-  return typeof t.reserve === "function" && typeof t.report === "function"
+  return typeof t.reserve === "function" && typeof t.report === "function" && typeof t.dismiss === "function"
     && typeof t.currentPageVisitId === "function" ? t as DirectiveChannel : undefined;
 };
 
@@ -31,12 +36,27 @@ const kResultReceipt: Record<GuidanceShowResult["status"], FinalReceipt> = {
   gone: "stale", ended: "stale",
 };
 
+interface ITourStepState {
+  target?: IReceiptTarget;    // reserved, with no final receipt yet
+  passed?: boolean;           // its gate let the runner show it
+  hostId?: string;
+}
+
+interface ITourRun {
+  reply: IPresentedReply;
+  tour: ITutorTour;
+  steps: ITourStepState[];
+  // The step whose gate passed and whose host step id is not known yet.
+  awaitingHostId?: number;
+}
+
 export class DirectivePresenter {
   private queue: Array<{ reply: IPresentedReply; directive: ITutorDirective }> = [];
   private draining = false;
   // Bumped when the page visit ends, so work started on the old visit stops at its next await.
   private generation = 0;
   private active?: { end: () => void };
+  private tour?: ITourRun;
   // Reserved targets still waiting for the backend's answer.
   private awaiting = new Map<string, IReceiptTarget>();
   private disposed = false;
@@ -45,6 +65,8 @@ export class DirectivePresenter {
 
   present(reply: IPresentedReply) {
     if (this.disposed) return;
+    // A new tour replaces the running one.
+    if (this.tour && reply.directives.some(d => d.kind === "tour")) this.active?.end();
     reply.directives.forEach(directive => this.queue.push({ reply, directive }));
     if (this.draining || this.queue.length === 0) return;
     this.draining = true;
@@ -64,6 +86,12 @@ export class DirectivePresenter {
     this.awaiting.clear();
   }
 
+  // For addStepStatusListener: follows the running tour's steps, then logs the status.
+  onStepStatus = (interactiveId: string, status: IGuidanceStepStatusMessage) => {
+    if (this.tour) this.tourStepStatus(this.tour, interactiveId, status);
+    logStepStatus(interactiveId, status);
+  };
+
   dispose() {
     this.pageVisitEnded();
     this.disposed = true;
@@ -76,7 +104,7 @@ export class DirectivePresenter {
       if (directive.kind === "highlight") {
         await this.showHighlight(reply, directive.highlight, generation);
       } else {
-        console.warn(`tour ${directive.tour.tourId} skipped: tours are not shown yet`);
+        await this.showTour(reply, directive.tour);
       }
       next = generation === this.generation ? this.queue.shift() : undefined;
     }
@@ -122,5 +150,97 @@ export class DirectivePresenter {
     const end = await shown.finished;
     if (this.active === active) this.active = undefined;
     logHostEnd(shown.stepId, end);
+  }
+  private async showTour(reply: IPresentedReply, tour: ITutorTour) {
+    const run: ITourRun = { reply, tour, steps: tour.steps.map(() => ({})) };
+    this.tour = run;
+    setTourStepGate((_step, { index }) => this.tourStepGate(run, index));
+    const done = tourRunner.start({ tourId: tour.tourId, steps: tour.steps.map(({ receiptStepId, ...s }) => s) });
+    const active = { end: () => tourRunner.cancel() };
+    this.active = active;
+    const end = await done;
+    if (this.tour === run) this.tour = undefined;
+    if (this.active === active) this.active = undefined;
+    this.tourEnded(run, end);
+  }
+
+  private async tourStepGate(run: ITourRun, index: number): Promise<boolean> {
+    const { reply, tour } = run;
+    const step = tour.steps[index];
+    const state = run.steps[index];
+    if (reply.needsReservation) {
+      const target: IReceiptTarget = {
+        replyId: reply.replyId, component: tour.tourId, stepId: step.receiptStepId, visit: reply.visit,
+      };
+      if (!fitsReceiptLimits(target)) {
+        console.warn(`tour ${tour.tourId} step ${step.receiptStepId} is too long to report`);
+        return false;
+      }
+      state.target = target;
+      if (!(await this.channel.reserve(target))) return false;
+    }
+    const check = this.recheck(reply, step.interactiveId, step.targetId, tour.basis);
+    if (check !== "ok") {
+      this.closeTourStep(state, check);
+      return false;
+    }
+    state.passed = true;
+    run.awaitingHostId = index;
+    return true;
+  }
+
+  // The runner keeps each step's host id to itself. Directives run one at a time, so the first status from the
+  // step's interactive after its gate passed is that step's.
+  private tourStepStatus(run: ITourRun, interactiveId: string, { stepId, status }: IGuidanceStepStatusMessage) {
+    let index = run.steps.findIndex(s => s.hostId === stepId);
+    const awaiting = run.awaitingHostId;
+    if (index < 0 && awaiting !== undefined && run.tour.steps[awaiting].interactiveId === interactiveId) {
+      index = awaiting;
+      run.awaitingHostId = undefined;
+      run.steps[index].hostId = stepId;
+      trackStep(stepId, this.tourStepDetails(run, index));
+    }
+    if (index < 0) return;
+    // A completed or dismissed with no shown before it counts as shown.
+    if (status === "shown" || status === "completed" || status === "dismissed") {
+      this.closeTourStep(run.steps[index], "rendered");
+    }
+  }
+
+  private tourEnded(run: ITourRun, end: GuidanceTourEnd) {
+    const { reply, tour, steps } = run;
+    if (end.status === "dismissed") {
+      if (reply.needsReservation) {
+        this.channel.dismiss({ replyId: reply.replyId, component: tour.tourId, stepId: "", visit: reply.visit });
+      }
+    } else if (end.status === "canceled") {
+      steps.forEach(s => this.closeTourStep(s, "stale"));
+      if (steps[end.index].passed) logTourStepEnd(this.tourStepDetails(run, end.index), { status: "ended" });
+    } else if (end.status === "failed") {
+      const details = this.tourStepDetails(run, end.index);
+      if (end.step.status === "notPermitted") {
+        // The gate already wrote whatever receipt the step needs.
+        logGuidanceStep({ ...details, status: "notPermitted" });
+      } else {
+        // A step that fails a tour never completed, so its end is one of the show results.
+        this.closeTourStep(steps[end.index], kResultReceipt[end.step.status as GuidanceShowResult["status"]]);
+        logTourStepEnd(details, end.step);
+      }
+    }
+    steps.forEach(s => s.hostId && untrackStep(s.hostId));
+  }
+
+  private closeTourStep(state: ITourStepState, status: FinalReceipt) {
+    if (!state.target) return;
+    this.channel.report(state.target, status);
+    state.target = undefined;
+  }
+
+  private tourStepDetails({ tour }: ITourRun, index: number): IGuidanceStepDetails & { interactiveId: string } {
+    const { interactiveId, targetId, receiptStepId } = tour.steps[index];
+    return {
+      interactiveId, targetId, tourId: tour.tourId, index, count: tour.steps.length,
+      directiveId: tour.tourId, directiveStepId: receiptStepId,
+    };
   }
 }
