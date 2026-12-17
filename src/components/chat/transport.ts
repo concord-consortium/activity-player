@@ -77,6 +77,8 @@ export interface ChatTransport {
   presentationChanged?(): void;
   // Whether each turn first has the page's interactives save their answers (live path only).
   setSaveBeforeTurn?(on: boolean): void;
+  // Whether each saved question answer is also written to the conversation (live learner path only).
+  setAnswerForwarding?(on: boolean): void;
   // Writes a turn an interactive started (live path only).
   startInteractiveTurn?(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision>;
   // Calls the listener for each reply shown as a new arrival, whose directives may then be shown; returns an

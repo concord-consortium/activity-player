@@ -464,7 +464,7 @@ Tests: the lookup reads `uploadInteractiveState` as on only for `true` (absent, 
 - `src/components/chat/chat-answer-forwarder.ts` (new), `chat-answer-forwarder.test.ts` (new): `answerFieldsOf`, the answer sink and `prepareAnswerForward`.
 - `src/firebase-db.ts`, `src/firebase-db.test.ts`: `createOrUpdateAnswer` takes an optional `afterCommitIssued` callback, called once, synchronously, right after `batch.commit()` is issued.
 - `src/components/activity-page/managed-interactive/managed-interactive.tsx`, `managed-interactive.test.tsx`: `handleNewInteractiveState` calls `prepareAnswerForward` when the state arrives and passes the result to `createOrUpdateAnswer`.
-- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`, `chat-sidebar.tsx`: `writeAnswer` on the learner transport, and the sidebar registers it as the answer sink while `uploadInteractiveState` is on.
+- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`, `chat-sidebar.tsx`: `writeAnswer` on the learner transport (typed by the exported `ChatAnswerDoc`, and like `forwardLog` it calls `reviveParent()` after a write), and the sidebar registers it as the answer sink while `uploadInteractiveState` is on, through `setAnswerForwarding(on)` from the same effect that sets the save before a turn.
 
 **Estimated diff size**: ~240 lines (about 60% tests).
 
@@ -515,7 +515,7 @@ export const prepareAnswerForward = (answer: IExportableAnswerMetadata, authored
   if (!sink || !fields) return undefined;
   const place = { refId, pageId: sink.currentPageId(), pageVisitId: sink.currentPageVisitId() };
   return () => trackAnswerWrite(sink.writeAnswer({ ...place, ...fields })
-    .catch(e => console.warn("answer doc not written", e)));
+    .catch(e => console.warn("[chat] answer doc not written:", e?.message)));
 };
 ```
 

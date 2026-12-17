@@ -259,6 +259,45 @@ describe("Firestore", () => {
     expect(setMock.mock.calls[2][1]).toEqual({...anonymousAnswer, interactive_state_history_id: "test-history-id"});
   });
 
+  describe("createOrUpdateAnswer's afterCommitIssued", () => {
+    const embeddable = { ...DefaultManagedInteractive, ref_id: "123-ManagedInteractive" };
+    const answer = () => getAnswerWithMetadata({ answerType: "open_response_answer", answerText: "hi" }, embeddable);
+
+    it("runs once, right after the batch commit is issued and before the commit resolves", async () => {
+      setAnonymousPortalData({
+        type: "anonymous",
+        database: { appName: "report-service-dev", sourceKey: "localhost" },
+        resourceUrl: "http://example/resource",
+        toolId: "activity-player.concord.org",
+        toolUserId: "anonymous",
+        userType: "learner",
+        runKey: "fake-run-key"
+      });
+      const events: string[] = [];
+      let commit: () => void = () => undefined;
+      appMock.firestore().batch().commit.mockImplementationOnce(() => {
+        events.push("commit issued");
+        return new Promise<void>(resolve => { commit = () => { events.push("committed"); resolve(); }; });
+      });
+      const afterCommitIssued = jest.fn(() => { events.push("after"); });
+      const saved = createOrUpdateAnswer(answer(), undefined, afterCommitIssued);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(events).toEqual(["commit issued", "after"]);
+      commit();
+      await saved;
+      expect(events).toEqual(["commit issued", "after", "committed"]);
+      expect(afterCommitIssued).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not run when there is no answer doc to write", async () => {
+      setPortalData(null);
+      const afterCommitIssued = jest.fn();
+      await createOrUpdateAnswer(answer(), undefined, afterCommitIssued);
+      expect(appMock.firestore().batch().commit).not.toHaveBeenCalled();
+      expect(afterCommitIssued).not.toHaveBeenCalled();
+    });
+  });
+
   describe("#setLearnerPluginState", () => {
     const state = '{"new": "state"}';
 

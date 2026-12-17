@@ -10,6 +10,9 @@ import { DynamicTextTester } from "../../../test-utils/dynamic-text";
 import { IConfig } from "../../../firebase-db";
 import * as interactiveHost from "../../interactive-host/interactive-host";
 import { clearAnswerSavesForTests, saveAndSettle } from "../../interactive-host/answer-saves";
+import {
+  ChatAnswerDoc, ChatAnswerSink, registerChatAnswerSink, unregisterChatAnswerSink,
+} from "../../chat/chat-answer-forwarder";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -670,6 +673,37 @@ describe("ManagedInteractive component", () => {
       commit();
       await act(async () => { await jest.advanceTimersByTimeAsync(0); });
       expect(done).toBe(true);
+    });
+
+    describe("with a conversation taking answers", () => {
+      const written: ChatAnswerDoc[] = [];
+      const sink: ChatAnswerSink = {
+        writeAnswer: async (doc: ChatAnswerDoc) => { written.push(doc); },
+        currentPageId: () => 2000,
+        currentPageVisitId: () => "visit-1",
+      };
+      beforeEach(() => {
+        written.length = 0;
+        registerChatAnswerSink(sink);
+      });
+      afterEach(() => unregisterChatAnswerSink(sink));
+
+      it("passes the answer write a callback that writes the answer doc", () => {
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", { answerType: "open_response_answer", answerText: "light" }); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        const afterCommitIssued = mockCreateOrUpdateAnswer.mock.calls[0][2];
+        expect(written).toHaveLength(0);
+        afterCommitIssued();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "light", cleared: false }]);
+      });
+
+      it("passes no callback for an interactive's own state", () => {
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        expect(mockCreateOrUpdateAnswer.mock.calls[0][2]).toBeUndefined();
+      });
     });
 
     it("asks nothing of an interactive that saves no answers", async () => {

@@ -17,7 +17,7 @@ All paths are under `sources/{source}`, where `{source}` is AP's `database.sourc
 - `{activityId}`, `{pageId}` (anonymous path only): the activity's and page's `id`s from the activity JSON, as decimal strings. An activity without an `id` never uses a live path; AP gives it the dry run.
 - `{runKey}`: the anonymous run key.
 
-A learner has one conversation per offering. It spans every activity in the offering (a sequence offering covers all of its activities) and has one parent, `status`, `delivery` and cursor. Provider state follows REPORT-213: OpenAI's is per conversation, and the ForeverLearning session is per student per class, shared by the class's offerings (C3). Every `user`, `log`, `recovery` and `receipt` doc carries integer `activityId` and `pageId` fields saying where the student was and the `pageVisitId` of that visit, and the backend copies `activityId` and `pageId` onto the `assistant` and `delivery` docs it writes; the path says nothing about activity or page. What the provider remembers of the conversation is the backend's and the provider's business; how much of it AP shows is a display setting (C9 `view`).
+A learner has one conversation per offering. It spans every activity in the offering (a sequence offering covers all of its activities) and has one parent, `status`, `delivery` and cursor. Provider state follows REPORT-213: OpenAI's is per conversation, and the ForeverLearning session is per student per class, shared by the class's offerings (C3). Every `user`, `interactive`, `log`, `answer`, `recovery` and `receipt` doc carries integer `activityId` and `pageId` fields saying where the student was and the `pageVisitId` of that visit, and the backend copies `activityId` and `pageId` onto the `assistant` and `delivery` docs it writes; the path says nothing about activity or page. What the provider remembers of the conversation is the backend's and the provider's business; how much of it AP shows is a display setting (C9 `view`).
 
 ### C2. Owner fields
 
@@ -60,7 +60,7 @@ The parent's `delivery` map is request recovery: whether the backend's request t
 
 ### C4. Message documents
 
-Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayingAt`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `interactive`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
+Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayingAt`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `interactive`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `answer`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
 
 **`kind: "user"`**: a typed message. Written by AP.
 
@@ -106,6 +106,20 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | `runId` | string, 1 to 128 characters, optional | with `observation`: the latest run's id, absent when the run is `idle` |
 | `completeness` | map, optional | with `observation`: the page visit's capture completeness `{collectionActive, unknownPeriods, dropped}`. `collectionActive` is always true; `unknownPeriods` is true once, during the visit, logs went unforwarded (the panel closed for an assistant without `forwardLogsWhileClosed`) or an interactive on the page reloaded (a second `hello`, or its Reset button); `dropped` counts the visit's log docs whose write failed. Logs the forwarder filters on purpose count as neither |
 | `interactive` | map, optional | with `observation` when `completedRun` is true: the completed interactive's map, as on `interactive` docs, from its latest context. `completedRun` stays true on every log until the next run change, so the backend takes the first log per `runId` with it as the trigger |
+
+**`kind: "answer"`**: a saved question answer (REPORT-216), learner paths only, written only while the assistant's `uploadInteractiveState` is on. Written by AP for each save of an open response, multiple choice or image question, never for an `interactive_state` answer. It carries the answer as the student sees it and never whether it is right.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"answer"` | |
+| `createdAt` | server timestamp | |
+| `activityId`, `pageId` | number | the activity and page of the question when its state arrived |
+| `pageVisitId` | string, 1 to 64 characters | the page visit of the question when its state arrived |
+| `activityUrl` | string | as on `log` docs |
+| owner fields | | C2 including `resource_link_id` |
+| `refId` | string, 1 to 128 characters | the question's embeddable `ref_id` |
+| `answerText` | string, at most 16,384 characters, optional | present exactly when `cleared` is false; cut to 16,384. An open response's text; an image question's text, or `"(drawing, no text)"` for a drawing with no text; for multiple choice the chosen choices' authored `content` in `choice_ids` order, joined with ", " (never the saved `answer_text`, which marks the correct choices) |
+| `cleared` | boolean | true only for an emptied answer: an empty open response, an image question with neither text nor drawing, or no choice selected |
 
 **`kind: "recovery"`**: a recovery control, learner paths only. Written by AP; never reaches the model.
 
@@ -229,7 +243,7 @@ Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim,
 
 ### C8. What AP relies on from the rules
 
-- A learner may create `user`, `log`, `recovery` and `receipt` docs only under their own learner path (path `{uid}` equals `request.auth.uid`, path `{offeringId}` and `resource_link_id` equal `string(request.auth.token.offering_id)`, owner fields pinned to the token), with only the C4 fields for that kind.
+- A learner may create `user`, `interactive`, `log`, `answer`, `recovery` and `receipt` docs only under their own learner path (path `{uid}` equals `request.auth.uid`, path `{offeringId}` and `resource_link_id` equal `string(request.auth.token.offering_id)`, owner fields pinned to the token), with only the C4 fields for that kind.
 - A learner may read their own parent doc whether or not it exists yet (so the status listener attaches before the first message), and their messages through the query `where("platform_user_id","==",…).where("platform_id","==",…).orderBy("createdAt")`.
 - No client may create or update a parent doc, create `assistant` or `delivery` docs, or update or delete any message (so only the backend sets `mayPresent`).
 - Anonymous paths keep their rules (run key of more than 10 characters, owner field pinned); their field whitelist already includes `activityId` and `pageId` for both `user` and `log` docs (`firestore.rules:208-212`), and REPORT-213 adds `pageVisitId` to both.
@@ -241,7 +255,7 @@ Codes are strings matching `^[A-Z][A-Z0-9_]{0,63}$`. AP shows any code verbatim,
 - Request: `{resourceUrl: string}`, AP's `getResourceUrl()` unchanged.
 - Response: `{provider: string, intro: string | null, view: "sequence" | "activity" | "page", studentCanChooseView: boolean, forwardLogsWhileClosed: boolean, uploadInteractiveState: boolean, pageIds?: number[]}` for a matching enabled assistant, or `null`. `provider` (`"foreverlearning"` or `"openai"` today) is for diagnostics only; AP's behavior follows the settings, so a new provider needs no AP release.
 - `forwardLogsWhileClosed` is a setting on the assistant entry: true for an assistant that reads logs between turns, even while the student has the panel closed, false where each forwarded log is a cost nobody reads (OpenAI today). AP treats a missing or non-boolean value as false. The server normalizes the URL and expands sequences; AP does neither.
-- `uploadInteractiveState` is a setting on the assistant entry (REPORT-216): true for an assistant whose backend uploads the student's saved answers. With it on, AP saves the page before each learner turn (see "The save before a turn" below). AP treats a missing or non-boolean value as false.
+- `uploadInteractiveState` is a setting on the assistant entry (REPORT-216): true for an assistant whose backend uploads the student's saved answers. With it on, AP writes each saved question answer as an `answer` doc (C4) and saves the page before each learner turn (see "The save before a turn" below). AP treats a missing or non-boolean value as false.
 - `view` is a setting on the assistant entry: what the panel shows by default, `"page"` (the current page's messages), `"activity"` (the current activity's) or `"sequence"` (the whole conversation; AP offers it only when the offering is a sequence with more than one activity, and shows `"activity"` otherwise). AP treats a missing or unknown value and a `null` result as `"page"`, so an activity with no assistant entry shows one page at a time, as today.
 - `studentCanChooseView` is a setting on the assistant entry: when true, AP shows a control so the student can switch among the views that apply. AP treats a missing or non-boolean value as false.
 - The view changes only what AP shows and copies. It never changes what is stored, subscribed to, sent to the backend, or used for the typing indicator, so the backend ignores it.
@@ -271,7 +285,8 @@ The code is in `src/components/chat/`. These are the rules it follows that the c
 - **One transport per conversation:** a learner's transport lives across the activity's pages and reads the current page, page visit and hints when it writes, so a page change neither rebuilds it nor drops its subscription. An activity change builds a new transport, which subscribes to the same offering conversation. Anonymous runs, the dry run and the fake are per page.
 - **Page visits:** each page entry mints a new `pageVisitId`, including a return to a page. A forwarded log keeps the page and visit of the interactive that emitted it, since the forwarder can hold a log for up to 3 s and flush it after a page change.
 - **The lookup:** `matchAssistant` is asked once per page load for a learner (cached per resource URL, retried at 1 s and 4 s). A failure hides the chat for the page load; AP never guesses settings. Anonymous runs skip it.
-- **The save before a turn:** with `uploadInteractiveState` on, a learner turn (typed, Help or interactive) first asks each question interactive on the page for its state (a `getInteractiveState` request without `unloading`) and waits for the answer writes those states start, alongside the turn interactive's fresh context and under the same 2 s bound. A save request settles when the state arrives, before its write starts, so the writes are tracked on their own; an interactive that does not answer, or a write that fails, never holds the turn past the bound.
+- **The save before a turn:** with `uploadInteractiveState` on, a learner turn (typed, Help or interactive) first asks each question interactive on the page for its state (a `getInteractiveState` request without `unloading`) and waits for the answer writes those states start, and the `answer` docs they issue, alongside the turn interactive's fresh context and under the same 2 s bound. A save request settles when the state arrives, before its write starts, so the writes are tracked on their own; an interactive that does not answer, or a write that fails, never holds the turn past the bound.
+- **Answer docs:** each `answer` doc is written right after its answer's batch commit is issued, in the same synchronous code path but not in the batch, so a refused `answer` doc never loses the saved answer, and the SDK's in-order writes commit it after the answer. A failed write is logged to the console and changes nothing else. The doc keeps the page and visit of the question when its state arrived, as a forwarded log does. It is written only on the pages the chat appears on, where a chat transport exists.
 - **Typing indicator:** it shows only while the student's own message is unanswered, or while a held reply to it waits. A turn started by logs alone shows none, even though the parent reads `generating`. A reply timeout of 75 s turns an endless wait into `CLIENT_TIMEOUT`.
 - **Receipts** (C11), decided after each snapshot and whenever the panel opens or closes or the page visit changes, each written at most once:
   - A `needsReservation` reply is reserved when it would first appear in the open panel on its own page visit, and shown once `mayPresent: true` arrives; then `rendered` is written.

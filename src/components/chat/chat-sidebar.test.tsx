@@ -31,6 +31,7 @@ const forwardingCalls: boolean[] = [];
 // The page visit of each forwarding gap the panel noted.
 const forwardingGaps: string[] = [];
 const saveBeforeTurnCalls: boolean[] = [];
+const answerForwardingCalls: boolean[] = [];
 let presentationChanges = 0;
 // The listener the panel's directive presenter subscribed with, standing in for a reply shown as a new arrival.
 let presentReply: ((reply: IPresentedReply) => void) | undefined;
@@ -58,6 +59,7 @@ jest.mock("./transport-firestore", () => {
           return () => { if (presentReply === listener) presentReply = undefined; };
         },
         setSaveBeforeTurn: (on: boolean) => { saveBeforeTurnCalls.push(on); },
+        setAnswerForwarding: (on: boolean) => { answerForwardingCalls.push(on); },
         setLogForwarding: (enabled: boolean) => {
           forwardingCalls.push(enabled);
           if (enabled) forwarder.registerChatLogSink(transport); else forwarder.unregisterChatLogSink(transport);
@@ -220,6 +222,7 @@ describe("ChatSidebar on the live path", () => {
     forwardingCalls.length = 0;
     forwardingGaps.length = 0;
     saveBeforeTurnCalls.length = 0;
+    answerForwardingCalls.length = 0;
     presentationChanges = 0;
     mockMatch.mockReset();
     (FirestoreTransport as unknown as jest.Mock).mockClear();
@@ -663,6 +666,22 @@ describe("ChatSidebar on the live path", () => {
     render(liveSidebar());
     await settle();
     expect(saveBeforeTurnCalls).toEqual([false]);
+  });
+
+  it("forwards saved answers for the transport's life when the assistant uploads them, whether the panel is open or not", async () => {
+    mockMatch.mockResolvedValue(match({ uploadInteractiveState: true }));
+    const { unmount } = render(liveSidebar());
+    await settle();
+    openChat();
+    act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+    expect(answerForwardingCalls).toEqual([true]);
+    unmount();
+    expect(answerForwardingCalls).toEqual([true, false]);
+    answerForwardingCalls.length = 0;
+    mockMatch.mockResolvedValue(match({ uploadInteractiveState: false }));
+    render(liveSidebar());
+    await settle();
+    expect(answerForwardingCalls).toEqual([]);
   });
 
   it("tells the transport the student is typing only while the open composer holds unsent text", async () => {

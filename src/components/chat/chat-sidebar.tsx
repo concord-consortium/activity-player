@@ -195,6 +195,9 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const uploadInteractiveState = !!match?.uploadInteractiveState;
   useEffect(() => {
     transport.setSaveBeforeTurn?.(uploadInteractiveState);
+    if (!uploadInteractiveState) return;
+    transport.setAnswerForwarding?.(true);
+    return () => transport.setAnswerForwarding?.(false);
   }, [transport, uploadInteractiveState]);
 
   const multiActivity = outline.length > 1;

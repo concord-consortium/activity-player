@@ -30,6 +30,7 @@ import { applyOverridesToAuthoredState } from "../../../utilities/url-overrides/
 import { forwardInteractiveLog } from "../../chat/chat-log-forwarder";
 import { noteInteractiveActivity } from "../../interactive-host/interactive-host";
 import { trackAnswerWrite } from "../../interactive-host/answer-saves";
+import { prepareAnswerForward } from "../../chat/chat-answer-forwarder";
 import { GateEvent } from "../../../utilities/disabled-questions";
 
 import "./managed-interactive.scss";
@@ -206,7 +207,8 @@ export const ManagedInteractive: React.ForwardRefExoticComponent<IProps> = forwa
     const exportableAnswer = shouldWatchAnswer && getAnswerWithMetadata(state, props.embeddable as IManagedInteractive, answerMeta.current);
     if (exportableAnswer && !isOfferingLocked(portalData)) {
       const interactiveStateHistoryId = saveInteractiveStateHistory ? interactiveStateHistoryIdRef.current : undefined;
-      trackAnswerWrite(createOrUpdateAnswer(exportableAnswer, interactiveStateHistoryId));
+      const forwardAnswer = prepareAnswerForward(exportableAnswer, authoredState, embeddableRefId);
+      trackAnswerWrite(createOrUpdateAnswer(exportableAnswer, interactiveStateHistoryId, forwardAnswer));
       if (interactiveStateHistoryId) {
         interactiveStateHistoryIdRef.current = nanoid();
       }

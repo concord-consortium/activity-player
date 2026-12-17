@@ -13,6 +13,8 @@ import {
 import { forwardInteractiveLog, kLogCoalesceMs } from "./chat-log-forwarder";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 import { clearAnswerSavesForTests, registerStateSaver, trackAnswerWrite } from "../interactive-host/answer-saves";
+import { prepareAnswerForward } from "./chat-answer-forwarder";
+import { IExportableAnswerMetadata } from "../../types";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
@@ -26,6 +28,8 @@ let autoDocIds = 0;
 let rejectAdd: ((doc: any) => boolean) | undefined;
 // The code such a rejection carries.
 let rejectCode = "permission-denied";
+// When it returns a promise, an `add` write lands only once that promise resolves.
+let holdAdd: ((doc: any) => Promise<void> | undefined) | undefined;
 // Runs once a `doc(id).set` write has landed, before the write's promise resolves.
 let afterSet: ((id: string, doc: any) => void) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
@@ -59,6 +63,8 @@ jest.mock("../../firebase-db", () => {
       return {
         ...query,
         add: async (doc: any) => {
+          const hold = holdAdd?.(doc);
+          if (hold) await hold;
           if (rejectAdd?.(doc)) throw denied(rejectCode);
           messageAdds.push(doc);
         },
@@ -146,11 +152,17 @@ const emitMessagesError = (err: any) => {
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
+const openResponse = (answer: string): IExportableAnswerMetadata => ({
+  type: "open_response_answer", id: "answer-1", question_id: "managed_interactive_q1", question_type: "open_response",
+  answer, answer_text: answer, submitted: null, report_state: "{}",
+});
+
 describe("FirestoreTransport", () => {
   beforeEach(() => {
     messageAdds.length = 0;
     messageSetIds.length = 0;
     rejectAdd = undefined;
+    holdAdd = undefined;
     afterSet = undefined;
     rejectCode = "permission-denied";
     refPaths.length = 0;
@@ -2904,12 +2916,101 @@ describe("FirestoreTransport", () => {
       expect(events).toEqual(["write user", "write interactive"]);
     });
 
+    it("writes a typed turn only after the answer doc a save starts has been written", async () => {
+      const transport = learnerSaving();
+      transport.setAnswerForwarding(true);
+      let land: () => void = () => undefined;
+      holdAdd = doc => doc.kind === "answer"
+        ? new Promise<void>(resolve => { land = () => { events.push("write answer"); resolve(); }; })
+        : undefined;
+      registerStateSaver("q1", () => {
+        events.push("save q1");
+        prepareAnswerForward(openResponse("hi"), {}, "q1")?.();
+        return Promise.resolve();
+      });
+      const sent = transport.sendUserMessage("hi");
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(events).toEqual(["save q1"]);
+      land();
+      await sent;
+      expect(events).toEqual(["save q1", "write answer", "write user"]);
+      transport.dispose();
+    });
+
     it("asks for no save, and writes at once, on the anonymous path", async () => {
       savingInteractive("q1");
       const transport = makeTransport();
       transport.setSaveBeforeTurn(true);
       await transport.sendUserMessage("hi");
       expect(events).toEqual(["write user"]);
+    });
+  });
+
+  describe("answer docs", () => {
+    let transports: FirestoreTransport[];
+    const learner = () => {
+      const transport = makeLearnerTransport();
+      transports.push(transport);
+      return transport;
+    };
+    const authoredChoices = { choices: [{ id: 1, content: "A", correct: true }, { id: 2, content: "B", correct: false }] };
+    const multipleChoice: IExportableAnswerMetadata = {
+      type: "multiple_choice_answer", id: "answer-1", question_id: "managed_interactive_q1", question_type: "multiple_choice",
+      answer: { choice_ids: ["1", "2"] }, answer_text: "(correct) A, B", submitted: null,
+      report_state: "{\"interactiveState\":\"{}\"}",
+    };
+
+    beforeEach(() => { transports = []; });
+    afterEach(() => {
+      transports.forEach(transport => transport.dispose());
+      clearAnswerSavesForTests();
+    });
+
+    it("writes B10's fields, with the chosen choices' text and nothing else of the saved answer", async () => {
+      learner().setAnswerForwarding(true);
+      prepareAnswerForward(multipleChoice, authoredChoices, "q1")?.();
+      await flush();
+      expect(messageAdds).toEqual([{
+        kind: "answer", createdAt: "SERVER_TS", activityId: 9, pageId: 2000, pageVisitId: "visit-1", ...kLearnerOwner,
+        activityUrl: kActivityUrl, refId: "q1", answerText: "A, B", cleared: false,
+      }]);
+      expect(JSON.stringify(messageAdds)).not.toContain("correct");
+    });
+
+    it("writes an emptied answer as cleared, with no answerText", async () => {
+      await learner().writeAnswer({ refId: "q1", pageId: 2000, pageVisitId: "visit-1", cleared: true });
+      expect(messageAdds).toEqual([{
+        kind: "answer", createdAt: "SERVER_TS", activityId: 9, pageId: 2000, pageVisitId: "visit-1", ...kLearnerOwner,
+        activityUrl: kActivityUrl, refId: "q1", cleared: true,
+      }]);
+    });
+
+    it("is the answer sink only while it is on, and only on a learner path", () => {
+      const forwards = () => prepareAnswerForward(openResponse("hi"), {}, "q1") !== undefined;
+      const transport = learner();
+      expect(forwards()).toBe(false);
+      transport.setAnswerForwarding(true);
+      expect(forwards()).toBe(true);
+      transport.setAnswerForwarding(false);
+      expect(forwards()).toBe(false);
+      transport.setAnswerForwarding(true);
+      transport.dispose();
+      expect(forwards()).toBe(false);
+      const anonymous = makeTransport();
+      transports.push(anonymous);
+      anonymous.setAnswerForwarding(true);
+      expect(forwards()).toBe(false);
+    });
+
+    it("logs a refused answer write and changes nothing else", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "answer";
+      learner().setAnswerForwarding(true);
+      prepareAnswerForward(openResponse("hi"), {}, "q1")?.();
+      await flush();
+      expect(messageAdds).toHaveLength(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("answer doc not written"), expect.any(String));
+      warn.mockRestore();
     });
   });
 });

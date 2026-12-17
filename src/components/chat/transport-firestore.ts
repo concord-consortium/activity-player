@@ -1,5 +1,5 @@
 // Live FirestoreTransport — the real transport behind the same interface as DebugTransport (no UI
-// changes). Also carries the log `forwardLog` write path.
+// changes). Also carries the `forwardLog` and `writeAnswer` write paths.
 //
 // Send:    `add()` a `user` message doc with the client-sent refs, the page and page visit,
 //          display-only orientation hints and owner fields. The backend creates the parent doc.
@@ -36,6 +36,9 @@ import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./tr
 import { IPresentedReply } from "./directive-presenter";
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import {
+  ChatAnswerDoc, ChatAnswerSink, registerChatAnswerSink, unregisterChatAnswerSink,
+} from "./chat-answer-forwarder";
 import { isVisitLive, whenVisitEnds } from "./visit-locks";
 import {
   FinalReceipt, IReceiptTarget, IReplyVisit, kFinalReceipts, ReceiptChannel, receiptDocId, receiptKey, ReceiptStatus
@@ -137,7 +140,7 @@ export const kReplyTimeoutMs = 75000;
 // After another tab's page visit ends, how long to wait for that tab's own receipt before deciding.
 export const kVisitEndSettleMs = 2000;
 
-export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptChannel {
+export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswerSink, ReceiptChannel {
   private unsubMessages?: () => void;
   private unsubParent?: () => void;
   private parentStatus: ChatStatus = "idle";
@@ -970,6 +973,31 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     this.saveBeforeTurn = on;
   }
 
+  // The anonymous path's rules deny the `answer` kind.
+  setAnswerForwarding(on: boolean): void {
+    if (on && this.opts.path.kind === "learner") {
+      registerChatAnswerSink(this);
+    } else {
+      unregisterChatAnswerSink(this);
+    }
+  }
+
+  async writeAnswer(answer: ChatAnswerDoc): Promise<void> {
+    const { refId, pageId, pageVisitId, ...fields } = answer;
+    await this.messagesRef().add({
+      kind: "answer",
+      createdAt: chatServerTimestamp(),
+      activityId: this.opts.activityId,
+      pageId,
+      pageVisitId,
+      ...this.opts.ownerFields,
+      activityUrl: this.opts.activityUrl,
+      refId,
+      ...fields,
+    });
+    this.reviveParent();
+  }
+
   // Asks the page's interactives to save, so the turn's doc follows the answer writes those saves start.
   private prepareTurn(): Promise<void> {
     if (!this.saveBeforeTurn || this.opts.path.kind !== "learner") return Promise.resolve();
@@ -1140,5 +1168,6 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     this.onState = undefined;
     this.onTurns = undefined;
     unregisterChatLogSink(this);
+    unregisterChatAnswerSink(this);
   }
 }
