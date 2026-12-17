@@ -734,9 +734,17 @@ describe("FirestoreTransport", () => {
       await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
       emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "failed", code: "X" } });
       await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
-      emitParent({ status: "error", delivery: { id: "d8", messageId: "u1", state: "blocked", code: "X" } });
-      await expect(transport.recover("continue")).rejects.toThrow(kRecoveryUnavailable);
       expect(messageAdds).toHaveLength(0);
+      transport.dispose();
+    });
+
+    it("continues past a blocked delivery", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitParent({ status: "error", delivery: { id: "d8", messageId: "u1", state: "blocked", code: "X" } });
+      await transport.recover("continue");
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ kind: "recovery", action: "continue", recoveryId: "d8" });
       transport.dispose();
     });
 

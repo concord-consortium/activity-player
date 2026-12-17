@@ -4,13 +4,13 @@ import {
 } from "./chat-contract";
 
 describe("chat contract", () => {
-  it("maps every delivery state to its action and button, and blocked to neither", () => {
-    const cases: [DeliveryState, string | undefined, string | undefined][] = [
+  it("maps every delivery state to its action and button", () => {
+    const cases: [DeliveryState, string, string][] = [
       ["retryable", "retry", "Try again"],
       ["unknown", "retry", "Check for a reply"],
       ["failed", "continue", "Keep going"],
       ["closed", "new_session", "Start a new chat"],
-      ["blocked", undefined, undefined],
+      ["blocked", "continue", "Keep going"],
     ];
     expect(cases).toHaveLength(5);
     cases.forEach(([state, action, label]) => {

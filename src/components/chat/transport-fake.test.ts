@@ -157,9 +157,12 @@ describe("FakeAssistantTransport", () => {
     await expect(transport.recover("continue")).rejects.toThrow();
   });
 
-  it("refuses recovery for a blocked message", async () => {
+  it("continues past a blocked message, and refuses to retry it", async () => {
     await send("/blocked");
     await expect(transport.recover("retry")).rejects.toThrow();
+    await recover("continue");
+    expect(texts().slice(2)).toEqual([`system: ${noticeText("blocked", "continued")}`]);
+    expect(state.recoveryOffered).toBe(false);
   });
 
   const debugRows = () => turns.filter(t => t.variant === "debug").map(t => t.text);

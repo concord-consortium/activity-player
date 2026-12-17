@@ -49,22 +49,18 @@ export const kClientReadFailedCode = "CLIENT_READ_FAILED";
 const kDeliveryStates: readonly DeliveryState[] = ["retryable", "unknown", "blocked", "failed", "closed"];
 const kMaxHighlightLabel = 256;
 
-export function recoveryAction(state: DeliveryState): RecoveryAction | undefined {
-  if (state === "retryable" || state === "unknown") return "retry";
-  if (state === "failed") return "continue";
-  if (state === "closed") return "new_session";
-  return undefined;
-}
+const kContinue = { action: "continue", label: "Keep going" } as const;
+const kRecovery: Record<DeliveryState, { action: RecoveryAction, label: string }> = {
+  retryable: { action: "retry", label: "Try again" },
+  unknown: { action: "retry", label: "Check for a reply" },
+  failed: kContinue,
+  blocked: kContinue,
+  closed: { action: "new_session", label: "Start a new chat" },
+};
 
-export function recoveryButtonLabel(state: DeliveryState): string | undefined {
-  switch (state) {
-    case "retryable": return "Try again";
-    case "unknown": return "Check for a reply";
-    case "failed": return "Keep going";
-    case "closed": return "Start a new chat";
-    case "blocked": return undefined;
-  }
-}
+export const recoveryAction = (state: DeliveryState): RecoveryAction => kRecovery[state].action;
+
+export const recoveryButtonLabel = (state: DeliveryState): string => kRecovery[state].label;
 
 const kDeliveryMessage: Record<DeliveryState, string> = {
   retryable: "The tutor is busy right now. Your message is saved.",

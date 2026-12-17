@@ -258,7 +258,6 @@ interface IRecoveryRowProps {
 
 // Never moves focus when it appears, so a student typing in the composer keeps their place.
 const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recovering, onRecover }) => {
-  const label = recoveryButtonLabel(state);
   return (
     <div className="chat-recovery" data-cy="chat-recovery">
       <p>
@@ -266,9 +265,9 @@ const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recoveri
         {showsDeliveryCode(code) && <> <span className="chat-recovery-code">(Code: {code})</span></>}
       </p>
       {place && <p className="chat-recovery-place" data-cy="chat-recovery-place">Your message is on {place}.</p>}
-      {label && onRecover &&
+      {onRecover &&
         <button type="button" disabled={recovering} onClick={onRecover} data-cy="chat-recovery-action">
-          {label}
+          {recoveryButtonLabel(state)}
         </button>}
     </div>
   );

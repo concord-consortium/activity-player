@@ -333,7 +333,7 @@ The documents the chat exchanges with report-service are described in [docs/chat
   * `/noreply`: no reply at all.
   * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it).
   * `/error`: a tutor error with an error code.
-  * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action (none for `/blocked`).
+  * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action.
   * `/policy`: a message the tutor refuses to help with (`DEVELOPER_POLICY_BLOCKED`, failed, with no code shown).
   * `/paused`: a student the tutor has paused for now (`DEVELOPER_MISUSE_COOLDOWN`, retryable).
 

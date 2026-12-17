@@ -499,6 +499,7 @@ describe("Chat recovery row", () => {
     ["retryable", "Try again", "retry"],
     ["unknown", "Check for a reply", "retry"],
     ["failed", "Keep going", "continue"],
+    ["blocked", "Keep going", "continue"],
     ["closed", "Start a new chat", "new_session"],
   ] as [DeliveryState, string, string][])("offers the %s action", async (state, buttonLabel, action) => {
     let settle: (accepted: boolean) => void = () => undefined;
@@ -574,10 +575,10 @@ describe("Chat recovery row", () => {
     expect(screen.getByTestId("chat-recovery-place")).toHaveTextContent(/^Your message is on an earlier page\.$/);
   });
 
-  it("offers no button for a blocked delivery", () => {
+  it("tells the student to tell their teacher for a blocked delivery, and still lets them keep going", () => {
     render(<Chat chat={makeChat({ state: offered("blocked"), recover: jest.fn() })} />);
     expect(screen.getByTestId("chat-recovery")).toHaveTextContent("Tell your teacher.");
-    expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
+    expect(screen.getByTestId("chat-recovery-action")).toHaveTextContent("Keep going");
   });
 
   it("shows no row unless recovery is offered, inside a status region mounted before it", () => {
