@@ -250,6 +250,13 @@ describe("DirectivePresenter", () => {
       expect(channel.written).toEqual(["d1 unavailable"]);
     });
 
+    it("writes unavailable for a step that could not be sent", async () => {
+      phone.failing.add("showGuidanceStep");
+      await showOne();
+      expect(shows()).toEqual([]);
+      expect(channel.written).toEqual(["d1 unavailable"]);
+    });
+
     it("writes unavailable when the interactive never answers", async () => {
       await showOne();
       jest.advanceTimersByTime(5000);
@@ -551,6 +558,15 @@ describe("DirectivePresenter", () => {
       await flush();
       expect(channel.written).toEqual([`t1/s0 ${receipt}`]);
       expect(tourEnds).toEqual([{ status: "failed", index: 0, step: expect.objectContaining({ status: failure }) }]);
+    });
+
+    it("writes unavailable for a step that could not be sent, which fails the tour", async () => {
+      await runTo(0);
+      phone.failing.add("showGuidanceStep");
+      channel.answer("t1/s0", true);
+      await flush();
+      expect(channel.written).toEqual(["t1/s0 unavailable"]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 0, step: { status: "sendFailed" } }]);
     });
 
     it("writes unavailable for a step in an interactive that does not support guidance", async () => {

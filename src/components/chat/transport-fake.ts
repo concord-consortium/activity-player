@@ -1,7 +1,9 @@
 // An assistant with no backend, for ?chatDebug=fake: canned replies, directives, delivery states, interactive
 // turns and actions, driven by the message text. Receipts go to an in-memory channel that grants every
 // reservation and shows each one as a debug row.
-import { AiActionOutcome, AiTurnDecision, AiTurnRequest } from "@concord-consortium/interactive-api-host";
+import {
+  AiActionOutcome, AiActionReport, AiTurnDecision, AiTurnRequest
+} from "@concord-consortium/interactive-api-host";
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
 import {
@@ -11,7 +13,8 @@ import {
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
 import { FinalReceipt, IReceiptTarget, IReplyVisit, kReplyTimeoutMs, receiptKey, ReceiptStatus } from "./receipts";
 import {
-  addReplyStatusListener, aiManager, basisOf, hostedIds, onHostChange, targetsOf, turnInteractive
+  addLateActionResultListener, addReplyStatusListener, aiManager, basisOf, hostedIds, onHostChange, targetsOf,
+  turnInteractive
 } from "../interactive-host/interactive-host";
 
 const kFakeCodes: Record<DeliveryState, string> = {
@@ -58,6 +61,8 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
   private finals = new Set<string>();
   // Replies sent to an interactive, by turn id, until it reports whether the student saw them.
   private awaiting = new Map<string, AwaitingStatus>();
+  // Action names by host request id, for requests the AI manager withdrew, so a late `applied` can be named.
+  private withdrawnActions = new Map<string, string>();
   private disposed = false;
 
   constructor(private opts: FakeAssistantOptions) {}
@@ -65,11 +70,15 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
   subscribe(onTurns: (t: ChatTurn[]) => void, onState: (s: ChatConversationState) => void) {
     this.onTurns = onTurns; this.onState = onState;
     this.disposed = false;
-    const unsubs = [addReplyStatusListener(this.onReplyStatus), onHostChange(this.checkAwaiting)];
+    const unsubs = [
+      addReplyStatusListener(this.onReplyStatus), onHostChange(this.checkAwaiting),
+      addLateActionResultListener(this.onLateActionResult),
+    ];
     this.emit();
     return () => {
       this.disposed = true;
       unsubs.forEach(unsub => unsub());
+      this.withdrawnActions.clear();
       Array.from(this.awaiting.keys()).forEach(turnId => this.endAwaiting(turnId, "unknown"));
       this.onTurns = undefined; this.onState = undefined;
     };
@@ -281,11 +290,20 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     // The AI manager answers `gone` or `unsupported` before `undeclared` for an interactive without AI support.
     const interactiveId = hostedIds().find(id => aiManager.getActions(id).some(a => a.name === name));
     if (!interactiveId) return this.debugRow(`Action ${name}: refused (undeclared)`);
-    const outcome = await aiManager.requestAction(interactiveId, {
+    const { hostRequestId, result } = aiManager.requestAction(interactiveId, {
       name, parameters: parameters as Record<string, unknown>,
-    }).result;
+    });
+    const outcome = await result;
+    if (outcome.status === "timeout" || outcome.status === "canceled") this.withdrawnActions.set(hostRequestId, name);
     this.debugRow(`Action ${name}: ${describeOutcome(outcome)}`);
   }
+
+  private onLateActionResult = (_interactiveId: string, hostRequestId: string, report: AiActionReport) => {
+    const name = this.withdrawnActions.get(hostRequestId);
+    if (name === undefined) return;
+    this.withdrawnActions.delete(hostRequestId);
+    this.debugRow(`Action ${name}: ${describeOutcome(report)}, after it was withdrawn`);
+  };
 
   private recovered(action: RecoveryAction, state: DeliveryState) {
     if (action === "retry") {

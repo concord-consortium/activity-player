@@ -3,7 +3,7 @@
 // interactive: its state basis and when it was last active. The AI manager keeps each interactive's latest run.
 import { v4 as uuidv4 } from "uuid";
 import {
-  AiManager, AiTurnHandler, GuidanceManager, GuidanceTourRunner, GuidanceTourStepCheck, IInteractivePhone
+  AiActionReport, AiManager, AiTurnHandler, GuidanceManager, GuidanceTourRunner, GuidanceTourStepCheck, IInteractivePhone
 } from "@concord-consortium/interactive-api-host";
 import {
   IAiReplyStatusMessage, IGuidanceStepStatusMessage, IGuidanceTarget, JsonObject
@@ -23,6 +23,7 @@ type Listener = () => void;
 type ReplyStatusListener = (interactiveId: string, status: IAiReplyStatusMessage) => void;
 type StepStatusListener = (interactiveId: string, status: IGuidanceStepStatusMessage) => void;
 type ReloadListener = (interactiveId: string) => void;
+type LateActionResultListener = (interactiveId: string, hostRequestId: string, result: AiActionReport) => void;
 
 const interactives = new Map<string, IHostedInteractive>();
 const listeners = new Set<Listener>();
@@ -30,6 +31,7 @@ const replyStatusListeners = new Set<ReplyStatusListener>();
 const stepStatusListeners = new Set<StepStatusListener>();
 const reloadListeners = new Set<ReloadListener>();
 const retireListeners = new Set<ReloadListener>();
+const lateActionResultListeners = new Set<LateActionResultListener>();
 let turnHandler: AiTurnHandler | undefined;
 let tourStepGate: GuidanceTourStepCheck | undefined;
 
@@ -55,6 +57,7 @@ export const aiManager = new AiManager({
   onActionsChange: changed,
   onTurnRequest: (id, request) => turnHandler ? turnHandler(id, request) : { error: "unavailable" },
   onReplyStatus: (id, status) => replyStatusListeners.forEach(l => l(id, status)),
+  onLateActionResult: (id, hostRequestId, result) => lateActionResultListeners.forEach(l => l(id, hostRequestId, result)),
 });
 export const tourRunner = new GuidanceTourRunner(guidanceManager, {
   beforeStep: (step, position) => tourStepGate ? tourStepGate(step, position) : true,
@@ -131,6 +134,11 @@ export const addStepStatusListener = (l: StepStatusListener) => {
   stepStatusListeners.add(l);
   return () => { stepStatusListeners.delete(l); };
 };
+// An action applied after the host withdrew it, which the timeout or a cancel had already settled.
+export const addLateActionResultListener = (l: LateActionResultListener) => {
+  lateActionResultListeners.add(l);
+  return () => { lateActionResultListeners.delete(l); };
+};
 
 export const addReloadListener = (l: ReloadListener) => {
   reloadListeners.add(l);
@@ -151,6 +159,7 @@ export function resetInteractiveHostForTests() {
   stepStatusListeners.clear();
   reloadListeners.clear();
   retireListeners.clear();
+  lateActionResultListeners.clear();
   turnHandler = undefined;
   tourStepGate = undefined;
 }

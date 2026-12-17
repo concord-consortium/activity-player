@@ -34,7 +34,7 @@ type Recheck = "ok" | "stale" | "unavailable";
 
 const kResultReceipt: Record<GuidanceShowResult["status"], FinalReceipt> = {
   shown: "rendered", cannotShow: "unavailable", timeout: "unavailable", unsupported: "unavailable",
-  gone: "stale", ended: "stale",
+  sendFailed: "unavailable", gone: "stale", ended: "stale",
 };
 
 interface ITourStepState {

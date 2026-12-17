@@ -20,7 +20,7 @@ export interface IGuidanceStepLog extends IGuidanceStepDetails {
   reason?: string;
 }
 
-const kHostEnds = ["timeout", "gone", "unsupported", "ended"];
+const kHostEnds = ["timeout", "gone", "unsupported", "ended", "sendFailed"];
 
 // What AP knows of each step it showed, by the guidance manager's step id, until the step is over.
 const tracked = new Map<string, IGuidanceStepDetails & { interactiveId: string }>();

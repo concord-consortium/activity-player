@@ -1,7 +1,8 @@
 import { Logger } from "../../lib/logger";
 import { logStepStatus } from "./guidance-log";
-import { addStepStatusListener, addHostedInteractive, basisOf, resetInteractiveHostForTests, setHostedSupport }
-  from "./interactive-host";
+import {
+  addStepStatusListener, addHostedInteractive, basisOf, guidanceManager, resetInteractiveHostForTests, setHostedSupport
+} from "./interactive-host";
 import { DirectiveChannel, DirectivePresenter } from "../chat/directive-presenter";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
@@ -93,6 +94,27 @@ describe("guidance step logs", () => {
     await flush();
     expect(logged()).toEqual([{ event: "TutorGuidanceStep", interactive_id: "wild",
       parameters: { stepId, status: expected, targetId: "start", directiveId: "d1" } }]);
+  });
+
+  it("logs sendFailed for a step that could not be sent", async () => {
+    phone.failing.add("showGuidanceStep");
+    const show = jest.spyOn(guidanceManager, "showStep");
+    presenter.present({
+      replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: true,
+      directives: [{
+        kind: "highlight",
+        highlight: {
+          label: "Press Start", interactiveId: "wild", targetId: "start", directiveId: "d1",
+          basis: basisOf("wild")!, order: 0,
+        },
+      }],
+    });
+    await flush();
+    expect(show).toHaveBeenCalledTimes(1);
+    const { stepId } = show.mock.results[0].value;
+    expect(logged()).toEqual([{ event: "TutorGuidanceStep", interactive_id: "wild",
+      parameters: { stepId, status: "sendFailed", targetId: "start", directiveId: "d1" } }]);
+    show.mockRestore();
   });
 
   it("logs ended when the page visit takes the step down", async () => {

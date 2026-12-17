@@ -1,3 +1,4 @@
+import { defaultAiActionTimeout } from "@concord-consortium/interactive-api-host";
 import { FakeAssistantTransport, kFakeHelpReply } from "./transport-fake";
 import { ChatConversationState, ChatTurn } from "./transport";
 import { noticeText } from "./chat-contract";
@@ -482,6 +483,24 @@ describe("FakeAssistantTransport", () => {
       await flush();
       expect(debugRows()).toEqual(["Action setWind: applied: windSpeed from 2 to 4"]);
       expect(state).toEqual({ status: "idle", recoveryOffered: false });
+    });
+
+    it("shows an action applied after its timeout, named, once", async () => {
+      setHostedSupport("sim", { aiConversation: true });
+      declareActions("setWind");
+      await sendAndSettle('/action setWind {"speed": 4}');
+      const { hostRequestId } = phone.postsOf("aiAction")[0].content;
+      jest.advanceTimersByTime(defaultAiActionTimeout);
+      await flush();
+      expect(debugRows()).toEqual(["Action setWind: timeout"]);
+      const late = { hostRequestId, status: "applied", changes: [{ field: "windSpeed", from: 2, to: 4 }] };
+      phone.fakeMessage("aiActionResult", late);
+      phone.fakeMessage("aiActionResult", late);
+      await flush();
+      expect(debugRows()).toEqual([
+        "Action setWind: timeout",
+        "Action setWind: applied: windSpeed from 2 to 4, after it was withdrawn",
+      ]);
     });
 
     it("shows a refusal with its reason", async () => {

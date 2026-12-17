@@ -331,7 +331,7 @@ The documents the chat exchanges with report-service are described in [docs/chat
   * `/highlight`: a reply that points to two labels, or, when the interactive the turn is about (the most recently active one with targets or AI context) declares guidance targets, highlights its first two targets inside it.
   * `/tour`: a tour over up to three of the guidance targets of the interactive the turn is about (the most recently active one with targets or AI context), or a plain reply when it declares none.
   * `/noreply`: no reply at all.
-  * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it).
+  * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it), plus one more row if the interactive applies the action after the request timed out.
   * `/error`: a tutor error with an error code.
   * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action.
   * `/policy`: a message the tutor refuses to help with (`DEVELOPER_POLICY_BLOCKED`, failed, with no code shown).
