@@ -1,7 +1,8 @@
 import {
   addHostedInteractive, addReloadListener, addReplyStatusListener, addStepStatusListener, aiManager, basisOf,
   guidanceManager, isHosted, noteHostedReload, noteInteractiveActivity, onHostChange, removeHostedInteractive,
-  resetInteractiveHostForTests, runOf, setHostedSupport, setTurnHandler, supportsGuidance, targetsOf, turnInteractive
+  resetInteractiveHostForTests, runOf, setHostedSupport, setTourStepGate, setTurnHandler, supportsGuidance, targetsOf,
+  tourRunner, turnInteractive
 } from "./interactive-host";
 import { MockInteractivePhone as MockPhone } from "../../test-utils/mock-interactive-phone";
 
@@ -158,6 +159,23 @@ describe("interactive host", () => {
     expect(await aiManager.requestContext("a")).toEqual({ status: "unsupported" });
     guidanceManager.showStep("a", step);
     expect(phone.postsOf("showGuidanceStep")).toHaveLength(1);
+  });
+
+  it("clears the tour step gate only while it still holds the gate a cleanup was given for", async () => {
+    const phone = new MockPhone();
+    addHostedInteractive("a", phone);
+    setHostedSupport("a", { guidance: true });
+    phone.fakeMessage("guidanceTargets", { targets: [target] });
+    const clearOlder = setTourStepGate(() => false);
+    const clearNewer = setTourStepGate(() => false);
+    clearOlder();
+    const refused = tourRunner.start({ tourId: "t", steps: [{ interactiveId: "a", targetId: target.id, text: "x", advance: "button" }] });
+    expect(await refused).toMatchObject({ status: "failed", step: { status: "notPermitted" } });
+    clearNewer();
+    void tourRunner.start({ tourId: "t", steps: [{ interactiveId: "a", targetId: target.id, text: "x", advance: "button" }] });
+    await flush();
+    expect(phone.postsOf("showGuidanceStep")).toHaveLength(1);
+    tourRunner.cancel();
   });
 
   it("knows whether an interactive supports guidance until its next hello", () => {

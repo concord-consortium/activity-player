@@ -23,6 +23,13 @@ const authoredChoices = {
 };
 
 describe("answerFieldsOf", () => {
+  it("reads malformed choice ids and image text as no answer, or the drawing line, without throwing", () => {
+    expect(answerFieldsOf(multipleChoice("1" as unknown as string[]), authoredChoices))
+      .toEqual({ cleared: true });
+    expect(answerFieldsOf(imageQuestion(5 as unknown as string, "u"), {}))
+      .toEqual({ answerText: kDrawingNoText, cleared: false });
+  });
+
   it("writes an open response's text", () => {
     expect(answerFieldsOf(openResponse("Plants need light"), {})).toEqual({ answerText: "Plants need light", cleared: false });
   });

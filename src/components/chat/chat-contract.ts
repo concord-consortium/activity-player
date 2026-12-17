@@ -177,8 +177,9 @@ function readTargetedHighlight(h: any): ITargetedHighlight | undefined {
 }
 
 function readTourStep(s: any): ITutorTourStep | undefined {
+  // A step id over the receipt limit still parses; the presenter skips that step like a refused one.
   if (!s || !isId(s.interactiveId) || !isId(s.targetId) || !isText(s.text, kMaxStepText)
-      || s.advance !== "button" || !isId(s.receiptStepId)) {
+      || s.advance !== "button" || typeof s.receiptStepId !== "string" || s.receiptStepId === "") {
     return undefined;
   }
   const { interactiveId, targetId, text, receiptStepId } = s;

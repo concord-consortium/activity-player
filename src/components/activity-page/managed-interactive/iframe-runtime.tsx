@@ -47,6 +47,12 @@ import "./iframe-runtime.scss";
 const kDefaultHeight = 300;
 const kInteractiveStateRequestTimeout = 20000; // ms
 
+interface IStateRequest {
+  promise: Promise<void>;
+  unloading: boolean;
+  settle: () => void;
+}
+
 const getListenerTypes = (textDecorationHandlerInfo: ITextDecorationHandlerInfo): Array<{type: string}> => {
   const { eventListeners } = textDecorationHandlerInfo;
   if (eventListeners instanceof Array) {
@@ -139,7 +145,6 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     onQuestionGateEvent, saveBeforeTurn } = props;
 
   const [reloadCount, setReloadCount] = useState<number>(0);
-  const iframePhoneTimeout = useRef<number|undefined>(undefined);
   const unregisterStateSaver = useRef<() => void>();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   // Stable composed ref so the iframe isn't detached/reattached every render
@@ -155,12 +160,8 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
   const setInteractiveStateRef = useRef<((state: any) => void)>(setInteractiveState);
   setInteractiveStateRef.current = setInteractiveState;
   const linkedInteractivesRef = useRef(linkedInteractives?.length ? { linkedInteractives } : { linkedInteractives: [] });
-  const interactiveStateRequest = {
-    promise: useRef<Promise<void>>(),
-    resolveAndCleanup: useRef<() => void>(),
-    // The pending request told the interactive it is unloading.
-    unloading: useRef(false),
-  };
+  // Posted getInteractiveState requests not yet answered, oldest first. The interactive answers them in order.
+  const stateRequests = useRef<IStateRequest[]>([]);
   // The latest interactive state, sent by every initInteractive. The interactiveState listener updates it,
   // Clear & start over clears it, and a url change takes the parent's, which includes saves made elsewhere.
   const currentInteractiveState = useRef<any>(withoutLegacyNoChange(initialInteractiveState));
@@ -188,6 +189,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
       // Every "hello" comes from a client waiting for initInteractive, even on an existing connection.
       startedPhoneRef.current = undefined;
+      settleStateRequests();
 
       // An anonymous run has no portal data in context: use what initializeAnonymousDB stored, else
       // work it out from the URL.
@@ -220,9 +222,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
           // save the current interactive state with a new timestamp
           setInteractiveStateRef.current(currentInteractiveState.current);
         }
-        if (interactiveStateRequest.promise.current) {
-          interactiveStateRequest.resolveAndCleanup.current?.();
-        }
+        stateRequests.current[0]?.settle();
       });
       addListener("height", (newHeight: number) => {
         setHeightFromInteractive(newHeight);
@@ -541,6 +541,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     // Cleanup.
     return () => {
       disposed = true;
+      settleStateRequests();
       // Unregister all components that were proxied through this iframe handler so
       // we don't leave dangling registered components and so the current component is
       // silenced if it is being read when the iframe unloads
@@ -584,40 +585,33 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     // would arrive to resolve the request, so it would time out and report a save failure.
     const phone = phoneRef.current;
     if (!phone || startedPhoneRef.current !== phone) return Promise.resolve();
-    if (interactiveStateRequest.promise.current) {
-      if (options?.unloading && !interactiveStateRequest.unloading.current) {
-        phone.post("getInteractiveState", options);
-        interactiveStateRequest.unloading.current = true;
-      }
-    } else {
-      phone.post("getInteractiveState", options);
-      interactiveStateRequest.unloading.current = !!options?.unloading;
-      let timer: number | undefined;
-      const request: Promise<void> = new Promise<void>((resolve, reject) => {
-        const cleanup = () => {
-          window.clearTimeout(timer);
-          if (iframePhoneTimeout.current === timer) iframePhoneTimeout.current = undefined;
-          if (interactiveStateRequest.promise.current === request) {
-            interactiveStateRequest.promise.current = undefined;
-            interactiveStateRequest.resolveAndCleanup.current = undefined;
-          }
-        };
-        interactiveStateRequest.resolveAndCleanup.current = () => {
-          resolve();
-          cleanup();
-        };
-        timer = window.setTimeout(() => {
-          if (interactiveStateRequest.promise.current !== request) return;
-          const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
-          console.error(msg);
-          reject(msg);
-          cleanup();
-        }, kInteractiveStateRequestTimeout);
-        iframePhoneTimeout.current = timer;
-      });
-      interactiveStateRequest.promise.current = request;
-    }
-    return interactiveStateRequest.promise.current;
+    const pending = stateRequests.current;
+    const last = pending[pending.length - 1];
+    // A request already pending answers this one, unless this one is the first to tell the interactive it is
+    // unloading: that is answered only by the response after the pending ones.
+    if (last && (!options?.unloading || pending.some(r => r.unloading))) return last.promise;
+    phone.post("getInteractiveState", options);
+    let settle: () => void = () => undefined;
+    const promise = new Promise<void>((resolve, reject) => {
+      const remove = () => {
+        window.clearTimeout(timer);
+        stateRequests.current = stateRequests.current.filter(r => r !== entry);
+      };
+      const timer = window.setTimeout(() => {
+        const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
+        console.error(msg);
+        remove();
+        reject(msg);
+      }, kInteractiveStateRequestTimeout);
+      settle = () => { remove(); resolve(); };
+    });
+    const entry: IStateRequest = { promise, unloading: !!options?.unloading, settle };
+    stateRequests.current = [...stateRequests.current, entry];
+    return promise;
+  };
+  // Nothing will answer the requests a replaced or reloaded interactive was asked, so they are settled.
+  const settleStateRequests = () => {
+    [...stateRequests.current].forEach(r => r.settle());
   };
   const saveStateRef = useRef(saveInteractiveStateBeforeClose);
   saveStateRef.current = saveInteractiveStateBeforeClose;
@@ -629,10 +623,6 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
   const handleResetButtonClick = (event: any) => {
     if (accessibilityClick(event) && confirm("Are you sure you want to clear your work and start over on this item?")) {
-      if (iframePhoneTimeout.current) {
-        clearTimeout(iframePhoneTimeout.current);
-        iframePhoneTimeout.current = undefined;
-      }
       phoneRef.current?.disconnect();
       setInteractiveStateRef.current(null);
       setInteractiveState(null);

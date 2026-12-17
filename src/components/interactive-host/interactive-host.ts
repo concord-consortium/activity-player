@@ -114,8 +114,12 @@ export const setTurnHandler = (handler: AiTurnHandler) => {
   turnHandler = handler;
   return () => { if (turnHandler === handler) turnHandler = undefined; };
 };
-// Awaited before each tour step is shown; false fails the tour at that step.
-export const setTourStepGate = (gate: GuidanceTourStepCheck | undefined) => { tourStepGate = gate; };
+// Awaited before each tour step is shown; false fails the tour at that step. Returns a cleanup that clears the
+// slot only while it still holds this gate.
+export const setTourStepGate = (gate: GuidanceTourStepCheck) => {
+  tourStepGate = gate;
+  return () => { if (tourStepGate === gate) tourStepGate = undefined; };
+};
 export const addReplyStatusListener = (l: ReplyStatusListener) => {
   replyStatusListeners.add(l);
   return () => { replyStatusListeners.delete(l); };

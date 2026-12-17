@@ -1,7 +1,7 @@
 import { GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
 import { DirectiveChannel, DirectivePresenter, IPresentedReply } from "./directive-presenter";
 import { FinalReceipt, IReceiptTarget } from "./receipts";
-import { ITargetedHighlight, ITutorDirective, ITutorTour } from "./chat-contract";
+import { ITargetedHighlight, ITutorDirective, ITutorTour, readDirectives } from "./chat-contract";
 import {
   addHostedInteractive, addStepStatusListener, basisOf, guidanceManager, removeHostedInteractive,
   resetInteractiveHostForTests, setHostedSupport, tourRunner
@@ -602,6 +602,59 @@ describe("DirectivePresenter", () => {
       expect(ends()).toEqual([{ stepId: stepAt(0) }]);
       expect(channel.written).toEqual(["t1/s0 stale"]);
       expect(channel.calls).toEqual(["reserve t1/s0", "report t1/s0 stale", "reserve t2/s0"]);
+    });
+
+    it("leaves the running tour alone when a reply from an earlier page visit carries a tour", async () => {
+      await runTo(0);
+      channel.answer("t1/s0", true);
+      await flush();
+      expect(shows()).toHaveLength(1);
+      presenter.present({ ...reply([tour("t2")]), replyId: "a0", visit: { pageVisitId: "visit-0", activityId: 9, pageId: 2000 } });
+      await flush();
+      expect(tourEnds).toEqual([]);
+      expect(ends()).toEqual([]);
+      expect(tourRunner.running).toBe(true);
+    });
+
+    it("parses a step id over 128 characters, and skips that step like a refused one with a warning", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      const longId = "s".repeat(129);
+      const directives = readDirectives({ tours: [{
+        tourId: "t1", basis: { stateEpoch: epoch, stateCursor: "0" }, order: 0,
+        steps: [
+          { interactiveId: "wild", targetId: "start", text: "Step 0", advance: "button", receiptStepId: "s0" },
+          { interactiveId: "wild", targetId: "wind", text: "Step 1", advance: "button", receiptStepId: longId },
+        ],
+      }] });
+      expect(directives).toHaveLength(1);
+      presenter.present(reply(directives));
+      await flush();
+      channel.answer("t1/s0", true);
+      await flush();
+      status(stepAt(0), "shown");
+      status(stepAt(0), "completed");
+      await flush();
+      expect(shows()).toHaveLength(1);
+      expect(channel.calls).toEqual(["reserve t1/s0", "report t1/s0 rendered"]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 1, step: { status: "notPermitted" } }]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(longId));
+    });
+
+    it("releases the tour step gate once the tour ends", async () => {
+      await runTo(2);
+      channel.answer("t1/s2", true);
+      await flush();
+      status(stepAt(2), "completed");
+      await flush();
+      expect(tourEnds).toEqual([{ status: "completed" }]);
+      const calls = [...channel.calls];
+      void tourRunner.start({ tourId: "plain", steps: [
+        { interactiveId: "wild", targetId: "start", text: "Plain", advance: "button" },
+      ] });
+      await flush();
+      expect(shows().map(s => s.text)).toEqual(["Step 0", "Step 1", "Step 2", "Plain"]);
+      expect(channel.calls).toEqual(calls);
+      tourRunner.cancel();
     });
 
     it("runs a tour from a reply without needsReservation with the rechecks and no receipts", async () => {

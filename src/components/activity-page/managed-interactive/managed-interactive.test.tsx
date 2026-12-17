@@ -698,6 +698,30 @@ describe("ManagedInteractive component", () => {
         expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "light", cleared: false }]);
       });
 
+      it.each([
+        ["choice ids that are not an array", { answerType: "multiple_choice_answer", selectedChoiceIds: "c1" }],
+        ["image answer text that is not a string", { answerType: "image_question_answer", answerText: 5 }],
+      ])("still saves an answer with %s", (_case, state) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", state); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        warn.mockRestore();
+      });
+
+      it("still saves the answer when preparing its answer doc throws", () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        const failing: ChatAnswerSink = { ...sink, currentPageVisitId: () => { throw new Error("no visit"); } };
+        registerChatAnswerSink(failing);
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", { answerType: "open_response_answer", answerText: "x" }); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        expect(mockCreateOrUpdateAnswer.mock.calls[0][2]).toBeUndefined();
+        expect(warn).toHaveBeenCalledWith("[chat] answer doc not prepared:", "no visit");
+        unregisterChatAnswerSink(failing);
+        warn.mockRestore();
+      });
+
       it("passes no callback for an interactive's own state", () => {
         renderQuestion();
         act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });

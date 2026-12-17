@@ -57,6 +57,17 @@ describe("buildTurnInteractive", () => {
     expect(map?.contextJson).toBe(JSON.stringify({ wind: "turn" }));
   });
 
+  it("keeps the map without the context when the context cannot be written as JSON", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const cyclic: any = { wind: 3 };
+    cyclic.self = cyclic;
+    const map = interactiveMap("a", cyclic);
+    expect(map).toMatchObject({ interactiveId: "a", targets: [] });
+    expect(map).not.toHaveProperty("contextJson");
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
   it("is undefined for an interactive that is not hosted", () => {
     expect(interactiveMap("gone")).toBeUndefined();
   });

@@ -66,8 +66,11 @@ export class DirectivePresenter {
 
   present(reply: IPresentedReply) {
     if (this.disposed) return;
-    // A new tour replaces the running one.
-    if (this.tour && reply.directives.some(d => d.kind === "tour")) this.active?.end();
+    // A new tour on the current page visit replaces the running one; one from an earlier visit is never shown.
+    if (this.tour && reply.visit.pageVisitId === this.channel.currentPageVisitId()
+        && reply.directives.some(d => d.kind === "tour")) {
+      this.active?.end();
+    }
     reply.directives.forEach(directive => this.queue.push({ reply, directive }));
     if (this.draining || this.queue.length === 0) return;
     this.draining = true;
@@ -156,11 +159,12 @@ export class DirectivePresenter {
   private async showTour(reply: IPresentedReply, tour: ITutorTour) {
     const run: ITourRun = { reply, tour, steps: tour.steps.map(() => ({})) };
     this.tour = run;
-    setTourStepGate((_step, { index }) => this.tourStepGate(run, index));
+    const release = setTourStepGate((_step, { index }) => this.tourStepGate(run, index));
     const done = tourRunner.start({ tourId: tour.tourId, steps: tour.steps.map(({ receiptStepId, ...s }) => s) });
     const active = { end: () => tourRunner.cancel() };
     this.active = active;
     const end = await done;
+    release();
     if (this.tour === run) this.tour = undefined;
     if (this.active === active) this.active = undefined;
     this.tourEnded(run, end);

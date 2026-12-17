@@ -210,6 +210,13 @@ describe("chat contract", () => {
       expect(read.map(orderOf)).toEqual([1]);
     });
 
+    it("reads a tour whose step id is over 128 characters, leaving the limit to the presenter", () => {
+      const longId = "s".repeat(129);
+      const read = readDirectives({ tours: [tour(0, { steps: [step(), step({ receiptStepId: longId })] })] });
+      expect(read).toHaveLength(1);
+      expect(read[0].kind === "tour" && read[0].tour.steps[1].receiptStepId).toBe(longId);
+    });
+
     it("accepts a label of 256 characters and step text of 512", () => {
       const read = readDirectives({
         highlights: [highlight(0, { label: "x".repeat(256) })], tours: [tour(1, { steps: [step({ text: "y".repeat(512) })] })],

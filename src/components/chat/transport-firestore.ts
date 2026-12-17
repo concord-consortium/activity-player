@@ -85,16 +85,15 @@ interface TargetReceipts {
   target?: IReceiptTarget;
 }
 
-// An interactive turn this transport wrote whose reply goes back to the interactive.
+// An interactive turn this transport wrote, or is writing, whose reply goes back to the interactive.
 interface InteractiveTurn {
   interactiveId: string;
   epoch: string;
   visit: IReplyVisit;
   // Resolves once the AI manager accepts replies for the turn.
   ready: Promise<void>;
-  written?: boolean;
-  // The parent has been seen off "error" since the turn was written, so a parent error is this turn's.
-  parentCleared?: boolean;
+  // The parent has been seen off "error" since the turn's write was issued, so a parent error is this turn's.
+  parentCleared: boolean;
   settled?: boolean;
   // The reply sent back for the turn; any other reply to it arrives too late to send.
   routedReplyId?: string;
@@ -626,7 +625,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     toWrite: Array<[IReceiptTarget, ReceiptStatus, boolean]>, ownTurn: boolean
   ) {
     const d = reply.data;
-    if (d.needsReservation !== true || d.userText == null || d.errorCode != null) return;
+    if (d.needsReservation !== true || d.userText == null || d.errorCode != null || d.historyOnly === true) return;
     const target = this.messageTarget(reply, byId);
     const key = receiptKey(target ?? { replyId: reply.id, component: "message", stepId: "" });
     if (!target || receipts?.final || receipts?.mayPresent === false || this.reserveFailed.has(key)) return;
@@ -821,7 +820,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   private async routeInteractiveReply(reply: MessageDoc, turnId: string, turn: InteractiveTurn) {
     const d = reply.data;
     if (d.errorCode != null) return void this.sendToInteractive(turnId, turn, { error: "failed" });
-    if (d.userText == null) return void this.sendToInteractive(turnId, turn, { noReply: true });
+    // A reply kept only for the history is never shown, so the interactive hears nothing from it.
+    if (d.userText == null || d.historyOnly === true) {
+      return void this.sendToInteractive(turnId, turn, { noReply: true });
+    }
     const content = { text: String(d.userText) };
     if (d.needsReservation !== true) return void this.sendToInteractive(turnId, turn, content);
     const target: IReceiptTarget = { replyId: reply.id, component: "message", stepId: "", visit: turn.visit };
@@ -878,7 +880,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   // The parent's error ends the student's last unanswered turn; an interactive waiting on it falls back.
   private failUnansweredTurn() {
     if (this.parentStatus !== "error") {
-      this.interactiveTurns.forEach(t => { if (t.written) t.parentCleared = true; });
+      this.interactiveTurns.forEach(t => { t.parentCleared = true; });
     }
     const turnId = this.parentStatus === "error" && this.awaitingReply ? this.lastUserId : undefined;
     const turn = turnId !== undefined ? this.interactiveTurns.get(turnId) : undefined;
@@ -1089,17 +1091,27 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (this.opts.path.kind !== "learner") return { error: "unavailable" };
     if (this.recoveryOffered) return { error: "refused" };
     const base = this.turnDocBase("interactive");
+    const epoch = basisOf(interactiveId)?.stateEpoch;
+    if (epoch === undefined) return { error: "failed", message: "The interactive is gone" };
     const [interactive] = await Promise.all([buildTurnInteractive(interactiveId, request.context), this.prepareTurn()]);
     if (this.recoveryOffered) return { error: "refused" };
     if (!interactive) return { error: "failed", message: "The interactive is gone" };
+    // A turn is written only for the interactive and page visit that started it.
+    if (basisOf(interactiveId)?.stateEpoch !== epoch || interactive.basis.stateEpoch !== epoch) {
+      return { error: "failed", message: "The interactive reloaded" };
+    }
+    if (this.disposed || this.opts.getLive().pageVisitId !== base.pageVisitId) {
+      return { error: "failed", message: "The page changed" };
+    }
     const ref = this.messagesRef().doc();
     // Recorded before the write, since its reply may arrive in the snapshot that carries the write.
     let ready: () => void = () => undefined;
     const turn: InteractiveTurn | undefined = request.replyTo !== "interactive" ? undefined : {
       interactiveId,
-      epoch: interactive.basis.stateEpoch,
+      epoch,
       visit: { pageVisitId: base.pageVisitId, activityId: base.activityId, pageId: base.pageId },
       ready: new Promise<void>(resolve => { ready = resolve; }),
+      parentCleared: this.parentStatus !== "error",
     };
     if (turn) this.interactiveTurns.set(ref.id, turn);
     this.addLearnerRequest(ref.id);
@@ -1113,8 +1125,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
       return { error: "failed", message: (e as Error)?.message };
     }
     if (turn) {
-      turn.written = true;
-      turn.parentCleared = this.parentStatus !== "error";
+      if (!turn.parentCleared) turn.parentCleared = this.parentStatus !== "error";
       // The AI manager posts aiTurnStarted, and accepts the reply, a few microtasks after this returns.
       setTimeout(ready, 0);
       if (!turn.settled) {

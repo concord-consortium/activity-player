@@ -25,12 +25,22 @@ export async function buildTurnInteractive(id: string, turnContext?: JsonObject)
   return interactiveMap(id, context);
 }
 
+// A context can hold what JSON cannot (a cycle, a BigInt); the map then goes without it.
+function contextJsonOf(id: string, context: JsonObject) {
+  try {
+    return JSON.stringify(context);
+  } catch (e) {
+    console.warn(`AI context from ${id} cannot be sent:`, (e as Error)?.message);
+    return undefined;
+  }
+}
+
 // Synchronous, from the latest context, for a doc that must not wait on the interactive. Undefined once the
 // interactive is gone. The basis is read after the context, so it is the one that context produced.
 export function interactiveMap(id: string, context = contextOf(id)): ITurnInteractive | undefined {
   const basis = basisOf(id);
   if (!basis) return undefined;
-  const json = context === undefined ? undefined : JSON.stringify(context);
+  const json = context === undefined ? undefined : contextJsonOf(id, context);
   if (json && json.length > kMaxContextJson) console.warn(`AI context from ${id} is too large to send`);
   const targets = targetsOf(id);
   if (targets.length > kMaxTargets) console.warn(`${id} declared more than ${kMaxTargets} guidance targets`);

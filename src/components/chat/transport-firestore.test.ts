@@ -35,6 +35,8 @@ let rejectAdd: ((doc: any) => boolean) | undefined;
 let rejectCode = "permission-denied";
 // When it returns a promise, an `add` write lands only once that promise resolves.
 let holdAdd: ((doc: any) => Promise<void> | undefined) | undefined;
+// When it returns a promise, a `doc(id).set` write lands only once that promise resolves.
+let holdSet: ((id: string, doc: any) => Promise<void> | undefined) | undefined;
 // Runs once a `doc(id).set` write has landed, before the write's promise resolves.
 let afterSet: ((id: string, doc: any) => void) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
@@ -81,6 +83,8 @@ jest.mock("../../firebase-db", () => {
           return {
             id,
             set: async (doc: any) => {
+              const hold = holdSet?.(id, doc);
+              if (hold) await hold;
               if (rejectAdd?.(doc)) throw denied(rejectCode);
               if (messageSetIds.includes(id)) throw denied();
               messageSetIds.push(id);
@@ -172,6 +176,7 @@ describe("FirestoreTransport", () => {
     rejectAdd = undefined;
     holdAdd = undefined;
     afterSet = undefined;
+    holdSet = undefined;
     rejectCode = "permission-denied";
     refPaths.length = 0;
     live = { pageId: 2000, pageVisitId: "visit-1", hints: kHints };
@@ -2149,6 +2154,18 @@ describe("FirestoreTransport", () => {
         expect(typeof doc.interactive.basis.stateEpoch).toBe("string");
       });
 
+      it("writes a typed turn whose interactive's context cannot be written as JSON, without the context", async () => {
+        hostDeclaring();
+        const cyclic: any = { wind: 3 };
+        cyclic.self = cyclic;
+        phone.fakeMessage("aiContext", { context: cyclic });
+        const transport = makeLearnerTransport();
+        await transport.sendUserMessage("hi");
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive).toMatchObject({ interactiveId: "sim", targets: [target("start")] });
+        expect(messageAdds[0].interactive).not.toHaveProperty("contextJson");
+      });
+
       it("writes a turn with no text as an empty text", async () => {
         hostDeclaring();
         const transport = makeLearnerTransport();
@@ -2195,6 +2212,20 @@ describe("FirestoreTransport", () => {
         expect(answer).toEqual({ requestId: 1, error: "refused" });
         expect(messageAdds).toHaveLength(0);
         transport.dispose();
+      });
+
+      it("fails a turn, writing nothing, when the interactive says hello again during the context wait", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        setHostedSupport("sim", { aiConversation: true });
+        const decision = transport.startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+        await flush();
+        expect(phone.postsOf("getAiContext")).toHaveLength(1);
+        addHostedInteractive("sim", phone);
+        setHostedSupport("sim", { aiConversation: true });
+        phone.fakeMessage("aiContext", { context: { wind: 5 } });
+        expect(await decision).toMatchObject({ error: "failed" });
+        expect(messageAdds).toHaveLength(0);
       });
 
       it("refuses a typed turn when the recovery row shows while it waits for the context", async () => {
@@ -2570,6 +2601,60 @@ describe("FirestoreTransport", () => {
         expect(replies()).toEqual([{ turnId, error: "failed" }]);
       });
 
+      it.each([
+        ["", false],
+        [", after an earlier turn's error", true],
+      ])("sends failed for a parent error that lands before the turn's write is acknowledged%s", async (_case, earlier) => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        if (earlier) emitParent({ status: "error", errorCode: "W" });
+        let ack: () => void = () => undefined;
+        let pendingDoc: { id: string; data: any } | undefined;
+        holdSet = (id, doc) => {
+          pendingDoc = { id, data: doc };
+          return new Promise<void>(resolve => { ack = resolve; });
+        };
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+        await settle();
+        expect(pendingDoc).toBeDefined();
+        emitMessages([{ ...pendingDoc!, pending: true }]);
+        emitParent({ status: "generating" });
+        emitParent({ status: "error", errorCode: "X" });
+        await settle();
+        expect(replies()).toEqual([]);
+        ack();
+        await settle();
+        jest.advanceTimersByTime(0);
+        await settle();
+        expect(phone.postsOf("aiTurnStarted").map(p => p.content)).toEqual([{ requestId: 1, turnId: pendingDoc!.id }]);
+        expect(replies()).toEqual([{ turnId: pendingDoc!.id, error: "failed" }]);
+      });
+
+      it("sends failed for a parent error that lands before the turn's doc is first seen", async () => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        let ack: () => void = () => undefined;
+        let pendingDoc: { id: string; data: any } | undefined;
+        holdSet = (id, doc) => {
+          pendingDoc = { id, data: doc };
+          return new Promise<void>(resolve => { ack = resolve; });
+        };
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+        await settle();
+        emitParent({ status: "generating" });
+        emitParent({ status: "error", errorCode: "X" });
+        ack();
+        await settle();
+        jest.advanceTimersByTime(0);
+        emitMessages([pendingDoc!]);
+        await settle();
+        expect(replies()).toEqual([{ turnId: pendingDoc!.id, error: "failed" }]);
+      });
+
       it("sends nothing for an in-flight unknown delivery while generating", async () => {
         await begin();
         await deliver();
@@ -2780,6 +2865,31 @@ describe("FirestoreTransport", () => {
           await deliver(needs(), grant(true));
           transport.dispose();
           expect(statuses()).toEqual(["reserved", "unknown"]);
+        });
+
+        it("sends a reply kept only for the history as noReply, with no reservation, receipt or directives", async () => {
+          await begin();
+          const presented: unknown[] = [];
+          transport.onReplyPresented(r => presented.push(r));
+          await deliver(reply({ needsReservation: true, historyOnly: true, highlights: [{
+            label: "Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+            basis: { stateEpoch: "e1", stateCursor: "0" }, order: 0,
+          }] }));
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          expect(statuses()).toEqual([]);
+          expect(presented).toEqual([]);
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+        });
+
+        it("reserves nothing for a reply kept only for the history that arrives after the turn timed out", async () => {
+          await begin();
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          await deliver(reply({ needsReservation: true, historyOnly: true }));
+          expect(statuses()).toEqual([]);
+          expect(replies()).toEqual([{ turnId, error: "timeout" }]);
         });
 
         it("sends a silent reply as noReply with no reservation, receipt or timer", async () => {
@@ -3210,6 +3320,20 @@ describe("FirestoreTransport", () => {
       clearAnswerSavesForTests();
       resetInteractiveHostForTests();
       jest.useRealTimers();
+    });
+
+    it.each([
+      ["the interactive reloads", () => addHostedInteractive("sim", new MockInteractivePhone())],
+      ["the page visit changes", () => { live = { ...live, pageVisitId: "visit-2" }; }],
+    ])("fails an interactive turn, writing nothing, when %s during the save wait", async (_case, during) => {
+      savingInteractive("q1");
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat", context: {} });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(["save q1"]);
+      during();
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs);
+      expect(await decision).toMatchObject({ error: "failed" });
+      expect(messageAdds).toHaveLength(0);
     });
 
     it("writes a typed turn only after every interactive saved and its answer write committed", async () => {

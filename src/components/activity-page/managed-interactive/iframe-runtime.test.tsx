@@ -566,18 +566,52 @@ describe("IframeRuntime component", () => {
     await expect(request).resolves.toBeUndefined();
   });
 
-  it("still tells the interactive it is unloading when a state request is already pending", () => {
+  it("answers an unloading request posted behind a pending one only with the response after it", async () => {
+    const setInteractiveState = jest.fn();
     const ref = React.createRef<IframeRuntimeImperativeAPI>();
-    renderWith({ ref });
+    renderWith({ ref, setInteractiveState });
     act(() => { jest.runAllTimers(); });
     mockPost.mockClear();
     const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const settled = (promise: Promise<void>) => {
+      const seen = { done: false };
+      void promise.then(() => { seen.done = true; });
+      return seen;
+    };
     const pending = ref.current!.saveInteractiveStateBeforeClose();
     const unloading = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
-    ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
-    expect(unloading).toBe(pending);
+    expect(ref.current!.saveInteractiveStateBeforeClose({ unloading: true })).toBe(unloading);
     expect(stateRequests()).toEqual([["getInteractiveState", undefined], ["getInteractiveState", { unloading: true }]]);
-    act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });
+    const pendingDone = settled(pending);
+    const unloadingDone = settled(unloading);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "ordinary" }); });
+    await act(async () => { await Promise.resolve(); });
+    expect(pendingDone.done).toBe(true);
+    expect(unloadingDone.done).toBe(false);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "final" }); });
+    await act(async () => { await Promise.resolve(); });
+    expect(unloadingDone.done).toBe(true);
+    expect(setInteractiveState).toHaveBeenLastCalledWith({ answer: "final" });
+  });
+
+  it("settles a pending state request on Clear & start over, and asks the new iframe afresh", async () => {
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    const { getByTestId } = renderWith({ ref, showDeleteDataButton: true });
+    act(() => { jest.runAllTimers(); });
+    const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const before = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    let beforeDone = false;
+    void before.then(() => { beforeDone = true; });
+    act(() => { fireEvent.click(getByTestId("reset-button")); });
+    await act(async () => { await Promise.resolve(); });
+    expect(beforeDone).toBe(true);
+    act(() => { jest.runAllTimers(); });
+    mockPost.mockClear();
+    const after = ref.current!.saveInteractiveStateBeforeClose();
+    expect(after).not.toBe(before);
+    expect(stateRequests()).toEqual([["getInteractiveState", undefined]]);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "new" }); });
+    await expect(after).resolves.toBeUndefined();
   });
 
   it("leaves a later state request alone when an answered one's timeout comes due", async () => {
@@ -618,6 +652,30 @@ describe("IframeRuntime component", () => {
       act(() => { afterConnectedCallback(); });
     };
     const postsOf = (type: string) => mockPost.mock.calls.filter(([t]) => t === type).map(([, data]) => data);
+
+    it.each([
+      ["the url changes", (rerender: (ui: React.ReactElement) => void, ref: React.RefObject<IframeRuntimeImperativeAPI>) => {
+        rerender(runtimeWith({ ref, url: "https://concord.org/other" }));
+      }],
+      ["the interactive says hello again", () => helloAgain()],
+    ])("settles a pending state request when %s, and asks the interactive afresh after", async (_case, replace) => {
+      const ref = React.createRef<IframeRuntimeImperativeAPI>();
+      const { rerender } = renderWith({ ref });
+      act(() => { jest.runAllTimers(); });
+      const before = ref.current!.saveInteractiveStateBeforeClose();
+      let beforeDone = false;
+      void before.then(() => { beforeDone = true; });
+      replace(rerender, ref);
+      await act(async () => { await Promise.resolve(); });
+      expect(beforeDone).toBe(true);
+      act(() => { jest.runAllTimers(); });
+      mockPost.mockClear();
+      const after = ref.current!.saveInteractiveStateBeforeClose();
+      expect(after).not.toBe(before);
+      expect(postsOf("getInteractiveState")).toEqual([undefined]);
+      act(() => { dispatchMessageFromChild("interactiveState", { answer: "new" }); });
+      await expect(after).resolves.toBeUndefined();
+    });
 
     it("re-inits with the latest state the interactive sent", () => {
       renderWith({ initialInteractiveState: { run: 0 } });
