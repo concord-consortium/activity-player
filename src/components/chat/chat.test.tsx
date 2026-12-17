@@ -38,6 +38,24 @@ describe("Chat component", () => {
     expect(screen.getByTestId("chat-row-assistant")).toHaveTextContent("Let's think about it.");
   });
 
+  it("shows an interactive's turn with no text as asking for help, and one with text as its text", () => {
+    const turns: ChatTurn[] = [
+      { id: "i1", sender: "user", text: "", fromInteractive: true },
+      { id: "i2", sender: "user", text: "Why did it stop?", fromInteractive: true },
+      { id: "u1", sender: "user", text: "" },
+    ];
+    render(<Chat chat={makeChat({ turns })} />);
+    const rows = screen.getAllByTestId("chat-row-user");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent("You, from the interactive:Asked for help");
+    expect(rows[1]).toHaveTextContent("You, from the interactive:Why did it stop?");
+    expect(rows[0]).not.toHaveTextContent("You said:");
+    expect(rows[1]).not.toHaveTextContent("You said:");
+    expect(rows[2]).toHaveTextContent("You said:");
+    expect(rows[1]).not.toHaveTextContent("Asked for help");
+    expect(rows[2]).not.toHaveTextContent("Asked for help");
+  });
+
   it("renders a debug turn as a diagnostic panel (collapsed by default) toggleable open, and excludes it from the live region", () => {
     const turns: ChatTurn[] = [
       { id: "d1", sender: "assistant", text: "would forward log: {}", variant: "debug" },
@@ -198,6 +216,14 @@ describe("buildChatTranscript", () => {
       "### Tutor chat — Wildfire, Page 3: Zones\n\n" +
       "**You:** How do I read the graph?\n\n" +
       "**Tutor:** Each line is one zone.");
+  });
+
+  it("copies an interactive's turn with no text as asking for help", () => {
+    const turns: ChatTurn[] = [
+      { id: "i1", sender: "user", text: "", fromInteractive: true },
+      { id: "a1", sender: "assistant", text: "Try the wind slider." },
+    ];
+    expect(buildChatTranscript(turns)).toBe("**You (from the interactive):** Asked for help\n\n**Tutor:** Try the wind slider.");
   });
 
   it("omits the heading when no title is given", () => {

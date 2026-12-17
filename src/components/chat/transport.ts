@@ -3,6 +3,7 @@
 // The `useChat` hook talks only to a `ChatTransport`, so the entire sidebar UI is buildable and
 // reviewable with no report-service and no OpenAI key. The live FirestoreTransport swaps in behind
 // the same interface with no UI changes.
+import { AiTurnDecision, AiTurnRequest } from "@concord-consortium/interactive-api-host";
 import { Activity, Page } from "../../types";
 import { assemblePageContext, renderPageContext, OrientationHints } from "../../utilities/chat-context";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
@@ -32,6 +33,8 @@ export interface ChatTurn {
   quiet?: boolean;
   // A reply to something before the student's latest message, so it is never announced as its answer.
   answersEarlier?: boolean;
+  // A student turn an interactive started, which may have no text.
+  fromInteractive?: true;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
   // renders these as a distinct diagnostic panel rather than a tutor bubble, and excludes them from
   // the "Tutor said:" live-region announcement. Absent on all live-path turns.
@@ -69,6 +72,8 @@ export interface ChatTransport {
   recover?(action: RecoveryAction): Promise<void>;
   // Tells the transport the panel opened or closed or the page visit changed (live path only).
   presentationChanged?(): void;
+  // Writes a turn an interactive started (live path only).
+  startInteractiveTurn?(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision>;
 }
 
 export interface DebugTransportOptions {

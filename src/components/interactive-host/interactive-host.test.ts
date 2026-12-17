@@ -1,19 +1,9 @@
-import { IInteractivePhone } from "@concord-consortium/interactive-api-host";
 import {
   addHostedInteractive, addReplyStatusListener, addStepStatusListener, aiManager, basisOf, guidanceManager,
   isHosted, noteInteractiveActivity, onHostChange, removeHostedInteractive, resetInteractiveHostForTests, runOf,
   setHostedSupport, setTurnHandler, targetsOf, turnInteractive
 } from "./interactive-host";
-
-class MockPhone implements IInteractivePhone {
-  public posts: Array<{ message: string; content: any }> = [];
-  private listeners: Record<string, (content?: any) => void> = {};
-  public post(message: string, content?: any) { this.posts.push({ message, content }); }
-  public addListener(message: string, callback: (content?: any) => void) { this.listeners[message] = callback; }
-  public removeListener(message: string) { delete this.listeners[message]; }
-  public fakeMessage(message: string, content?: any) { this.listeners[message]?.(content); }
-  public postsOf(message: string) { return this.posts.filter(p => p.message === message); }
-}
+import { MockInteractivePhone as MockPhone } from "../../test-utils/mock-interactive-phone";
 
 const flush = async () => {
   for (let i = 0; i < 10; i++) {
@@ -189,6 +179,20 @@ describe("interactive host", () => {
       next.fakeMessage("startAiTurn", { requestId: 3, targetId: "help", replyTo: "chat" });
       await flush();
       expect(turnAnswers(next)).toEqual([{ requestId: 3, error: "unavailable" }]);
+    });
+
+    it("clears the turn handler on its cleanup only while it still holds that handler", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      const clearFirst = setTurnHandler(() => ({ turnId: "first" }));
+      const clearSecond = setTurnHandler(() => ({ turnId: "second" }));
+      clearFirst();
+      phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
+      await flush();
+      clearSecond();
+      phone.fakeMessage("startAiTurn", { requestId: 2, targetId: "help", replyTo: "chat" });
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "second" }, { requestId: 2, error: "unavailable" }]);
     });
 
     it("passes reply statuses to their listeners until they unsubscribe", async () => {

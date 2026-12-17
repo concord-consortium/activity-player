@@ -6,6 +6,10 @@ import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-u
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
 import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
+import {
+  addHostedInteractive, removeHostedInteractive, resetInteractiveHostForTests, setHostedSupport, setTurnHandler
+} from "../interactive-host/interactive-host";
+import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
@@ -14,6 +18,7 @@ const refPaths: ChatPath[] = [];
 // The ids of docs written with `doc(id).set`; a second write to one is refused, as the rules refuse
 // every client update to a message.
 const messageSetIds: string[] = [];
+let autoDocIds = 0;
 // Returns true for a doc whose `add` should reject, as a rules rejection would.
 let rejectAdd: ((doc: any) => boolean) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
@@ -49,13 +54,17 @@ jest.mock("../../firebase-db", () => {
           if (rejectAdd?.(doc)) throw denied();
           messageAdds.push(doc);
         },
-        doc: (id: string) => ({
-          set: async (doc: any) => {
-            if (rejectAdd?.(doc) || messageSetIds.includes(id)) throw denied();
-            messageSetIds.push(id);
-            messageAdds.push(doc);
-          },
-        }),
+        doc: (given?: string) => {
+          const id = given ?? `auto-${++autoDocIds}`;
+          return {
+            id,
+            set: async (doc: any) => {
+              if (rejectAdd?.(doc) || messageSetIds.includes(id)) throw denied();
+              messageSetIds.push(id);
+              messageAdds.push(doc);
+            },
+          };
+        },
       };
     },
     getChatParentRef: (path: ChatPath) => {
@@ -1520,6 +1529,259 @@ describe("FirestoreTransport", () => {
       expect(lastStatus()).toBe("idle");
       transport.dispose();
       jest.useRealTimers();
+    });
+  });
+
+  describe("interactive turns", () => {
+    const kTurnDocKeys = [
+      "kind", "text", "createdAt", "activityUrl", "activityId", "pageId", "pageVisitId",
+      "sequenceTitle", "activityTitle", "activityIndex", "activityCount",
+      "platform_id", "platform_user_id", "context_id", "resource_link_id",
+    ];
+    const target = (id: string) => ({ id, label: `Label ${id}`, visible: true });
+    let phone: MockInteractivePhone;
+    let warn: jest.SpyInstance;
+
+    // An interactive that has declared a target and pushed a context, so it is the typed turn's interactive.
+    const hostDeclaring = (id = "sim") => {
+      phone = new MockInteractivePhone();
+      addHostedInteractive(id, phone);
+      phone.fakeMessage("guidanceTargets", { targets: [target("start")] });
+      phone.fakeMessage("aiContext", { context: { wind: 3 } });
+    };
+    // A turn sent by the interactive through the AI manager, answered by the transport.
+    const startTurn = async (transport: FirestoreTransport, request: any) => {
+      const clear = setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+      phone.fakeMessage("startAiTurn", { requestId: 1, ...request });
+      await flush();
+      clear();
+      const answers = phone.postsOf("aiTurnStarted");
+      expect(answers).toHaveLength(1);
+      return answers[0].content;
+    };
+
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      resetInteractiveHostForTests();
+      warn.mockRestore();
+    });
+
+    describe("on the anonymous path", () => {
+      it("answers an interactive turn unavailable and writes nothing", async () => {
+        hostDeclaring();
+        const transport = makeTransport();
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat", text: "hi" }))
+          .toEqual({ requestId: 1, error: "unavailable" });
+        expect(messageAdds).toHaveLength(0);
+      });
+
+      it("writes a typed turn with no interactive map, even with a declaring interactive", async () => {
+        hostDeclaring();
+        const transport = makeTransport();
+        await transport.sendUserMessage("hi");
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0]).not.toHaveProperty("interactive");
+      });
+    });
+
+    describe("on a learner path", () => {
+      it("writes an interactive doc with exactly the turn's fields, at the id it answers as the turnId", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        const answer = await startTurn(transport,
+          { targetId: "help", replyTo: "interactive", text: "  why?  ", context: { wind: 4 } });
+        expect(messageAdds).toHaveLength(1);
+        const doc = messageAdds[0];
+        expect(answer).toEqual({ requestId: 1, turnId: messageSetIds[0] });
+        expect(Object.keys(doc).sort()).toEqual([...kTurnDocKeys, "replyTo", "targetId", "interactive"].sort());
+        expect(doc).toMatchObject({
+          kind: "interactive", text: "why?", replyTo: "interactive", targetId: "help", pageVisitId: "visit-1",
+        });
+        expect(Object.keys(doc.interactive).sort()).toEqual(["basis", "contextJson", "interactiveId", "targets"]);
+        expect(doc.interactive).toMatchObject({
+          interactiveId: "sim", targets: [target("start")], contextJson: JSON.stringify({ wind: 4 }),
+        });
+        // The turn's own context advanced the cursor before the basis was read.
+        expect(doc.interactive.basis.stateCursor).toBe("2");
+        expect(typeof doc.interactive.basis.stateEpoch).toBe("string");
+      });
+
+      it("writes a turn with no text as an empty text", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat" })).toHaveProperty("turnId");
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0]).toMatchObject({ kind: "interactive", text: "" });
+      });
+
+      it("refuses a turn while the recovery row shows, writing nothing", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+        emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat" }))
+          .toEqual({ requestId: 1, error: "refused" });
+        expect(messageAdds).toHaveLength(0);
+        transport.dispose();
+      });
+
+      // A turn whose fresh context is still unanswered when `during` runs.
+      const turnAwaitingContext = async (transport: FirestoreTransport, during: () => void) => {
+        setHostedSupport("sim", { aiConversation: true });
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
+        await flush();
+        const requests = phone.postsOf("getAiContext");
+        expect(requests).toHaveLength(1);
+        during();
+        phone.fakeMessage("aiContext", { context: { wind: 5 }, hostRequestId: requests[0].content.hostRequestId });
+        await flush();
+        const answers = phone.postsOf("aiTurnStarted");
+        expect(answers).toHaveLength(1);
+        return answers[0].content;
+      };
+
+      it("refuses a turn when the recovery row shows while it waits for the context", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+        const answer = await turnAwaitingContext(transport, () =>
+          emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } }));
+        expect(answer).toEqual({ requestId: 1, error: "refused" });
+        expect(messageAdds).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("refuses a typed turn when the recovery row shows while it waits for the context", async () => {
+        hostDeclaring();
+        setHostedSupport("sim", { aiConversation: true });
+        const transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+        const sent = transport.sendUserMessage("again");
+        const requests = phone.postsOf("getAiContext");
+        expect(requests).toHaveLength(1);
+        emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+        phone.fakeMessage("aiContext", { context: { wind: 5 }, hostRequestId: requests[0].content.hostRequestId });
+        await expect(sent).rejects.toThrow(kSendWhileRecoveryOffered);
+        expect(messageAdds).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("answers failed, writing nothing, when the interactive is removed while the turn waits for its context",
+        async () => {
+          // Called directly: the AI manager posts no answer to an interactive that is gone.
+          hostDeclaring();
+          setHostedSupport("sim", { aiConversation: true });
+          const transport = makeLearnerTransport();
+          const answer = transport.startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+          expect(phone.postsOf("getAiContext")).toHaveLength(1);
+          removeHostedInteractive("sim");
+          expect(await answer).toEqual({ error: "failed", message: "The interactive is gone" });
+          expect(messageAdds).toHaveLength(0);
+        });
+
+      it("answers failed when the write is refused", async () => {
+        hostDeclaring();
+        rejectAdd = doc => doc.kind === "interactive";
+        const transport = makeLearnerTransport();
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat" })).toEqual({
+          requestId: 1, error: "failed", message: "Missing or insufficient permissions.",
+        });
+        expect(messageAdds).toHaveLength(0);
+      });
+
+      it("carries the typed turn's interactive on the user doc when there is one", async () => {
+        const transport = makeLearnerTransport();
+        addHostedInteractive("quiet", new MockInteractivePhone());
+        await transport.sendUserMessage("before");
+        hostDeclaring();
+        await transport.sendUserMessage("after");
+        expect(messageAdds).toHaveLength(2);
+        expect(messageAdds[0]).not.toHaveProperty("interactive");
+        expect(messageAdds[1]).toMatchObject({
+          kind: "user", text: "after",
+          interactive: { interactiveId: "sim", targets: [target("start")], contextJson: JSON.stringify({ wind: 3 }) },
+        });
+        expect(Object.keys(messageAdds[1]).sort()).toEqual([...kTurnDocKeys, "interactive"].sort());
+      });
+
+      it("leaves out a context over 16,384 characters, with a warning, and still writes the turn", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        await startTurn(transport, { targetId: "help", replyTo: "chat", context: { text: "x".repeat(20000) } });
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive).not.toHaveProperty("contextJson");
+        expect(messageAdds[0].interactive.interactiveId).toBe("sim");
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("too large"));
+      });
+
+      it("writes the first 64 of 65 declared targets, with a warning", async () => {
+        hostDeclaring();
+        const targets = Array.from({ length: 65 }, (_, i) => target(`t${i}`));
+        phone.fakeMessage("guidanceTargets", { targets });
+        const transport = makeLearnerTransport();
+        await startTurn(transport, { targetId: "help", replyTo: "chat" });
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive.targets).toEqual(targets.slice(0, 64));
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("more than 64"));
+      });
+
+      it("writes a context holding nested arrays as a JSON string", async () => {
+        hostDeclaring();
+        const context = { grid: [[1, 2], [3, 4]], cells: [{ fire: [true, false] }] };
+        const transport = makeLearnerTransport();
+        await startTurn(transport, { targetId: "help", replyTo: "chat", context });
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive.contextJson).toBe(JSON.stringify(context));
+        expect(JSON.parse(messageAdds[0].interactive.contextJson)).toEqual(context);
+      });
+
+      it("asks a supporting interactive for a fresh context before a typed turn", async () => {
+        hostDeclaring();
+        setHostedSupport("sim", { aiConversation: true });
+        const transport = makeLearnerTransport();
+        const sent = transport.sendUserMessage("hi");
+        const requests = phone.postsOf("getAiContext");
+        expect(requests).toHaveLength(1);
+        phone.fakeMessage("aiContext", { context: { wind: 9 }, hostRequestId: requests[0].content.hostRequestId });
+        await sent;
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive.contextJson).toBe(JSON.stringify({ wind: 9 }));
+      });
+    });
+
+    describe("read back", () => {
+      const interactiveDoc = (data: any = {}) => ({
+        id: "i1", data: { kind: "interactive", text: "", replyTo: "chat", targetId: "help", ...data },
+      });
+
+      it("maps an interactive doc to a student turn marked as the interactive's", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "typed" } }, interactiveDoc({ text: "why?" })]);
+        const last = turns[turns.length - 1];
+        expect(last).toHaveLength(2);
+        expect(last[0]).not.toHaveProperty("fromInteractive");
+        expect(last[1]).toMatchObject({ id: "i1", sender: "user", text: "why?", fromInteractive: true });
+        transport.dispose();
+      });
+
+      it("waits for a reply to an interactive turn, and a reply naming it as its source answers it", () => {
+        const transport = makeLearnerTransport();
+        const states: ChatConversationState[] = [];
+        transport.subscribe(() => undefined, s => states.push(s));
+        emitMessages([interactiveDoc()]);
+        expect(states[states.length - 1].status).toBe("generating");
+        emitMessages([interactiveDoc(), { id: "a1", data: { kind: "assistant", userText: "Try it", sourceMessageId: "i1" } }]);
+        expect(states[states.length - 1].status).toBe("idle");
+        transport.dispose();
+      });
     });
   });
 });

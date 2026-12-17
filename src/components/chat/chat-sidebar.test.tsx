@@ -10,6 +10,8 @@ import { Activity } from "../../types";
 import { installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { getVisiblePages } from "../../utilities/page-walk";
 import _activity from "../../data/version-2/sample-new-sections-activity-1.json";
+import { addHostedInteractive, resetInteractiveHostForTests } from "../interactive-host/interactive-host";
+import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -36,6 +38,7 @@ jest.mock("./transport-firestore", () => {
         sendUserMessage: async () => undefined,
         forwardLog: () => undefined,
         presentationChanged: () => { presentationChanges++; },
+        startInteractiveTurn: async () => ({ turnId: `turn-${constructed.length}` }),
         setLogForwarding: (enabled: boolean) => {
           forwardingCalls.push(enabled);
           if (enabled) forwarder.registerChatLogSink(transport); else forwarder.unregisterChatLogSink(transport);
@@ -71,6 +74,7 @@ const openChat = () => act(() => { fireEvent.click(screen.getByTestId("chat-laun
 
 describe("ChatSidebar", () => {
   afterEach(() => {
+    resetInteractiveHostForTests();
     document.body.classList.remove("ap-chat-open", "ap-chat-push-open");
   });
 
@@ -131,6 +135,11 @@ describe("ChatSidebar", () => {
     expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
   });
 
+  it("leaves the page's interactive turns unavailable on the dry run", async () => {
+    renderSidebar(false);
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
+  });
+
   it("registers the log sink only while the panel is open", () => {
     renderSidebar(false);
     expect(getChatLogSink()).toBeNull();
@@ -172,6 +181,19 @@ const liveSidebar = ({ p = page1, identity: id = learnerIdentity, hints = { acti
 
 const settle = () => act(async () => { await Promise.resolve(); });
 
+// What the page answers a turn an interactive starts.
+const answerToInteractiveTurn = async () => {
+  const phone = new MockInteractivePhone();
+  addHostedInteractive("sim", phone);
+  phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
+  await act(async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  });
+  const answers = phone.postsOf("aiTurnStarted");
+  expect(answers).toHaveLength(1);
+  return answers[0].content;
+};
+
 describe("ChatSidebar on the live path", () => {
   beforeEach(() => {
     constructed.length = 0;
@@ -181,9 +203,20 @@ describe("ChatSidebar on the live path", () => {
     (FirestoreTransport as unknown as jest.Mock).mockClear();
   });
   afterEach(() => {
+    resetInteractiveHostForTests();
     const sink = getChatLogSink();
     if (sink) unregisterChatLogSink(sink);
     document.body.classList.remove("ap-chat-open", "ap-chat-push-open");
+  });
+
+  it("hands the page's interactive turns to the live transport while the panel is mounted", async () => {
+    mockMatch.mockResolvedValue(match());
+    const { unmount } = render(liveSidebar());
+    await settle();
+    expect(constructed).toHaveLength(1);
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, turnId: "turn-1" });
+    unmount();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
   });
 
   it("renders nothing for a learner until the lookup answers", async () => {

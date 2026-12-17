@@ -60,7 +60,7 @@ The parent's `delivery` map is request recovery: whether the backend's request t
 
 ### C4. Message documents
 
-Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayingAt`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
+Messages are immutable to AP: it creates docs and never updates or deletes them. The backend updates three kinds after creating or receiving them: `recovery` (`processedAt`, `disposition`), `receipt` (`mayPresent`, `relayingAt`, `relayedAt`) and `delivery` (`resolved`, `resolution`). Those updates fire the messages trigger again, so the trigger acts only on a create of a `recovery` or `receipt` doc, never on its update (it skips `kind:"recovery"` when `change.before.exists`). AP shows `user`, `interactive`, `assistant` (non-null `userText`, subject to the reservation rules in C11) and `delivery` docs, ignores `log`, `recovery` and `receipt` docs in the display, and ignores any other `kind`.
 
 **`kind: "user"`**: a typed message. Written by AP.
 
@@ -76,6 +76,18 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | `sequenceTitle`, `activityTitle` | string, optional | display-only orientation hints; the other `OrientationHints` fields (`pageNumber`, `pageCount`) are never written |
 | `activityIndex`, `activityCount` | number, optional | the activity's place in a sequence |
 | owner fields | | C2; learners also `resource_link_id` |
+| `interactive` | map, optional | learner paths only: the interactive the turn is about, when one on the page has declared guidance targets or AI context (the most recently active when several have); the map is described under `interactive` docs |
+
+**`kind: "interactive"`**: a turn an interactive started (REPORT-216), learner paths only. Written by AP at an id it makes first, which it gives the interactive as the turn's id. AP shows it as the student's message, "Asked for help" when it has no text.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `"interactive"` | |
+| `text` | string | trimmed; may be `""` |
+| `replyTo` | `"interactive"` \| `"chat"` | where the interactive asked for the reply to be shown |
+| `targetId` | string, 1 to 128 characters | the control the turn came from; need not be a declared guidance target |
+| `interactive` | map | `interactiveId` (the embeddable's `ref_id`, 1 to 128), `basis {stateEpoch (1 to 128), stateCursor (1 to 20)}`, `targets` (at most 64 `{id, label, visible}`; AP drops the rest) and `contextJson` (optional: the interactive's context as a JSON string of at most 16,384 characters, absent when larger). No URL |
+| page, orientation and owner fields | | as on a `user` doc |
 
 **`kind: "log"`**: a forwarded interactive log. Written by AP.
 

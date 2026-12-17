@@ -3,8 +3,10 @@
 //
 // Send:    `add()` a `user` message doc with the client-sent refs, the page and page visit,
 //          display-only orientation hints and owner fields. The backend creates the parent doc.
+//          A turn an interactive starts is an `interactive` doc with the same common fields plus
+//          `replyTo`, `targetId` and `interactive`, set at a pre-made id that is the turn's id.
 // Receive: onSnapshot on the messages subcollection (ordered by createdAt); render `user`,
-//          non-null `assistant` and `delivery` notice docs. A reply with `needsReservation` shows
+//          `interactive`, non-null `assistant` and `delivery` notice docs. A reply with `needsReservation` shows
 //          only once granted. Reload restores history via the same subscription.
 // Status:  onSnapshot on the parent doc's `status`, `errorCode` and `delivery`.
 // Receipts: `receipt` docs report what happened to each reply that needs a reservation.
@@ -12,7 +14,10 @@
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
 // the first error. See scheduleReattach().
+import { AiTurnDecision, AiTurnRequest } from "@concord-consortium/interactive-api-host";
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
+import { turnInteractive } from "../interactive-host/interactive-host";
+import { buildTurnInteractive } from "../interactive-host/turn-interactive";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { ChatOwnerFields } from "./chat-eligibility";
@@ -78,7 +83,7 @@ const placeFields = (d: any) => {
 // conversation until the student navigates away.
 export const kMaxResubscribeAttempts = 5;
 export const kResubscribeBaseMs = 1000;
-// How long an unanswered `user` doc may sit before the wait is called a failure. Long enough to clear
+// How long an unanswered student doc may sit before the wait is called a failure. Long enough to clear
 // a cold start plus a slow generation, short enough that the student isn't left watching dots.
 export const kReplyTimeoutMs = 75000;
 // After another tab's page visit ends, how long to wait for that tab's own receipt before deciding.
@@ -91,7 +96,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private parentErrorCode?: string;
   private delivery?: ChatDelivery;
   private recoveryOffered = false;
-  // The student's last `user` doc is not yet answered by a reply or resolved notice.
+  // The student's last `user` or `interactive` doc is not yet answered by a reply or resolved notice.
   private awaitingReply = false;
   private onState?: (state: ChatConversationState) => void;
   private onTurns?: (turns: ChatTurn[]) => void;
@@ -104,7 +109,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private replyTimer?: ReturnType<typeof setTimeout>;
   private replyTimedOut = false;
   private parentStopped = false;
-  // Id of the unanswered `user` doc the reply timeout is currently running against, so a NEW
+  // Id of the unanswered student doc the reply timeout is currently running against, so a NEW
   // unanswered message restarts the clock while an unchanged wait leaves it alone.
   private pendingUserId?: string;
   private disposed = false;
@@ -271,11 +276,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     let holding = false;
     docs.forEach((doc, idx) => {
       const d = doc.data;
-      if (d.kind === "user") {
+      if (d.kind === "user" || d.kind === "interactive") {
         lastUserIdx = idx;
         lastUserId = doc.id;
         userIdxs.push(idx);
-        turns.push({ id: doc.id, sender: "user", text: d.text ?? "", pending: doc.pending, ...placeFields(d) });
+        turns.push({
+          id: doc.id, sender: "user", text: d.text ?? "", pending: doc.pending, ...placeFields(d),
+          ...(d.kind === "interactive" ? { fromInteractive: true } : {}),
+        });
       } else if (d.kind === "assistant") {
         // Every reply ends the wait for its source and what came before it, including a silent one
         // (userText null), which renders nothing, creates no delivery obligation and is never reserved.
@@ -305,7 +313,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         turns.push({ id: doc.id, sender: "system", text: noticeText(d.notice, d.resolution), ...placeFields(d) });
       }
     });
-    // Awaiting a reply when the last typed `user` doc comes after the last source a reply answered, so a
+    // Awaiting a reply when the last student doc comes after the last source a reply answered, so a
     // reply to an earlier log turn that lands after the student types does not end the student's wait.
     this.awaitingReply = lastUserIdx > lastAnsweredIdx;
     this.holdingReply = holding;
@@ -611,13 +619,13 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     return this.opts.getLive().pageVisitId;
   }
 
-  async sendUserMessage(text: string): Promise<void> {
-    if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
+  // The fields every student turn doc carries besides its text, shared so the `user` and `interactive`
+  // kinds cannot drift apart under the rules' field lists.
+  private turnDocBase(kind: "user" | "interactive") {
     const { ownerFields, activityUrl, activityId } = this.opts;
     const { pageId, pageVisitId, hints } = this.opts.getLive();
-    await this.messagesRef().add({
-      kind: "user",
-      text,
+    return {
+      kind,
       createdAt: chatServerTimestamp(),
       activityUrl,
       activityId,
@@ -630,8 +638,39 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       activityIndex: hints.activityIndex,
       activityCount: hints.activityCount,
       ...ownerFields,
-    });
+    };
+  }
+
+  async sendUserMessage(text: string): Promise<void> {
+    if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
+    const base = this.turnDocBase("user");
+    // The anonymous path's rules deny the `interactive` map.
+    const interactiveId = this.opts.path.kind === "learner" ? turnInteractive() : undefined;
+    const interactive = interactiveId ? await buildTurnInteractive(interactiveId) : undefined;
+    if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
+    await this.messagesRef().add({ ...base, text, ...(interactive ? { interactive } : {}) });
     this.reviveParent();
+  }
+
+  // The anonymous path's rules deny the `interactive` kind. The doc's id is the turn's id, so a reply's
+  // `sourceMessageId` names the turn.
+  async startInteractiveTurn(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision> {
+    if (this.opts.path.kind !== "learner") return { error: "unavailable" };
+    if (this.recoveryOffered) return { error: "refused" };
+    const base = this.turnDocBase("interactive");
+    const interactive = await buildTurnInteractive(interactiveId, request.context);
+    if (this.recoveryOffered) return { error: "refused" };
+    if (!interactive) return { error: "failed", message: "The interactive is gone" };
+    const ref = this.messagesRef().doc();
+    try {
+      await ref.set({
+        ...base, text: request.text?.trim() ?? "", replyTo: request.replyTo, targetId: request.targetId, interactive,
+      });
+    } catch (e) {
+      return { error: "failed", message: (e as Error)?.message };
+    }
+    this.reviveParent();
+    return { turnId: ref.id };
   }
 
   async recover(action: RecoveryAction): Promise<void> {

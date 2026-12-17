@@ -113,6 +113,15 @@ const kSenderLabels: Record<ChatTurn["sender"], string> = {
   system: "Tutor notice",
 };
 
+export const kAskedForHelp = "Asked for help";
+
+const kFromInteractiveLabel = "You (from the interactive)";
+const kFromInteractiveAttribution = "You, from the interactive:";
+const transcriptLabel = (turn: ChatTurn) => (turn.fromInteractive ? kFromInteractiveLabel : kSenderLabels[turn.sender]);
+
+// A turn an interactive started with no text still shows, so the reply after it never reads as unprompted.
+const shownText = (turn: ChatTurn) => (turn.fromInteractive && !turn.text.trim() ? kAskedForHelp : turn.text);
+
 // Build a plain-markdown transcript of the visible conversation for copy-to-clipboard: an optional
 // scope heading (which page/activity this conversation is about) followed by each real turn labeled
 // by speaker, with a `####` heading at each page or activity divider in the activity and sequence
@@ -125,11 +134,11 @@ export const buildChatTranscript = (
 ): string => {
   const lines: string[] = [];
   if (title) lines.push(`### Tutor chat — ${title}`, "");
-  const copied = turns.filter(turn => turn.variant !== "debug" && turn.text.trim());
+  const copied = turns.filter(turn => turn.variant !== "debug" && shownText(turn).trim());
   const dividers = chatTurnDividers(copied, view, dividerLabel);
   copied.forEach((turn, i) => {
     if (dividers[i]) lines.push(`#### ${dividers[i]}`, "");
-    lines.push(`**${kSenderLabels[turn.sender]}:** ${turn.text.trim()}`, "");
+    lines.push(`**${transcriptLabel(turn)}:** ${shownText(turn).trim()}`, "");
   });
   return lines.join("\n").trimEnd();
 };
@@ -212,7 +221,8 @@ const announcement = (turn: ChatTurn) => {
 };
 
 const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
-  const attribution = turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;
+  const attribution = turn.fromInteractive ? kFromInteractiveAttribution
+    : turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;
   return (
     <>
       <div className={`chat-row ${turn.sender}`} data-cy={`chat-row-${turn.sender}`}>
@@ -220,7 +230,7 @@ const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
         <div className={`chat-bubble ${turn.pending ? "pending" : ""}`}>
           {turn.sender === "assistant"
             ? textBoldSegments(turn.text).map((seg, i) => seg.bold ? <strong key={i}>{seg.text}</strong> : seg.text)
-            : turn.text}
+            : shownText(turn)}
         </div>
       </div>
       {turn.sender === "assistant" && turn.highlights &&
@@ -288,7 +298,7 @@ export const Chat: React.FC<IProps> = (props) => {
 
   // Copy-to-clipboard: only offer it when there's real conversation to copy (skip debug/empty turns).
   const hasCopyableTurns = useMemo(
-    () => turns.some(t => t.variant !== "debug" && t.text.trim()), [turns]);
+    () => turns.some(t => t.variant !== "debug" && shownText(t).trim()), [turns]);
 
   // Briefly confirm a successful copy, then revert to the icon.
   useEffect(() => {

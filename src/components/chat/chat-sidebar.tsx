@@ -29,6 +29,7 @@ import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
 import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
+import { setTurnHandler } from "../interactive-host/interactive-host";
 
 import "./chat-sidebar.scss";
 
@@ -142,6 +143,14 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   useEffect(() => {
     transport.presentationChanged?.();
   }, [transport, open, pageVisitId]);
+
+  // Turns the page's interactives start go to this panel's conversation while it is mounted; with no
+  // handler, or a transport that cannot write them, they are answered `unavailable`.
+  useEffect(() => {
+    const { startInteractiveTurn } = transport;
+    if (!startInteractiveTurn) return;
+    return setTurnHandler((id, request) => startInteractiveTurn.call(transport, id, request));
+  }, [transport]);
 
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });

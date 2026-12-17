@@ -91,7 +91,11 @@ export function turnInteractive(): string | undefined {
 
 export const onHostChange = (l: Listener) => { listeners.add(l); return () => { listeners.delete(l); }; };
 
-export const setTurnHandler = (handler: AiTurnHandler | undefined) => { turnHandler = handler; };
+// Returns a cleanup that clears the slot only while it still holds this handler.
+export const setTurnHandler = (handler: AiTurnHandler) => {
+  turnHandler = handler;
+  return () => { if (turnHandler === handler) turnHandler = undefined; };
+};
 export const addReplyStatusListener = (l: ReplyStatusListener) => {
   replyStatusListeners.add(l);
   return () => { replyStatusListeners.delete(l); };
