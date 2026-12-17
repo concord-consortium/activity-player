@@ -39,12 +39,10 @@ This plan starts from AP-156 as its implementation spec lays it out (`specs/AP-1
 // plus what AP keeps per interactive: its state basis and when it was last active. The AI manager keeps each
 // interactive's latest run (getRun).
 import { v4 as uuidv4 } from "uuid";
-import { AiManager, GuidanceManager, GuidanceTourRunner } from "@concord-consortium/interactive-api-host";
+import { AiManager, GuidanceManager, GuidanceTourRunner, IInteractivePhone } from "@concord-consortium/interactive-api-host";
 import { IGuidanceTarget, JsonObject } from "@concord-consortium/lara-interactive-api";
 
 export interface IStateBasis { stateEpoch: string; stateCursor: string; }
-// LARA-235's index exports the managers but not interactive-phone.ts's IInteractivePhone.
-type InteractivePhone = Parameters<GuidanceManager["addInteractive"]>[1];
 
 export interface IHostedInteractive {
   id: string;                 // ref_id
@@ -79,7 +77,7 @@ export const aiManager = new AiManager({
 export const tourRunner = new GuidanceTourRunner(guidanceManager);
 
 // Called from iframe-runtime's initInteractive callback, on every hello.
-export function addHostedInteractive(id: string, phone: InteractivePhone) {
+export function addHostedInteractive(id: string, phone: IInteractivePhone) {
   interactives.set(id, { id, epoch: uuidv4(), cursor: 0, lastActiveAt: 0 });
   guidanceManager.addInteractive(id, phone);
   aiManager.addInteractive(id, phone);
@@ -681,7 +679,7 @@ Roles: Library consumer (LARA-235's managers and runner), Backend contract (REPO
 LARA-235 now defines `beforeStep` in `IGuidanceTourRunnerOptions` (its R32, R33, implementation `GuidanceTourStepCheck`), so "would not compile against `0.15.0-pre.0`" no longer holds. The host step still builds the runner without options, now because the gate needs the presenter the tour step builds. The Commit Reviewer finding above describes the spec as it then stood.
 
 #### RESOLVED: `IInteractivePhone` is not exported by `interactive-api-host`
-LARA-235 adds it in `interactive-phone.ts` and lists `index.ts` exports only for the managers and the runner; today's `index.d.ts` re-exports `focus-manager` and four other modules, not the phone type. The host module now takes the type from `GuidanceManager.addInteractive`'s parameter.
+LARA-235's implementation exports it from the package index after its external review, so the host module imports it directly.
 
 #### RESOLVED: the panel opening or closing would have taken guidance down
 AP-156's effect calling `presentationChanged` runs on `[transport, open, pageVisitId]`, so hooking `pageVisitEnded()` into it ended highlights and tours whenever the student opened or closed the panel, and reported a pending interactive reply `unknown`. The presenter now has its own effect on the page visit, and the transport compares the visit itself on `presentationChanged`.

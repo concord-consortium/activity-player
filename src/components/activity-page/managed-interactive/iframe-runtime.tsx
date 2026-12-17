@@ -37,6 +37,7 @@ import { useInert } from "../../../utilities/use-inert";
 import { applyOverrides } from "../../../utilities/url-overrides/state";
 import { GateEvent } from "../../../utilities/disabled-questions";
 import { QuestionGateReporter } from "./question-gate-reporter";
+import { addHostedInteractive, removeHostedInteractive, setHostedSupport } from "../../interactive-host/interactive-host";
 
 import "./iframe-runtime.scss";
 
@@ -187,6 +188,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
       pubSubManager.addInteractive(id, phone);
       jobManager.addInteractive(id, phone, buildJobContext(id, runPortalData));
+      addHostedInteractive(id, phone);
 
       // Just to add some type checking to phone post (ServerMessage).
       const post = (type: ServerMessage, data: any) => phone.post(type, data);
@@ -228,9 +230,10 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
           phoneRef.current.post("decorateContent", textDecorationInfo);
         }
         // iframe-phone allows a single listener per message, and iframe-runtime
-        // owns "supportedFeatures". Forward the focus-protocol capability to the
-        // FocusManager from here instead of letting it add a competing listener.
+        // owns "supportedFeatures". Forward the capabilities the FocusManager and the
+        // guidance and AI managers need from here instead of letting them add competing listeners.
         focusManagerRef.current?.notifyCapability(!!features.focusProtocol);
+        setHostedSupport(id, features);
         gateReporter?.supportedFeatures(features, currentInteractiveState.current != null);
       });
       addListener("navigation", (options: INavigationOptions) => {
@@ -539,6 +542,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
       pubSubManager.removeInteractive(id);
       jobManager.removeInteractive(id);
+      removeHostedInteractive(id);
       firebaseJobExecutor.removeInteractive(id);
 
       if (focusManagerRef.current) {

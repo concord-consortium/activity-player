@@ -16,6 +16,7 @@ import {
   resetOverridesForTesting,
 } from "../../../utilities/url-overrides/state";
 import { RegistryJson } from "../../../utilities/url-overrides/types";
+import * as interactiveHost from "../../interactive-host/interactive-host";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -84,6 +85,7 @@ describe("IframeRuntime component", () => {
     // Override state is a module-level singleton; reset here so it can't leak
     // into later tests even if a test throws before its own cleanup.
     resetOverridesForTesting();
+    interactiveHost.resetInteractiveHostForTests();
   });
 
   const runtimeWith = (extraProps: Record<string, any> = {}) =>
@@ -808,6 +810,29 @@ describe("IframeRuntime component", () => {
       // registers "focusExit" itself.
       expect(() => renderWith()).not.toThrow();
       expect(mockAddListener).toHaveBeenCalledWith("focusExit", expect.any(Function));
+    });
+  });
+
+  describe("interactive host", () => {
+    it("adds the interactive on hello, forwards its supported features, and removes it on unmount", () => {
+      const add = jest.spyOn(interactiveHost, "addHostedInteractive");
+      const setSupport = jest.spyOn(interactiveHost, "setHostedSupport");
+      const remove = jest.spyOn(interactiveHost, "removeHostedInteractive");
+      const { unmount } = renderWith();
+      expect(add).not.toHaveBeenCalled();
+      act(() => { jest.runAllTimers(); });
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add).toHaveBeenCalledWith("123-Interactive", expect.objectContaining({ post: mockPost }));
+      expect(interactiveHost.isHosted("123-Interactive")).toBe(true);
+
+      const features = { guidance: true, aiConversation: true };
+      act(() => { dispatchMessageFromChild("supportedFeatures", { features }); });
+      expect(setSupport).toHaveBeenCalledWith("123-Interactive", features);
+
+      expect(remove).not.toHaveBeenCalled();
+      unmount();
+      expect(remove).toHaveBeenCalledWith("123-Interactive");
+      expect(interactiveHost.isHosted("123-Interactive")).toBe(false);
     });
   });
 });

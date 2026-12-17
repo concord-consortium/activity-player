@@ -28,6 +28,7 @@ import { useQuestionInfoContext } from "../../question-info-context";
 import { isOfferingLocked } from "../../../utilities/portal-data-utils";
 import { applyOverridesToAuthoredState } from "../../../utilities/url-overrides/state";
 import { forwardInteractiveLog } from "../../chat/chat-log-forwarder";
+import { noteInteractiveActivity } from "../../interactive-host/interactive-host";
 import { GateEvent } from "../../../utilities/disabled-questions";
 
 import "./managed-interactive.scss";
@@ -367,6 +368,7 @@ export const ManagedInteractive: React.ForwardRefExoticComponent<IProps> = forwa
     // Forward the log into the active page chat (if a tutor sidebar is mounted).
     // Spam-dropped + MC choice-map enriched in the pure builder; a no-op when no chat is present.
     forwardInteractiveLog({ logData, interactiveId: embeddableRefId, interactiveUrl: url, authoredState });
+    noteInteractiveActivity(embeddableRefId);
   };
 
   useImperativeHandle(ref, () => ({

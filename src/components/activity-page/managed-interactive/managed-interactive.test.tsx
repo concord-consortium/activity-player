@@ -8,6 +8,7 @@ import { LaraDataContext } from "../../lara-data-context";
 import { IAttachmentUrlRequest } from "@concord-consortium/lara-interactive-api";
 import { DynamicTextTester } from "../../../test-utils/dynamic-text";
 import { IConfig } from "../../../firebase-db";
+import * as interactiveHost from "../../interactive-host/interactive-host";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -118,6 +119,7 @@ jest.mock("@concord-consortium/interactive-api-host", () => {
   }
 
   return {
+    ...jest.requireActual("@concord-consortium/interactive-api-host"),
     handleGetAttachmentUrl: (...args: any) => mockHandleGetAttachmentUrl(...args),
     PubSubManager: MockPubSubManager,
     JobManager: MockJobManager,
@@ -158,6 +160,7 @@ jest.mock("iframe-phone", () => ({
     return {
       post: mockPost,
       addListener: mockAddListener,
+      removeListener: jest.fn(),
       disconnect: mockDisconnect
     };
   })
@@ -266,6 +269,13 @@ describe("ManagedInteractive component", () => {
       dispatchMessageFromChild("getAttachmentUrl", writeAttachmentRequest);
     });
     expect(mockHandleGetAttachmentUrl).toHaveBeenCalled();
+
+    const noteActivity = jest.spyOn(interactiveHost, "noteInteractiveActivity");
+    act(() => {
+      dispatchMessageFromChild("log", { action: "run started", data: {} });
+    });
+    expect(noteActivity).toHaveBeenCalledWith("314-ManagedInteractive");
+    noteActivity.mockRestore();
   });
 
   it("renders component with an interactive that is linked to another interactive", async () => {

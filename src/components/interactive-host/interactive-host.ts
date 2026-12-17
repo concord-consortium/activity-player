@@ -1,0 +1,111 @@
+// The page's side of the interactive API's guidance and AI messages: one GuidanceManager, one AiManager and one
+// GuidanceTourRunner for every interactive on the page, keyed by the embeddable's ref_id, plus what AP keeps per
+// interactive: its state basis and when it was last active. The AI manager keeps each interactive's latest run.
+import { v4 as uuidv4 } from "uuid";
+import {
+  AiManager, AiTurnHandler, GuidanceManager, GuidanceTourRunner, IInteractivePhone
+} from "@concord-consortium/interactive-api-host";
+import {
+  IAiReplyStatusMessage, IGuidanceStepStatusMessage, IGuidanceTarget, JsonObject
+} from "@concord-consortium/lara-interactive-api";
+
+export interface IStateBasis { stateEpoch: string; stateCursor: string; }
+
+export interface IHostedInteractive {
+  id: string;                 // ref_id
+  epoch: string;
+  cursor: number;
+  lastActiveAt: number;       // last context or log, for picking a chat turn's interactive
+}
+
+type Listener = () => void;
+type ReplyStatusListener = (interactiveId: string, status: IAiReplyStatusMessage) => void;
+type StepStatusListener = (interactiveId: string, status: IGuidanceStepStatusMessage) => void;
+
+const interactives = new Map<string, IHostedInteractive>();
+const listeners = new Set<Listener>();
+const replyStatusListeners = new Set<ReplyStatusListener>();
+const stepStatusListeners = new Set<StepStatusListener>();
+let turnHandler: AiTurnHandler | undefined;
+
+const changed = () => listeners.forEach(l => l());
+const touch = (id: string) => { const e = interactives.get(id); if (e) e.lastActiveAt = Date.now(); };
+
+export const guidanceManager = new GuidanceManager({
+  onTargetsChange: changed,
+  onStepStatus: (interactiveId, status) => stepStatusListeners.forEach(l => l(interactiveId, status)),
+});
+export const aiManager = new AiManager({
+  contextTimeoutMs: 2000,
+  // Called for every context the interactive sends: a push, an answer to getAiContext, or a turn's context.
+  onContextChange: (id, context) => {
+    const entry = interactives.get(id);
+    if (entry && context) { entry.cursor += 1; touch(id); }
+    changed();
+  },
+  onRunChange: changed,
+  onActionsChange: changed,
+  onTurnRequest: (id, request) => turnHandler ? turnHandler(id, request) : { error: "unavailable" },
+  onReplyStatus: (id, status) => replyStatusListeners.forEach(l => l(id, status)),
+});
+export const tourRunner = new GuidanceTourRunner(guidanceManager);
+
+// Called on every hello: an interactive that reloaded starts a new epoch.
+export function addHostedInteractive(id: string, phone: IInteractivePhone) {
+  interactives.set(id, { id, epoch: uuidv4(), cursor: 0, lastActiveAt: 0 });
+  guidanceManager.addInteractive(id, phone);
+  aiManager.addInteractive(id, phone);
+  changed();
+}
+export function removeHostedInteractive(id: string) {
+  guidanceManager.removeInteractive(id);
+  aiManager.removeInteractive(id);
+  interactives.delete(id);
+  changed();
+}
+export function setHostedSupport(id: string, features: { guidance?: boolean; aiConversation?: boolean }) {
+  guidanceManager.setSupported(id, !!features.guidance);
+  aiManager.setSupported(id, !!features.aiConversation);
+}
+export const noteInteractiveActivity = touch;
+
+export function basisOf(id: string): IStateBasis | undefined {
+  const e = interactives.get(id);
+  return e && { stateEpoch: e.epoch, stateCursor: String(e.cursor) };
+}
+export const runOf = (id: string) => aiManager.getRun(id);
+export const targetsOf = (id: string): IGuidanceTarget[] => guidanceManager.getTargets(id);
+export const contextOf = (id: string): JsonObject | undefined => aiManager.getContext(id);
+export const isHosted = (id: string) => interactives.has(id);
+
+// The interactive a typed chat turn is about. Only the current page's interactives are mounted, so every hosted
+// interactive is on the current page.
+export function turnInteractive(): string | undefined {
+  let best: IHostedInteractive | undefined;
+  interactives.forEach(e => {
+    const declares = targetsOf(e.id).length > 0 || contextOf(e.id) !== undefined;
+    if (declares && (!best || e.lastActiveAt > best.lastActiveAt)) best = e;
+  });
+  return best?.id;
+}
+
+export const onHostChange = (l: Listener) => { listeners.add(l); return () => { listeners.delete(l); }; };
+
+export const setTurnHandler = (handler: AiTurnHandler | undefined) => { turnHandler = handler; };
+export const addReplyStatusListener = (l: ReplyStatusListener) => {
+  replyStatusListeners.add(l);
+  return () => { replyStatusListeners.delete(l); };
+};
+export const addStepStatusListener = (l: StepStatusListener) => {
+  stepStatusListeners.add(l);
+  return () => { stepStatusListeners.delete(l); };
+};
+
+export function resetInteractiveHostForTests() {
+  tourRunner.cancel();
+  Array.from(interactives.keys()).forEach(removeHostedInteractive);
+  listeners.clear();
+  replyStatusListeners.clear();
+  stepStatusListeners.clear();
+  turnHandler = undefined;
+}
