@@ -9,7 +9,8 @@
 //          committed, or after a bounded wait.
 // Receive: onSnapshot on the messages subcollection (ordered by createdAt); render `user`,
 //          `interactive`, non-null `assistant` and `delivery` notice docs. A reply with `needsReservation` shows
-//          only once granted. Reload restores history via the same subscription.
+//          only once granted. A silent reply to a Help (a textless `interactive` turn) adds AP's own
+//          system line. Reload restores history via the same subscription.
 // Status:  onSnapshot on the parent doc's `status`, `errorCode` and `delivery`.
 // Receipts: `receipt` docs report what happened to each reply that needs a reservation, and to its
 //          directives and tour steps (ReceiptChannel). A reply to an interactive turn goes back to the
@@ -44,8 +45,9 @@ import {
   FinalReceipt, IReceiptTarget, IReplyVisit, kFinalReceipts, ReceiptChannel, receiptDocId, receiptKey, ReceiptStatus
 } from "./receipts";
 import {
-  ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kRecoveryUnavailable,
-  kSendWhileRecoveryOffered, noticeText, readChatDelivery, readDirectives, readErrorCode, readHighlights, recoveryAction
+  ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kHelpNoMessageLine,
+  kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, readChatDelivery, readDirectives, readErrorCode,
+  readHighlights, recoveryAction
 } from "./chat-contract";
 
 export interface ChatLiveContext {
@@ -398,12 +400,18 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
           id: doc.id, sender: "assistant", text: d.userText, ...placeFields(d), ...(highlights ? { highlights } : {}),
         };
         const source = byId.get(d.sourceMessageId);
+        // A Help answered with nothing gets AP's own line, so the student knows the tutor heard it.
+        const helpLine: ChatTurn | undefined = !turn && d.errorCode == null && source?.kind === "interactive"
+          && !(source.text ?? "").trim()
+          ? { id: `${doc.id}-help-line`, sender: "system", text: kHelpNoMessageLine, ...placeFields(d) }
+          : undefined;
         if (source?.kind === "interactive" && source.replyTo === "interactive") {
           // An interactive's reply is never a new arrival in the panel.
           if (turn) {
             this.quietReplies.add(doc.id);
             turns.push({ ...turn, quiet: true });
           }
+          if (helpLine) turns.push({ ...helpLine, quiet: true });
           const recorded = this.interactiveTurns.get(d.sourceMessageId);
           if (!recorded || recorded.settled) {
             if (recorded?.routedReplyId !== doc.id) {
@@ -418,6 +426,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         }
         const arrived = this.historyRead && !this.seenReplies.has(doc.id);
         this.seenReplies.add(doc.id);
+        if (helpLine) turns.push(helpLine);
         if (!turn) return;
         if (sourceIdx < lastUserIdx && idx > lastUserIdx) turn.answersEarlier = true;
         const found = receipts.get(key);

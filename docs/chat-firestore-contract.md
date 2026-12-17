@@ -141,7 +141,7 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 |---|---|---|
 | `kind` | `"assistant"` | |
 | `createdAt` | server timestamp | |
-| `userText` | string \| null | `null` is a silent reply: it ends the wait and is not shown, and AP never reserves it or writes a receipt for it, in the panel or in an interactive |
+| `userText` | string \| null | `null` is a silent reply: it ends the wait and is not shown, and AP never reserves it or writes a receipt for it, in the panel or in an interactive. A silent reply with no `errorCode` to a Help (an `interactive` turn whose `text` is empty or only whitespace) adds AP's own line to the panel, "Nothing new to add yet. Try the next step, or type a question.", quiet when the Help's `replyTo` is `"interactive"` |
 | `activityId`, `pageId` | number | the activity and page of the source docs it answers (a turn never mixes pages) |
 | `sourceMessageId` | string | id of the last source doc answered; always present, and the reply-to marker REPORT-216 routes by |
 | `highlights` | array (C7), optional | ForeverLearning only; omitted when empty |

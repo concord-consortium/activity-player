@@ -4,7 +4,9 @@ import {
 import { holdVisitLock } from "./visit-locks";
 import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
-import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
+import {
+  ChatPath, DeliveryState, kHelpNoMessageLine, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText
+} from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
 import {
   addHostedInteractive, aiManager, kTurnPrepareMs, noteHostedReload, removeHostedInteractive,
@@ -2058,6 +2060,62 @@ describe("FirestoreTransport", () => {
       });
     });
 
+    describe("the Help line", () => {
+      const silent = (sourceMessageId: string, extra: any = {}) =>
+        ({ id: "a1", data: { kind: "assistant", userText: null, sourceMessageId, ...extra } });
+      const help = (replyTo = "chat", text = "") =>
+        ({ id: "i1", data: { kind: "interactive", text, replyTo, targetId: "help", pageId: 2000 } });
+      const read = (docs: Array<{ id: string; data: any }>) => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages(docs);
+        transport.dispose();
+        expect(turns.length).toBeGreaterThan(0);
+        return turns[turns.length - 1];
+      };
+
+      it("follows a silent reply to a textless chat Help as a system turn that is not quiet", () => {
+        const turns = read([help(), silent("i1", { pageId: 2000 })]);
+        expect(turns.map(t => t.id)).toEqual(["i1", "a1-help-line"]);
+        expect(turns[1]).toEqual({ id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, pageId: 2000 });
+      });
+
+      it("treats a Help whose text is only whitespace as textless", () => {
+        expect(read([help("chat", "  "), silent("i1")]).map(t => t.id)).toEqual(["i1", "a1-help-line"]);
+      });
+
+      it("adds nothing after a silent reply to a typed turn", () => {
+        const turns = read([{ id: "u1", data: { kind: "user", text: "" } }, silent("u1")]);
+        expect(turns.map(t => t.id)).toEqual(["u1"]);
+      });
+
+      it("adds nothing after a silent reply to an interactive turn with text", () => {
+        expect(read([help("chat", "why?"), silent("i1")]).map(t => t.id)).toEqual(["i1"]);
+      });
+
+      it("adds nothing after a reply with an error code", () => {
+        expect(read([help(), silent("i1", { errorCode: "TEXT_REQUIRED" })]).map(t => t.id)).toEqual(["i1"]);
+      });
+
+      it("adds nothing after a reply with text", () => {
+        const turns = read([help(), { id: "a1", data: { kind: "assistant", userText: "Try it", sourceMessageId: "i1" } }]);
+        expect(turns.map(t => t.id)).toEqual(["i1", "a1"]);
+      });
+
+      it("shows the line once across snapshots and again, once, on a reload", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()]);
+        emitMessages([help(), silent("i1")]);
+        emitMessages([help(), silent("i1"), { id: "u2", data: { kind: "user", text: "next" } }]);
+        transport.dispose();
+        expect(turns[turns.length - 1].map(t => t.id)).toEqual(["i1", "a1-help-line", "u2"]);
+        expect(read([help(), silent("i1")]).map(t => t.id)).toEqual(["i1", "a1-help-line"]);
+      });
+    });
+
     describe("replies", () => {
       let transport: FirestoreTransport;
       let turnId: string;
@@ -2082,13 +2140,13 @@ describe("FirestoreTransport", () => {
         await settle();
       };
       // An interactive turn started through the AI manager, on visit-1, with its reply surface.
-      const begin = async (replyTo = "interactive") => {
+      const begin = async (replyTo = "interactive", text = "why?") => {
         hostDeclaring();
         transport = makeLearnerTransport();
         turns = [];
         transport.subscribe(t => turns.push(t), () => undefined);
         setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
-        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo, text: "why?", context: { wind: 4 } });
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo, text, context: { wind: 4 } });
         await settle();
         const started = phone.postsOf("aiTurnStarted");
         expect(started).toHaveLength(1);
@@ -2124,6 +2182,29 @@ describe("FirestoreTransport", () => {
         await deliver(reply({ userText: null }));
         expect(replies()).toEqual([{ turnId, noReply: true }]);
         expect(lastTurns().map(t => t.id)).toEqual([turnId]);
+      });
+
+      it("sends a silent reply to a Help as noReply and adds the Help line as a quiet turn", async () => {
+        await begin("interactive", "");
+        await deliver(reply({ userText: null }));
+        await deliver(reply({ userText: null }));
+        expect(replies()).toEqual([{ turnId, noReply: true }]);
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1-help-line"]);
+        expect(lastTurns()[1]).toMatchObject({ sender: "system", text: kHelpNoMessageLine, quiet: true });
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(statuses()).toEqual([]);
+      });
+
+      it("adds the Help line, not quiet, after a silent reply to a Help that asked for the chat", async () => {
+        await begin("chat", "");
+        await deliver(reply({ userText: null, needsReservation: true }));
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1-help-line"]);
+        expect(lastTurns()[1]).not.toHaveProperty("quiet");
+        expect(replies()).toEqual([]);
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(statuses()).toEqual([]);
       });
 
       it("sends failed, not noReply, for a reply with an error code, and writes no receipt", async () => {

@@ -215,4 +215,6 @@ export function readErrorCode(value: unknown): string | undefined {
   return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : undefined;
 }
 
+export const kHelpNoMessageLine = "Nothing new to add yet. Try the next step, or type a question.";
+
 export const kTutorUnavailable = "The tutor isn't available right now. Try again in a minute.";
