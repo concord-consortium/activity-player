@@ -288,7 +288,8 @@ describe("IframeRuntime component", () => {
       globalInteractiveState: null,
       hostFeatures: {
         getFirebaseJwt: {version: "1.0.0"}, modal: {alert: false, dialog: true, lightbox: true, version: "1.0.0"},
-        questionGating: {version: "1.0.0"}, domain: "activity-player.unexisting.url.com"
+        questionGating: {version: "1.0.0"}, aiConversation: {version: "1.0.0"}, guidance: {version: "1.0.0"},
+        domain: "activity-player.unexisting.url.com"
       },
       interactive: {id: "123-Interactive", name: ""},
       interactiveState: {testing: true},

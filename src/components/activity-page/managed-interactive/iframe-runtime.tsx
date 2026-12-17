@@ -412,6 +412,12 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
           questionGating: {
             version: "1.0.0"
           },
+          aiConversation: {
+            version: "1.0.0"
+          },
+          guidance: {
+            version: "1.0.0"
+          },
           domain: window.location.hostname
         },
         authoredState,
