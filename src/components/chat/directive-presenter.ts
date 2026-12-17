@@ -1,10 +1,11 @@
 // Shows a reply's highlights and tours inside interactives, one at a time and in order, once the reply itself was
-// shown. Each highlight and tour step is rechecked against the page visit, the interactive's state basis and its
-// declared targets, then shown; for a reply that needs reservations it is reserved first and its result reported.
+// shown. Each highlight and tour step is rechecked against the page visit, the interactive's state basis, its
+// guidance support and its declared targets, then shown; for a reply that needs reservations it is reserved first
+// and its result reported.
 import { GuidanceShowResult, GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
 import { IGuidanceStepStatusMessage } from "@concord-consortium/lara-interactive-api";
 import {
-  basisOf, guidanceManager, isHosted, setTourStepGate, targetsOf, tourRunner
+  basisOf, guidanceManager, isHosted, setTourStepGate, supportsGuidance, targetsOf, tourRunner
 } from "../interactive-host/interactive-host";
 import {
   IGuidanceStepDetails, logGuidanceStep, logHostEnd, logStepStatus, logTourStepEnd, trackStep, untrackStep
@@ -115,6 +116,7 @@ export class DirectivePresenter {
     if (reply.visit.pageVisitId !== this.channel.currentPageVisitId()) return "stale";
     // A later cursor is fine once the target is rechecked; only a reload (a new epoch) makes it stale.
     if (basisOf(interactiveId)?.stateEpoch !== basis.stateEpoch) return "stale";
+    if (!supportsGuidance(interactiveId)) return "unavailable";
     if (!targetsOf(interactiveId).some(t => t.id === targetId)) return "unavailable";
     return "ok";
   }

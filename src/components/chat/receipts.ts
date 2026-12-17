@@ -18,9 +18,10 @@ export interface IReceiptTarget {
 }
 
 export interface ReceiptChannel {
-  // Writes `reserved` at the target's fixed id and resolves with mayPresent once the backend answers; false
-  // if the write fails or the answer is false. A `permission-denied` means another tab wrote it; the answer
-  // on that doc is used.
+  // Writes `reserved` at the target's fixed id and resolves with mayPresent once the backend answers; false if
+  // the write fails, the answer is false, no answer comes within kReplyTimeoutMs (a late grant is then reported
+  // `unavailable`), or the channel is disposed. A `permission-denied` means another tab wrote it; the answer on
+  // that doc is used.
   reserve(target: IReceiptTarget): Promise<boolean>;
   // Writes the target's one final receipt at its fixed id once the reservation's mayPresent is true; never
   // after false, and a second final receipt for the same target is ignored.

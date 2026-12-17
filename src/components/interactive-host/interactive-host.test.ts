@@ -1,7 +1,7 @@
 import {
   addHostedInteractive, addReloadListener, addReplyStatusListener, addStepStatusListener, aiManager, basisOf,
   guidanceManager, isHosted, noteHostedReload, noteInteractiveActivity, onHostChange, removeHostedInteractive,
-  resetInteractiveHostForTests, runOf, setHostedSupport, setTurnHandler, targetsOf, turnInteractive
+  resetInteractiveHostForTests, runOf, setHostedSupport, setTurnHandler, supportsGuidance, targetsOf, turnInteractive
 } from "./interactive-host";
 import { MockInteractivePhone as MockPhone } from "../../test-utils/mock-interactive-phone";
 
@@ -158,6 +158,19 @@ describe("interactive host", () => {
     expect(await aiManager.requestContext("a")).toEqual({ status: "unsupported" });
     guidanceManager.showStep("a", step);
     expect(phone.postsOf("showGuidanceStep")).toHaveLength(1);
+  });
+
+  it("knows whether an interactive supports guidance until its next hello", () => {
+    addHostedInteractive("a", new MockPhone());
+    expect(supportsGuidance("a")).toBe(false);
+    setHostedSupport("a", { guidance: true });
+    expect(supportsGuidance("a")).toBe(true);
+    setHostedSupport("a", { aiConversation: true });
+    expect(supportsGuidance("a")).toBe(false);
+    setHostedSupport("a", { guidance: true });
+    addHostedInteractive("a", new MockPhone());
+    expect(supportsGuidance("a")).toBe(false);
+    expect(supportsGuidance("missing")).toBe(false);
   });
 
   describe("slots", () => {

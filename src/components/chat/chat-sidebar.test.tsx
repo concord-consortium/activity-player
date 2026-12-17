@@ -34,6 +34,8 @@ const forwardingGaps: string[] = [];
 const saveBeforeTurnCalls: boolean[] = [];
 const answerForwardingCalls: boolean[] = [];
 let presentationChanges = 0;
+// The transport's unsubscribe, in order with what a test records alongside it.
+const transportEvents: string[] = [];
 // The listener the panel's directive presenter subscribed with, standing in for a reply shown as a new arrival.
 let presentReply: ((reply: IPresentedReply) => void) | undefined;
 // The latest subscriber's callbacks, standing in for the transport's snapshots.
@@ -48,7 +50,10 @@ jest.mock("./transport-firestore", () => {
         subscribe: (onTurns: (t: ChatTurn[]) => void, onState: (s: ChatConversationState) => void) => {
           emitTurns = onTurns; emitState = onState;
           onTurns([]); onState({ status: "idle", recoveryOffered: false });
-          return () => forwarder.unregisterChatLogSink(transport);
+          return () => {
+            transportEvents.push("unsubscribe");
+            forwarder.unregisterChatLogSink(transport);
+          };
         },
         sendUserMessage: async () => undefined,
         forwardLog: () => undefined,
@@ -229,6 +234,7 @@ describe("ChatSidebar on the live path", () => {
     saveBeforeTurnCalls.length = 0;
     answerForwardingCalls.length = 0;
     presentationChanges = 0;
+    transportEvents.length = 0;
     mockMatch.mockReset();
     (FirestoreTransport as unknown as jest.Mock).mockClear();
   });
@@ -488,6 +494,35 @@ describe("ChatSidebar on the live path", () => {
     phone.fakeMessage("guidanceStepStatus", { stepId: later.stepId, status: "shown" });
     expect(log).not.toHaveBeenCalled();
     log.mockRestore();
+  });
+
+  it("reports stale for a highlight still waiting for its grant before the panel lets go of the transport", async () => {
+    mockMatch.mockResolvedValue(match({ pageIds: [page1.id] }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    const transport = (FirestoreTransport as unknown as jest.Mock).mock.results[0].value;
+    transport.reserve = () => new Promise<boolean>(() => undefined);
+    transport.report = (target: { component: string }, status: string) => {
+      transportEvents.push(`report ${target.component} ${status}`);
+    };
+    const phone = new MockInteractivePhone();
+    addHostedInteractive("wild", phone);
+    setHostedSupport("wild", { guidance: true });
+    phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+    await act(async () => {
+      presentReply?.({
+        replyId: "a1", needsReservation: true,
+        visit: { pageVisitId: constructed[0].getLive().pageVisitId, activityId: 1, pageId: page1.id },
+        directives: [{ kind: "highlight", highlight: {
+          label: "Press Start", interactiveId: "wild", targetId: "start", directiveId: "d1",
+          basis: basisOf("wild")!, order: 0,
+        } }],
+      });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    rerender(liveSidebar({ p: page2 }));
+    expect(screen.queryByTestId("chat-launcher")).toBeNull();
+    expect(transportEvents).toEqual(["report d1 stale", "unsubscribe"]);
   });
 
   it("stops presenting replies once unmounted", async () => {
@@ -767,6 +802,15 @@ describe("ChatSidebar on the live path", () => {
       expectRead();
       send([question, answer, { ...question, id: "u2" }]);
       expectRead();
+    });
+
+    it("sets the dot for a system line that arrives as a reply does, and not for other system lines", async () => {
+      const line: ChatTurn = { id: "a1-help-line", sender: "system", text: "Nothing new to add yet." };
+      await mount();
+      send([question, line, { ...line, id: "n1", arrival: true, quiet: true }]);
+      expectRead();
+      send([question, line, { ...line, id: "n1", arrival: true, quiet: true }, { ...line, id: "n2", arrival: true }]);
+      expectUnread();
     });
 
     it("sets the dot for a reply waiting for the panel, and clears it when the reply stops waiting first", async () => {

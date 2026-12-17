@@ -182,7 +182,9 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const lastReplyId = useMemo(() => {
     for (let i = chat.turns.length - 1; i >= 0; i--) {
       const turn = chat.turns[i];
-      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet && !turn.fromHistory) return turn.id;
+      if ((turn.sender === "assistant" || turn.arrival) && turn.variant !== "debug" && !turn.quiet && !turn.fromHistory) {
+        return turn.id;
+      }
     }
     return undefined;
   }, [chat.turns]);

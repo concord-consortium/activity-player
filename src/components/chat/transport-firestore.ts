@@ -1,7 +1,7 @@
 // Live FirestoreTransport — the real transport behind the same interface as DebugTransport (no UI
 // changes). Also carries the `forwardLog` and `writeAnswer` write paths.
 //
-// Send:    `add()` a `user` message doc with the client-sent refs, the page and page visit,
+// Send:    `set()` a `user` message doc, at an id made first, with the client-sent refs, the page and page visit,
 //          display-only orientation hints and owner fields. The backend creates the parent doc.
 //          A turn an interactive starts is an `interactive` doc with the same common fields plus
 //          `replyTo`, `targetId` and `interactive`, set at a pre-made id that is the turn's id.
@@ -18,7 +18,7 @@
 // Logs:    a log from an interactive that has reported a run carries the event observation and the page
 //          visit's capture completeness, read when the doc is written, on learner paths.
 // Directives: each reply shown as a new arrival goes to the onReplyPresented listeners, which show its
-//          highlights in the interactives.
+//          highlights and tours in the interactives.
 //
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
@@ -101,6 +101,13 @@ interface InteractiveTurn {
   timer?: ReturnType<typeof setTimeout>;
   // A text reply sent to the interactive, waiting for its aiReplyStatus.
   awaitingStatus?: { target: IReceiptTarget; timer: ReturnType<typeof setTimeout>; reply: IPresentedReply };
+}
+
+interface PendingReserve {
+  promise: Promise<boolean>;
+  resolve: (granted: boolean) => void;
+  target: IReceiptTarget;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 // A student turn this transport wrote that is not yet settled.
@@ -189,8 +196,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   // Replies already shown here as past messages, which a later receipt never turns into new arrivals.
   private quietReplies = new Set<string>();
   // ReceiptChannel callers waiting on a reservation's answer, and final receipts waiting for the grant.
-  private pendingReserves = new Map<string, { promise: Promise<boolean>; resolve: (granted: boolean) => void }>();
+  private pendingReserves = new Map<string, PendingReserve>();
   private heldReports = new Map<string, { target: IReceiptTarget; status: FinalReceipt }>();
+  // After dispose, the messages listener stays only until the held reports are written or the reply timeout ends.
+  private lingerTimer?: ReturnType<typeof setTimeout>;
+  private lingering = false;
   // Interactive turns with `replyTo: "interactive"`, by turn id (the turn doc's id).
   private interactiveTurns = new Map<string, InteractiveTurn>();
   private unsubHost?: () => void;
@@ -292,6 +302,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   // shared handler used to) presented a chat that looked healthy and would never render anything,
   // evidenced only by a console warning. Treat every messages read failure as an error and retry.
   private onMessagesError(err: { code?: string; message?: string }) {
+    if (this.disposed) return this.stopLingering();
     console.warn(`[chat] messages read error (${err.code}):`, err.message);
     this.messagesReadError = true;
     this.emitStatus();
@@ -342,13 +353,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     // resolves it (otherwise it can momentarily sort to the top as null).
     this.unsubMessages = this.messagesQuery().onSnapshot(
       snapshot => {
-        this.messagesAttempts = 0;
-        this.messagesReadError = false;
         const docs: MessageDoc[] = [];
         snapshot.forEach(doc => {
           docs.push({ id: doc.id, data: doc.data({ serverTimestamps: "estimate" }), pending: doc.metadata.hasPendingWrites });
         });
         this.docs = docs;
+        if (this.disposed) return this.flushLingering();
+        this.messagesAttempts = 0;
+        this.messagesReadError = false;
         this.update();
         this.historyRead = true;
       },
@@ -429,7 +441,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         const arrived = this.historyRead && !this.seenReplies.has(doc.id);
         this.seenReplies.add(doc.id);
         if (!this.historyRead) this.historyReplies.add(doc.id);
-        if (helpLine) turns.push(helpLine);
+        if (helpLine) {
+          if (sourceIdx < lastUserIdx && idx > lastUserIdx) helpLine.answersEarlier = true;
+          turns.push(this.historyReplies.has(doc.id) ? helpLine : { ...helpLine, arrival: true });
+        }
         if (!turn) return;
         if (this.historyReplies.has(doc.id)) turn.fromHistory = true;
         if (sourceIdx < lastUserIdx && idx > lastUserIdx) turn.answersEarlier = true;
@@ -482,21 +497,31 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     toWrite.forEach(([target, status, otherVisit]) => otherVisit
       ? this.writeIfVisitEnded(target, status)
       : this.writeReceipt(target, status));
-    this.heldReports.forEach(({ target, status }, key) => {
-      const found = receipts.get(key);
-      if (found?.mayPresent === undefined && !found?.final) return;
-      this.heldReports.delete(key);
-      if (found.mayPresent === true && !found.final) this.writeReceipt(target, status);
-    });
+    this.flushHeldReports(receipts);
     this.pendingReserves.forEach((pending, key) => {
       const mayPresent = this.reserveFailed.has(key) ? false : receipts.get(key)?.mayPresent;
       if (mayPresent === undefined) return;
       this.pendingReserves.delete(key);
+      clearTimeout(pending.timer);
       pending.resolve(mayPresent);
     });
     toRoute.forEach(([reply, turnId, turn]) => { void this.routeInteractiveReply(reply, turnId, turn); });
     this.checkAwaitingStatus();
     toPresent.forEach(reply => this.presentedListeners.forEach(l => l(reply)));
+  }
+
+  // Writes each held final receipt once its reservation is granted, and drops it once refused.
+  private flushHeldReports(receipts: Map<string, TargetReceipts>) {
+    this.heldReports.forEach(({ target, status }, key) => {
+      if (this.reserveFailed.has(key)) {
+        this.heldReports.delete(key);
+        return;
+      }
+      const found = receipts.get(key);
+      if (found?.mayPresent === undefined && !found?.final) return;
+      this.heldReports.delete(key);
+      if (found.mayPresent === true && !found.final) this.writeReceipt(target, status);
+    });
   }
 
   // Called for each reply shown as a new arrival here, after its `rendered` receipt when it needs one, and for
@@ -665,7 +690,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
       this.clearReserveTimer(key);
       this.reservedHere.delete(key);
       if (!follow) this.reserveFailed.add(key);
-      if (!this.disposed && this.onTurns) this.update();
+      if (this.disposed) this.flushLingering();
+      else if (this.onTurns) this.update();
     });
   }
 
@@ -747,18 +773,31 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (found?.mayPresent !== undefined) return Promise.resolve(found.mayPresent);
     let resolve: (granted: boolean) => void = () => undefined;
     const promise = new Promise<boolean>(r => { resolve = r; });
-    this.pendingReserves.set(key, { promise, resolve });
+    const timer = setTimeout(() => this.reserveUnanswered(key), kReplyTimeoutMs);
+    this.pendingReserves.set(key, { promise, resolve, target, timer });
     if (!found?.reserved) this.writeReceipt(target, "reserved");
     return promise;
   }
 
+  // A caller waits on a reservation no longer than the reply timeout: it is answered refused, and a late
+  // grant is reported `unavailable`.
+  private reserveUnanswered(key: string) {
+    const pending = this.pendingReserves.get(key);
+    if (!pending) return;
+    this.pendingReserves.delete(key);
+    if (!this.heldReports.has(key)) this.heldReports.set(key, { target: pending.target, status: "unavailable" });
+    pending.resolve(false);
+  }
+
+  // After dispose a report whose grant is already known is still written; one that would wait for its grant is
+  // held only while the messages listener remains.
   report(target: IReceiptTarget, status: FinalReceipt): void {
     const key = receiptKey(target);
-    if (this.heldReports.has(key)) return;
+    if (this.heldReports.has(key) || this.reserveFailed.has(key)) return;
     const found = this.readReceipts(this.docs).get(key);
     if (found?.final || found?.mayPresent === false) return;
     if (found?.mayPresent === true) this.writeReceipt(target, status);
-    else this.heldReports.set(key, { target, status });
+    else if (!this.disposed || this.unsubMessages) this.heldReports.set(key, { target, status });
   }
 
   dismiss(target: IReceiptTarget): void {
@@ -930,6 +969,9 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.historyReplies.clear();
     this.historyRead = false;
     this.unsubHost?.();
+    if (this.lingerTimer) clearTimeout(this.lingerTimer);
+    this.lingerTimer = undefined;
+    this.lingering = false;
     const unsubStatus = addReplyStatusListener(this.onReplyStatus);
     const unsubChange = onHostChange(this.checkAwaitingStatus);
     const unsubReload = addReloadListener(this.noteForwardingGap);
@@ -1153,8 +1195,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     })();
   }
 
-  // A reservation still waiting for its answer is left to the next tab or load that sees the answer.
+  // A reservation still waiting for its answer is left to the next tab or load that sees the answer, unless a
+  // final receipt is held for it once the current task's reports are in: the messages listener then stays, for
+  // up to the reply timeout, to write it once granted.
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     this.unsubHost?.();
     this.unsubHost = undefined;
@@ -1163,12 +1208,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
       turn.timer = undefined;
       this.endAwaitingStatus(turn, "unknown");
     });
-    this.heldReports.clear();
-    this.pendingReserves.forEach(pending => pending.resolve(false));
+    this.pendingReserves.forEach(pending => {
+      clearTimeout(pending.timer);
+      pending.resolve(false);
+    });
     this.pendingReserves.clear();
-    this.unsubMessages?.();
+    // Guidance taken down as the panel goes reports a microtask or more later.
+    this.lingerTimer = setTimeout(() => this.decideLingering(), 0);
     this.unsubParent?.();
-    this.unsubMessages = undefined;
     this.unsubParent = undefined;
     this.retryTimers.forEach(t => clearTimeout(t));
     this.retryTimers.clear();
@@ -1186,5 +1233,27 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.onTurns = undefined;
     unregisterChatLogSink(this);
     unregisterChatAnswerSink(this);
+  }
+
+  private decideLingering() {
+    this.lingerTimer = undefined;
+    if (this.heldReports.size === 0 || !this.unsubMessages) return this.stopLingering();
+    this.lingering = true;
+    this.lingerTimer = setTimeout(() => this.stopLingering(), kReplyTimeoutMs);
+  }
+
+  private flushLingering() {
+    if (!this.unsubMessages) return;
+    this.flushHeldReports(this.readReceipts(this.docs));
+    if (this.lingering && this.heldReports.size === 0) this.stopLingering();
+  }
+
+  private stopLingering() {
+    if (this.lingerTimer) clearTimeout(this.lingerTimer);
+    this.lingerTimer = undefined;
+    this.lingering = false;
+    this.heldReports.clear();
+    this.unsubMessages?.();
+    this.unsubMessages = undefined;
   }
 }

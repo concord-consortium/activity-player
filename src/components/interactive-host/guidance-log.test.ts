@@ -104,7 +104,7 @@ describe("guidance step logs", () => {
     expect(logged()[1].parameters).toEqual({ stepId, status: "ended", targetId: "start", directiveId: "d1" });
   });
 
-  it("logs unsupported for an interactive that does not support guidance", async () => {
+  it("logs nothing for a highlight in an interactive that does not support guidance, since it is never shown", async () => {
     setHostedSupport("wild", { guidance: false });
     presenter.present({
       replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: false,
@@ -113,8 +113,8 @@ describe("guidance step logs", () => {
       } }],
     });
     await flush();
-    expect(logged()).toEqual([{ event: "TutorGuidanceStep", interactive_id: "wild",
-      parameters: { stepId: expect.any(String), status: "unsupported", targetId: "start", directiveId: "d1" } }]);
+    expect(shows()).toHaveLength(0);
+    expect(logged()).toEqual([]);
   });
 
   it("logs nothing more once the step is over", async () => {

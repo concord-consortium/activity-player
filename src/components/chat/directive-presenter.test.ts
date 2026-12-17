@@ -257,11 +257,14 @@ describe("DirectivePresenter", () => {
       expect(channel.written).toEqual(["d1 unavailable"]);
     });
 
-    it("writes unavailable when the interactive does not support guidance", async () => {
+    it("writes unavailable without asking the interactive to show when it does not support guidance", async () => {
+      const showStep = jest.spyOn(guidanceManager, "showStep");
       setHostedSupport("wild", { guidance: false });
       await showOne();
+      expect(showStep).not.toHaveBeenCalled();
       expect(shows()).toHaveLength(0);
       expect(channel.written).toEqual(["d1 unavailable"]);
+      showStep.mockRestore();
     });
 
     it("writes stale when the interactive reloads before answering", async () => {
@@ -557,7 +560,7 @@ describe("DirectivePresenter", () => {
       await flush();
       expect(shows()).toHaveLength(0);
       expect(channel.written).toEqual(["t1/s0 unavailable"]);
-      expect(tourEnds).toEqual([{ status: "failed", index: 0, step: { status: "unsupported" } }]);
+      expect(tourEnds).toEqual([{ status: "failed", index: 0, step: { status: "notPermitted" } }]);
     });
 
     it("on a page change during a step's reservation, writes stale for that step only once granted", async () => {

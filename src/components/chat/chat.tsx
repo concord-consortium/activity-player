@@ -216,6 +216,7 @@ const kPointsTo = "Tutor points to:";
 
 // A reply as the live region reads it, with the labels it points to.
 const announcement = (turn: ChatTurn) => {
+  if (turn.sender === "system") return `${kSenderLabels.system}: ${turn.text}`;
   const text = textBoldSegments(turn.text).map(seg => seg.text).join("");
   return turn.highlights
     ? `Tutor said: ${text} ${kPointsTo} ${turn.highlights.map(h => h.label).join(", ")}`
@@ -383,8 +384,8 @@ export const Chat: React.FC<IProps> = (props) => {
     }
   };
 
-  // Latest completed assistant reply, for the polite live-region announcement. Debug dry-run turns
-  // are diagnostics, not tutor speech, so they're excluded from the "Tutor said:" announcement.
+  // Latest completed assistant reply, or system line that arrives as one, for the polite live-region
+  // announcement. Debug dry-run turns are diagnostics, not tutor speech, so they're excluded.
   // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
   // Only a reply after the student's last message that answers it is announced, so one that ends a
   // wait quietly never brings back another reply.
@@ -392,7 +393,8 @@ export const Chat: React.FC<IProps> = (props) => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
       const turn = allTurns[i];
       if (turn.sender === "user") return "";
-      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet && !turn.answersEarlier) {
+      if ((turn.sender === "assistant" || turn.arrival) && turn.variant !== "debug" && !turn.quiet
+          && !turn.answersEarlier) {
         return announcement(turn);
       }
     }

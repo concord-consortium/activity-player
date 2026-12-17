@@ -464,6 +464,18 @@ describe("Chat replies, notices and intro", () => {
     expect(buildChatTranscript(turns)).toBe("**Tutor:** Earlier reply\n\n**Tutor notice:** This conversation is closed.");
   });
 
+  it("announces a system line that arrives as a reply does, and not one that is quiet or answers an earlier turn", () => {
+    const help: ChatTurn = { id: "i1", sender: "user", text: "", fromInteractive: true };
+    const line: ChatTurn = { id: "a1-help-line", sender: "system", text: "Nothing new to add yet.", arrival: true };
+    const { rerender } = render(<Chat chat={makeChat({ turns: [help, line] })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("Tutor notice: Nothing new to add yet.");
+    rerender(<Chat chat={makeChat({ turns: [help, { ...line, quiet: true }] })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("");
+    const typed: ChatTurn = { id: "u2", sender: "user", text: "next" };
+    rerender(<Chat chat={makeChat({ turns: [help, typed, { ...line, answersEarlier: true }] })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("");
+  });
+
   it("shows the intro in place of the empty state, without announcing or copying it", async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });

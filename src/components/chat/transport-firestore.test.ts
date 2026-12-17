@@ -6,11 +6,12 @@ import { holdVisitLock } from "./visit-locks";
 import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
 import {
-  ChatPath, DeliveryState, kHelpNoMessageLine, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText
+  ChatPath, DeliveryState, ITutorDirective, kHelpNoMessageLine, kRecoveryUnavailable, kSendWhileRecoveryOffered,
+  noticeText
 } from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
 import {
-  addHostedInteractive, aiManager, kTurnPrepareMs, noteHostedReload, removeHostedInteractive,
+  addHostedInteractive, aiManager, basisOf, kTurnPrepareMs, noteHostedReload, removeHostedInteractive,
   resetInteractiveHostForTests, setHostedSupport, setTurnHandler, tourRunner
 } from "../interactive-host/interactive-host";
 import { forwardInteractiveLog, kLogCoalesceMs } from "./chat-log-forwarder";
@@ -18,6 +19,7 @@ import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 import { clearAnswerSavesForTests, registerStateSaver, trackAnswerWrite } from "../interactive-host/answer-saves";
 import { prepareAnswerForward } from "./chat-answer-forwarder";
 import { IExportableAnswerMetadata } from "../../types";
+import { DirectivePresenter } from "./directive-presenter";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
@@ -54,7 +56,10 @@ jest.mock("../../firebase-db", () => {
     onSnapshot: (cb: (snap: any) => void, err: (e: any) => void) => {
       messagesAttachCount++;
       messagesSnapshotCb = cb; messagesErrorCb = err;
-      return () => { messagesSnapshotCb = undefined; messagesErrorCb = undefined; };
+      return () => {
+        if (messagesSnapshotCb !== cb) return;
+        messagesSnapshotCb = undefined; messagesErrorCb = undefined;
+      };
     },
   };
   // No `set`, `update` or `get`: AP never writes or probes the parent, so a call would throw.
@@ -1853,12 +1858,218 @@ describe("FirestoreTransport", () => {
       expect(messageSetIds).toEqual(["a1:d%2F1:s1:final"]);
     });
 
+    it("answers a reservation with no grant within the reply timeout refused, and writes unavailable on a late grant", async () => {
+      jest.useFakeTimers();
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+      await settle();
+      expect(granted).toBeUndefined();
+      jest.advanceTimersByTime(1);
+      await settle();
+      expect(granted).toBe(false);
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(messageSetIds).toEqual(["a1:d%2F1:s1:reserved", "a1:d%2F1:s1:final"]);
+      jest.useRealTimers();
+    });
+
+    describe("when the reserved write fails after a report is held", () => {
+      beforeEach(() => {
+        jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        rejectAdd = doc => doc.kind === "receipt";
+        rejectCode = "unavailable";
+      });
+      afterEach(() => { (console.warn as jest.Mock).mockRestore(); });
+
+      it("drops the held report, ignores later ones, and closes the listener on dispose", async () => {
+        void transport.reserve(target);
+        transport.report(target, "stale");
+        await settle();
+        transport.report(target, "unavailable");
+        transport.dispose();
+        await flush();
+        expect(messagesSnapshotCb).toBeUndefined();
+        expect(statuses()).toEqual([]);
+      });
+
+      it("drops the held report and closes the listener when the failure lands after dispose", async () => {
+        void transport.reserve(target);
+        transport.report(target, "stale");
+        transport.dispose();
+        expect(messagesSnapshotCb).toBeDefined();
+        await settle();
+        await flush();
+        expect(messagesSnapshotCb).toBeUndefined();
+        expect(statuses()).toEqual([]);
+      });
+    });
+
+    it("writes a report whose grant is known even after dispose has closed the listener", async () => {
+      jest.useFakeTimers();
+      void transport.reserve(target);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      transport.dispose();
+      jest.advanceTimersByTime(0);
+      expect(messagesSnapshotCb).toBeUndefined();
+      transport.report(target, "stale");
+      await settle();
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      jest.useRealTimers();
+    });
+
+    it("keeps a report already held when the reservation times out", async () => {
+      jest.useFakeTimers();
+      void transport.reserve(target);
+      transport.report(target, "stale");
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      jest.useRealTimers();
+    });
+
     it("writes nothing on load for a directive reservation that has its final receipt or is unanswered", async () => {
       emitMessages([user, reply, reservedDoc(),
         { ...reservedDoc({ mayPresent: true, component: "d2" }), id: "a1:d2:s1:reserved" },
         { id: "a1:d2:s1:final", data: { kind: "receipt", sourceMessageId: "a1", component: "d2", stepId: "s1", status: "rendered" } }]);
       await settle();
       expect(statuses()).toEqual([]);
+    });
+  });
+
+  describe("directives on the live channel", () => {
+    const user = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+    const kVisit = { pageVisitId: "visit-1", activityId: 10, pageId: 3000 };
+    const grant = (component: string, stepId = "") => ({
+      id: `a1:${component}:${stepId}:reserved`,
+      data: {
+        kind: "receipt", sourceMessageId: "a1", component, stepId, status: "reserved", mayPresent: true,
+        pageVisitId: "visit-1", activityId: 10, pageId: 3000,
+      },
+    });
+    const finals = () => messageAdds.filter(d => d.kind === "receipt" && d.status !== "reserved")
+      .map(d => `${d.component}${d.stepId ? `/${d.stepId}` : ""} ${d.status}`);
+    const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+    let transport: FirestoreTransport;
+    let presenter: DirectivePresenter;
+    let phone: MockInteractivePhone;
+    const highlight = (directiveId: string, targetId = "start"): ITutorDirective => ({
+      kind: "highlight",
+      highlight: {
+        label: directiveId, interactiveId: "wild", targetId, directiveId, basis: basisOf("wild")!, order: 0,
+      },
+    });
+    const present = (directives: ITutorDirective[]) =>
+      presenter.present({ replyId: "a1", visit: kVisit, needsReservation: true, directives });
+    const shows = () => phone.postsOf("showGuidanceStep").map(p => p.content.targetId);
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      phone = new MockInteractivePhone();
+      addHostedInteractive("wild", phone);
+      setHostedSupport("wild", { guidance: true });
+      phone.fakeMessage("guidanceTargets", {
+        targets: [{ id: "start", label: "Start", visible: true }, { id: "wind", label: "Wind", visible: true }],
+      });
+      transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitMessages([user]);
+      presenter = new DirectivePresenter(transport);
+    });
+    afterEach(() => {
+      presenter.dispose();
+      transport.dispose();
+      resetInteractiveHostForTests();
+      jest.useRealTimers();
+    });
+
+    it("shows the next highlight once a reservation goes unanswered for the reply timeout", async () => {
+      present([highlight("d1"), highlight("d2", "wind")]);
+      await settle();
+      expect(messageSetIds).toEqual(["a1:d1::reserved"]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      await settle();
+      expect(messageSetIds).toEqual(["a1:d1::reserved", "a1:d2::reserved"]);
+      emitMessages([user, grant("d2")]);
+      await settle();
+      expect(shows()).toEqual(["wind"]);
+      emitMessages([user, grant("d2"), grant("d1")]);
+      await settle();
+      expect(finals()).toEqual(["d1 unavailable"]);
+      expect(shows()).toEqual(["wind"]);
+    });
+
+    it("ends a tour whose step's reservation goes unanswered for the reply timeout", async () => {
+      presenter.present({ replyId: "a1", visit: kVisit, needsReservation: true, directives: [{ kind: "tour", tour: {
+        tourId: "t1", basis: basisOf("wild")!, order: 0,
+        steps: [{ interactiveId: "wild", targetId: "start", text: "Start", advance: "button", receiptStepId: "s0" }],
+      } }] });
+      await settle();
+      expect(messageSetIds).toEqual(["a1:t1:s0:reserved"]);
+      expect(tourRunner.running).toBe(true);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      await settle();
+      expect(tourRunner.running).toBe(false);
+      expect(shows()).toEqual([]);
+      emitMessages([user, grant("t1", "s0")]);
+      await settle();
+      expect(finals()).toEqual(["t1/s0 unavailable"]);
+    });
+
+    describe("when the panel unmounts during a highlight's reservation", () => {
+      const unmount = () => {
+        presenter.dispose();
+        transport.dispose();
+      };
+
+      it("writes stale once the grant arrives, and nothing more", async () => {
+        present([highlight("d1")]);
+        await settle();
+        unmount();
+        jest.advanceTimersByTime(0);
+        emitMessages([user, grant("d1")]);
+        await settle();
+        expect(finals()).toEqual(["d1 stale"]);
+        expect(messagesSnapshotCb).toBeUndefined();
+        expect(shows()).toEqual([]);
+      });
+
+      it("writes nothing for a grant that arrives after the reply timeout", async () => {
+        present([highlight("d1")]);
+        await settle();
+        unmount();
+        expect(messagesSnapshotCb).toBeDefined();
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        expect(messagesSnapshotCb).toBeUndefined();
+        emitMessages([user, grant("d1")]);
+        await settle();
+        expect(finals()).toEqual([]);
+      });
+
+      it("writes stale for a canceled tour's step once its grant arrives, though the cancel reports later", async () => {
+        presenter.present({ replyId: "a1", visit: kVisit, needsReservation: true, directives: [{ kind: "tour", tour: {
+          tourId: "t1", basis: basisOf("wild")!, order: 0,
+          steps: [{ interactiveId: "wild", targetId: "start", text: "Start", advance: "button", receiptStepId: "s0" }],
+        } }] });
+        await settle();
+        expect(messageSetIds).toEqual(["a1:t1:s0:reserved"]);
+        unmount();
+        await settle();
+        jest.advanceTimersByTime(0);
+        emitMessages([user, grant("t1", "s0")]);
+        await settle();
+        expect(finals()).toEqual(["t1/s0 stale"]);
+        expect(messagesSnapshotCb).toBeUndefined();
+      });
+
+      it("closes the listener when no report is held", async () => {
+        unmount();
+        jest.advanceTimersByTime(0);
+        expect(messagesSnapshotCb).toBeUndefined();
+      });
     });
   });
 
@@ -2155,6 +2366,37 @@ describe("FirestoreTransport", () => {
       it("adds nothing after a reply with text", () => {
         const turns = read([help(), { id: "a1", data: { kind: "assistant", userText: "Try it", sourceMessageId: "i1" } }]);
         expect(turns.map(t => t.id)).toEqual(["i1", "a1"]);
+      });
+
+      it("marks the line an arrival when its reply arrives after the history, and never in the history", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()]);
+        emitMessages([help(), silent("i1")]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toEqual(
+          { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, arrival: true });
+        expect(read([help(), silent("i1")])[1]).not.toHaveProperty("arrival");
+      });
+
+      it("marks the line as answering an earlier turn when the student typed after the Help", () => {
+        const typed = { id: "u2", data: { kind: "user", text: "next" } };
+        const turns = read([help(), typed, silent("i1")]);
+        expect(turns.map(t => t.id)).toEqual(["i1", "u2", "a1-help-line"]);
+        expect(turns[2]).toMatchObject({ answersEarlier: true });
+        expect(read([help(), silent("i1")])[1]).not.toHaveProperty("answersEarlier");
+      });
+
+      it("never marks the quiet line of a Help that asked for the interactive an arrival", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help("interactive")]);
+        emitMessages([help("interactive"), silent("i1")]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toEqual(
+          { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, quiet: true });
       });
 
       it("shows the line once across snapshots and again, once, on a reload", () => {

@@ -16,6 +16,7 @@ export interface IHostedInteractive {
   epoch: string;
   cursor: number;
   lastActiveAt: number;       // last context or log, for picking a chat turn's interactive
+  guidance: boolean;          // supportedFeatures.guidance since its last hello
 }
 
 type Listener = () => void;
@@ -61,7 +62,7 @@ export const tourRunner = new GuidanceTourRunner(guidanceManager, {
 // Called on every hello: an interactive that reloaded starts a new epoch.
 export function addHostedInteractive(id: string, phone: IInteractivePhone) {
   if (interactives.has(id)) noteHostedReload(id);
-  interactives.set(id, { id, epoch: uuidv4(), cursor: 0, lastActiveAt: 0 });
+  interactives.set(id, { id, epoch: uuidv4(), cursor: 0, lastActiveAt: 0, guidance: false });
   guidanceManager.addInteractive(id, phone);
   aiManager.addInteractive(id, phone);
   changed();
@@ -74,6 +75,8 @@ export function removeHostedInteractive(id: string) {
 }
 export function setHostedSupport(id: string, features: { guidance?: boolean; aiConversation?: boolean }) {
   guidanceManager.setSupported(id, !!features.guidance);
+  const entry = interactives.get(id);
+  if (entry) entry.guidance = !!features.guidance;
   aiManager.setSupported(id, !!features.aiConversation);
 }
 export const noteInteractiveActivity = touch;
@@ -90,6 +93,7 @@ export const runOf = (id: string) => aiManager.getRun(id);
 export const targetsOf = (id: string): IGuidanceTarget[] => guidanceManager.getTargets(id);
 export const contextOf = (id: string): JsonObject | undefined => aiManager.getContext(id);
 export const isHosted = (id: string) => interactives.has(id);
+export const supportsGuidance = (id: string) => !!interactives.get(id)?.guidance;
 export const hostedIds = () => Array.from(interactives.keys());
 
 // The interactive a typed chat turn is about. Only the current page's interactives are mounted, so every hosted

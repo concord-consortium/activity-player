@@ -36,6 +36,8 @@ export interface ChatTurn {
   answersEarlier?: boolean;
   // A reply already in the conversation when it loaded, so never counted as a new reply.
   fromHistory?: true;
+  // A system line that is a new arrival as a reply is: announced, and unread while the panel is closed.
+  arrival?: true;
   // A student turn an interactive started, which may have no text.
   fromInteractive?: true;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
@@ -83,10 +85,10 @@ export interface ChatTransport {
   setSaveBeforeTurn?(on: boolean): void;
   // Whether each saved question answer is also written to the conversation (live learner path only).
   setAnswerForwarding?(on: boolean): void;
-  // Writes a turn an interactive started (live path only).
+  // Writes a turn an interactive started.
   startInteractiveTurn?(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision>;
   // Calls the listener for each reply shown as a new arrival, whose directives may then be shown; returns an
-  // unsubscribe function (live path only).
+  // unsubscribe function.
   onReplyPresented?(listener: (reply: IPresentedReply) => void): () => void;
 }
 
