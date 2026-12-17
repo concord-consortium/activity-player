@@ -9,20 +9,28 @@
 //          `interactive`, non-null `assistant` and `delivery` notice docs. A reply with `needsReservation` shows
 //          only once granted. Reload restores history via the same subscription.
 // Status:  onSnapshot on the parent doc's `status`, `errorCode` and `delivery`.
-// Receipts: `receipt` docs report what happened to each reply that needs a reservation.
+// Receipts: `receipt` docs report what happened to each reply that needs a reservation, and to its
+//          directives and tour steps (ReceiptChannel). A reply to an interactive turn goes back to the
+//          interactive through the AI manager.
 //
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
 // the first error. See scheduleReattach().
-import { AiTurnDecision, AiTurnRequest } from "@concord-consortium/interactive-api-host";
+import { AiReplyContent, AiTurnDecision, AiTurnRequest } from "@concord-consortium/interactive-api-host";
+import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
-import { turnInteractive } from "../interactive-host/interactive-host";
+import {
+  addReplyStatusListener, aiManager, basisOf, onHostChange, turnInteractive
+} from "../interactive-host/interactive-host";
 import { buildTurnInteractive } from "../interactive-host/turn-interactive";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { isVisitLive, whenVisitEnds } from "./visit-locks";
+import {
+  FinalReceipt, IReceiptTarget, IReplyVisit, kFinalReceipts, ReceiptChannel, receiptDocId, receiptKey, ReceiptStatus
+} from "./receipts";
 import {
   ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kRecoveryUnavailable,
   kSendWhileRecoveryOffered, noticeText, readChatDelivery, readErrorCode, readHighlights, recoveryAction
@@ -51,26 +59,32 @@ interface MessageDoc {
   pending: boolean;
 }
 
-const kFinalReceipts = ["rendered", "stale", "unavailable", "unknown"] as const;
-type FinalReceipt = typeof kFinalReceipts[number];
-type ReceiptStatus = "reserved" | FinalReceipt;
-
-interface ReplyReceipts {
+// What is known of one receipt target: its reservation, the backend's answer, and its final receipt.
+interface TargetReceipts {
   reserved?: boolean;
   mayPresent?: boolean;
   final?: FinalReceipt;
+  // From the `reserved` doc, so a later load can report a target it never saw reserved.
+  target?: IReceiptTarget;
 }
 
-const receiptKey = (replyId: string, status: ReceiptStatus) => `${replyId}:${status}`;
-// A reply's reservation and its final receipt are each written at one fixed id, so only the first tab
-// to write one records it: the rules refuse any later write to that id as an update. A refusal is
-// reported only when no doc arrives at that id soon after, since then something else refused it.
-const reservedReceiptId = (replyId: string) => `${replyId}-reserved`;
-const finalReceiptId = (replyId: string) => `${replyId}-final`;
-const splitReceiptKey = (key: string) => {
-  const at = key.lastIndexOf(":");
-  return [key.slice(0, at), key.slice(at + 1)];
-};
+// An interactive turn this transport wrote whose reply goes back to the interactive.
+interface InteractiveTurn {
+  interactiveId: string;
+  epoch: string;
+  visit: IReplyVisit;
+  // Resolves once the AI manager accepts replies for the turn.
+  ready: Promise<void>;
+  written?: boolean;
+  // The parent has been seen off "error" since the turn was written, so a parent error is this turn's.
+  parentCleared?: boolean;
+  settled?: boolean;
+  // The reply sent back for the turn; any other reply to it arrives too late to send.
+  routedReplyId?: string;
+  timer?: ReturnType<typeof setTimeout>;
+  // A text reply sent to the interactive, waiting for its aiReplyStatus.
+  awaitingStatus?: { target: IReceiptTarget; timer: ReturnType<typeof setTimeout> };
+}
 
 const numberField = (value: unknown) => (typeof value === "number" ? value : undefined);
 const placeFields = (d: any) => {
@@ -89,7 +103,7 @@ export const kReplyTimeoutMs = 75000;
 // After another tab's page visit ends, how long to wait for that tab's own receipt before deciding.
 export const kVisitEndSettleMs = 2000;
 
-export class FirestoreTransport implements ChatTransport, ChatLogSink {
+export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptChannel {
   private unsubMessages?: () => void;
   private unsubParent?: () => void;
   private parentStatus: ChatStatus = "idle";
@@ -117,12 +131,13 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private lastUserId?: string;
   private holdingReply = false;
   private docs: MessageDoc[] = [];
-  // Replies this transport reserved, and every receipt it has written, so each is written once.
+  // Receipt targets (by receiptKey) this transport reserved, and every receipt it has written, so each is
+  // written once.
   private reservedHere = new Set<string>();
-  private receiptsWritten = new Set<string>();
-  // Replies whose `reserved` write was rejected: they can never be granted, so they show quietly.
+  private written = new Map<string, { reserved?: boolean; final?: FinalReceipt }>();
+  // Targets whose `reserved` write was rejected: they can never be granted.
   private reserveFailed = new Set<string>();
-  // Replies whose reservation had no answer within the reply timeout: quiet, and `unavailable` once granted.
+  // Reservations with no answer within the reply timeout: quiet, and `unavailable` once granted.
   private reserveTimedOut = new Set<string>();
   private reserveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // Page visits this transport has been on: their replies' receipts are written at once.
@@ -131,10 +146,16 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   private watchedVisits = new Set<string>();
   // Other tabs' visits that just ended, whose own receipts may still be landing.
   private settlingVisits = new Set<string>();
-  // Replies reserved on another visit that ended before the answer, so a grant makes them `stale`.
+  // Reservations on another visit that ended before the answer, so a grant makes them `stale`.
   private endedBeforeAnswer = new Set<string>();
   // Replies already shown here as past messages, which a later receipt never turns into new arrivals.
   private quietReplies = new Set<string>();
+  // ReceiptChannel callers waiting on a reservation's answer, and final receipts waiting for the grant.
+  private pendingReserves = new Map<string, { promise: Promise<boolean>; resolve: (granted: boolean) => void }>();
+  private heldReports = new Map<string, { target: IReceiptTarget; status: FinalReceipt }>();
+  // Interactive turns with `replyTo: "interactive"`, by turn id (the turn doc's id).
+  private interactiveTurns = new Map<string, InteractiveTurn>();
+  private unsubHost?: () => void;
   private watchAbort = new AbortController();
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
@@ -162,6 +183,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
       status, recoveryOffered, ...(errorCode ? { errorCode } : {}), ...(delivery ? { delivery } : {}),
     };
     this.onState?.(state);
+    this.failUnansweredTurn();
   }
 
   private messagesRef() {
@@ -265,7 +287,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     const live = this.opts.getLive();
     this.ownVisits.add(live.pageVisitId);
     const turns: ChatTurn[] = [];
-    const toWrite: Array<[MessageDoc, ReceiptStatus, string?]> = [];
+    // A receipt to write, and whether it is about a visit another tab may still hold.
+    const toWrite: Array<[IReceiptTarget, ReceiptStatus, boolean]> = [];
+    const toRoute: Array<[MessageDoc, string, InteractiveTurn]> = [];
+    // Message targets this snapshot's replies decide; the scan below reports the rest.
+    const decided = new Set<string>();
     let lastUserIdx = -1;
     let lastAnsweredIdx = -1;
     const indexById = new Map(docs.map((doc, idx) => [doc.id, idx]));
@@ -290,13 +316,34 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         const prevAnsweredIdx = lastAnsweredIdx;
         const sourceIdx = indexById.get(d.sourceMessageId) ?? idx;
         answered(sourceIdx);
-        if (d.userText == null) return;
+        const key = receiptKey({ replyId: doc.id, component: "message", stepId: "" });
+        decided.add(key);
         const highlights = readHighlights(d.highlights);
-        const turn: ChatTurn = {
+        const turn: ChatTurn | undefined = d.userText == null ? undefined : {
           id: doc.id, sender: "assistant", text: d.userText, ...placeFields(d), ...(highlights ? { highlights } : {}),
         };
+        const source = byId.get(d.sourceMessageId);
+        if (source?.kind === "interactive" && source.replyTo === "interactive") {
+          // An interactive's reply is never a new arrival in the panel.
+          if (turn) {
+            this.quietReplies.add(doc.id);
+            turns.push({ ...turn, quiet: true });
+          }
+          const recorded = this.interactiveTurns.get(d.sourceMessageId);
+          if (!recorded || recorded.settled) {
+            if (recorded?.routedReplyId !== doc.id) {
+              this.lateInteractiveReply(doc, receipts.get(key), byId, toWrite, !!recorded);
+            }
+          } else {
+            this.settleTurn(recorded);
+            recorded.routedReplyId = doc.id;
+            toRoute.push([doc, d.sourceMessageId, recorded]);
+          }
+          return;
+        }
+        if (!turn) return;
         if (sourceIdx < lastUserIdx && idx > lastUserIdx) turn.answersEarlier = true;
-        const shown = this.presentation(doc, receipts.get(doc.id), byId, live, toWrite);
+        const shown = this.presentation(doc, receipts.get(key), byId, live, toWrite);
         if (shown === "held") {
           // Only a reply whose turn includes the student's own message keeps the typing indicator on.
           if (userIdxs.some(u => u > prevAnsweredIdx && u <= sourceIdx)) holding = true;
@@ -313,6 +360,13 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
         turns.push({ id: doc.id, sender: "system", text: noticeText(d.notice, d.resolution), ...placeFields(d) });
       }
     });
+    // A granted reservation with no final receipt that nothing here is still deciding was left by a tab or
+    // load that ended first.
+    receipts.forEach((found, key) => {
+      if (decided.has(key) || !found.target || found.final || found.mayPresent !== true) return;
+      if (this.reservedHere.has(key) || this.pendingReserves.has(key) || this.heldReports.has(key)) return;
+      toWrite.push([found.target, "unknown", true]);
+    });
     // Awaiting a reply when the last student doc comes after the last source a reply answered, so a
     // reply to an earlier log turn that lands after the student types does not end the student's wait.
     this.awaitingReply = lastUserIdx > lastAnsweredIdx;
@@ -323,33 +377,52 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.emitStatus();
     // A subscriber may dispose this transport while handling the turns.
     if (this.disposed) return;
-    toWrite.forEach(([reply, status, ownerVisit]) => ownerVisit
-      ? this.writeIfVisitEnded(reply, status, ownerVisit)
-      : this.writeReceipt(reply, status, byId));
+    toWrite.forEach(([target, status, otherVisit]) => otherVisit
+      ? this.writeIfVisitEnded(target, status)
+      : this.writeReceipt(target, status));
+    this.heldReports.forEach(({ target, status }, key) => {
+      const found = receipts.get(key);
+      if (found?.mayPresent === undefined && !found?.final) return;
+      this.heldReports.delete(key);
+      if (found.mayPresent === true && !found.final) this.writeReceipt(target, status);
+    });
+    this.pendingReserves.forEach((pending, key) => {
+      const mayPresent = this.reserveFailed.has(key) ? false : receipts.get(key)?.mayPresent;
+      if (mayPresent === undefined) return;
+      this.pendingReserves.delete(key);
+      pending.resolve(mayPresent);
+    });
+    toRoute.forEach(([reply, turnId, turn]) => { void this.routeInteractiveReply(reply, turnId, turn); });
+    this.checkAwaitingStatus();
   }
 
   private readReceipts(docs: MessageDoc[]) {
-    const receipts = new Map<string, ReplyReceipts>();
-    const entry = (id: string) => {
-      let found = receipts.get(id);
-      if (!found) receipts.set(id, found = {});
+    const receipts = new Map<string, TargetReceipts>();
+    const entry = (key: string) => {
+      let found = receipts.get(key);
+      if (!found) receipts.set(key, found = {});
       return found;
     };
     docs.forEach(({ data: d }) => {
-      if (d.kind !== "receipt" || d.component !== "message" || typeof d.sourceMessageId !== "string") return;
-      const found = entry(d.sourceMessageId);
+      if (d.kind !== "receipt" || typeof d.sourceMessageId !== "string" || typeof d.component !== "string") return;
+      const id = { replyId: d.sourceMessageId, component: d.component, stepId: typeof d.stepId === "string" ? d.stepId : "" };
+      const found = entry(receiptKey(id));
       if (d.status === "reserved") {
         found.reserved = true;
         if (typeof d.mayPresent === "boolean") found.mayPresent = d.mayPresent;
+        const { activityId, pageId } = placeFields(d);
+        if (typeof d.pageVisitId === "string" && d.pageVisitId && activityId != null && pageId != null) {
+          found.target = { ...id, visit: { pageVisitId: d.pageVisitId, activityId, pageId } };
+        }
       } else if ((kFinalReceipts as readonly string[]).includes(d.status)) {
         found.final = d.status;
       }
     });
     // Receipts this transport has written count at once, before the snapshot that carries them.
-    this.receiptsWritten.forEach(key => {
-      const [id, status] = splitReceiptKey(key);
-      const found = entry(id);
-      if (status === "reserved") found.reserved = true; else found.final ??= status as FinalReceipt;
+    this.written.forEach((mine, key) => {
+      const found = entry(key);
+      if (mine.reserved) found.reserved = true;
+      if (mine.final) found.final ??= mine.final;
     });
     return receipts;
   }
@@ -358,8 +431,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // the decision needs. A receipt about another page visit carries that visit, so it can wait for the
   // tab still on it.
   private presentation(
-    reply: MessageDoc, receipts: ReplyReceipts | undefined, byId: Map<string, any>, live: ChatLiveContext,
-    toWrite: Array<[MessageDoc, ReceiptStatus, string?]>
+    reply: MessageDoc, receipts: TargetReceipts | undefined, byId: Map<string, any>, live: ChatLiveContext,
+    toWrite: Array<[IReceiptTarget, ReceiptStatus, boolean]>
   ): "shown" | "quiet" | "held" {
     const d = reply.data;
     if (d.historyOnly === true) return "quiet";
@@ -367,123 +440,162 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     if (receipts?.final === "rendered") return this.quietReplies.has(reply.id) ? "quiet" : "shown";
     if (receipts?.final) return "quiet";
     if (receipts?.mayPresent === false) return "quiet";
-    if (this.reserveFailed.has(reply.id)) return "quiet";
-    const visit = this.replyVisit(d, byId);
+    const target = this.messageTarget(reply, byId);
+    const key = receiptKey({ replyId: reply.id, component: "message", stepId: "" });
+    if (this.reserveFailed.has(key)) return "quiet";
+    const queue = (status: ReceiptStatus, otherVisit = false) => { if (target) toWrite.push([target, status, otherVisit]); };
     // A final receipt waits for the reservation's answer: the backend relays each receipt on its own, so
     // one written sooner could reach ForeverLearning before the reservation it follows.
     const granted = receipts?.mayPresent === true;
-    if (this.reservedHere.has(reply.id)) {
-      if (visit?.pageVisitId !== live.pageVisitId) {
-        if (granted) toWrite.push([reply, "stale"]);
+    if (this.reservedHere.has(key)) {
+      if (target?.visit.pageVisitId !== live.pageVisitId) {
+        if (granted) queue("stale");
         return "quiet";
       }
-      const timedOut = this.reserveTimedOut.has(reply.id);
+      const timedOut = this.reserveTimedOut.has(key);
       if (!granted) return timedOut ? "quiet" : "held";
       if (!live.panelOpen || timedOut) {
-        toWrite.push([reply, "unavailable"]);
+        queue("unavailable");
         return "quiet";
       }
-      toWrite.push([reply, "rendered"]);
+      queue("rendered");
       return "shown";
     }
     if (granted) {
-      if (this.endedBeforeAnswer.has(reply.id)) toWrite.push([reply, "stale"]);
-      else toWrite.push([reply, "unknown", visit?.pageVisitId]);
+      if (this.endedBeforeAnswer.has(key)) queue("stale");
+      else queue("unknown", true);
       return "quiet";
     }
-    if (!visit) return "quiet";
+    if (!target) return "quiet";
     if (!receipts?.reserved) {
-      if (visit.pageVisitId === live.pageVisitId) {
-        if (live.panelOpen) toWrite.push([reply, "reserved"]);
+      if (target.visit.pageVisitId === live.pageVisitId) {
+        if (live.panelOpen) queue("reserved");
         return "held";
       }
       // A reply that arrives after its visit ended is still reserved on that visit, and then is `stale`.
-      toWrite.push([reply, "reserved", visit.pageVisitId]);
+      queue("reserved", true);
       return "quiet";
     }
-    if (visit.pageVisitId !== live.pageVisitId) {
-      toWrite.push([reply, "stale", visit.pageVisitId]);
+    if (target.visit.pageVisitId !== live.pageVisitId) {
+      queue("stale", true);
       return "quiet";
     }
     return "held";
   }
 
-  // The page visit a reply is bound to: that of the doc it answers.
-  private replyVisit(reply: any, byId: Map<string, any>) {
-    const source = typeof reply.sourceMessageId === "string" ? byId.get(reply.sourceMessageId) : undefined;
-    const pageVisitId = source?.pageVisitId;
-    if (typeof pageVisitId !== "string" || !pageVisitId) return undefined;
-    return { pageVisitId, ...placeFields(source) };
+  // A text reply to an interactive turn that came too late to send: after the turn timed out or failed here,
+  // or to a turn no live transport here recorded, which the tab that started it reports while that tab's
+  // visit lasts. It is reserved on the turn's visit and reported `stale`, and nothing is sent.
+  private lateInteractiveReply(
+    reply: MessageDoc, receipts: TargetReceipts | undefined, byId: Map<string, any>,
+    toWrite: Array<[IReceiptTarget, ReceiptStatus, boolean]>, ownTurn: boolean
+  ) {
+    const d = reply.data;
+    if (d.needsReservation !== true || d.userText == null || d.errorCode != null) return;
+    const target = this.messageTarget(reply, byId);
+    const key = receiptKey(target ?? { replyId: reply.id, component: "message", stepId: "" });
+    if (!target || receipts?.final || receipts?.mayPresent === false || this.reserveFailed.has(key)) return;
+    if (receipts?.mayPresent === true) {
+      const mine = this.reservedHere.has(key) || this.endedBeforeAnswer.has(key);
+      toWrite.push([target, mine ? "stale" : "unknown", !mine]);
+    } else if (!receipts?.reserved) {
+      toWrite.push([target, "reserved", !ownTurn]);
+    } else if (!this.reservedHere.has(key)) {
+      toWrite.push([target, "stale", true]);
+    }
   }
 
-  // A receipt is bound to the page visit of the turn the reply answers, so a reply with none gets none.
-  private writeReceipt(reply: MessageDoc, status: ReceiptStatus, byId: Map<string, any>) {
-    const key = receiptKey(reply.id, status);
-    const visit = this.replyVisit(reply.data, byId);
-    if (this.receiptsWritten.has(key) || !visit) return;
-    this.receiptsWritten.add(key);
+  // A reply's message target, bound to the page visit of the doc it answers; none when that doc has no visit.
+  private messageTarget(reply: MessageDoc, byId: Map<string, any>): IReceiptTarget | undefined {
+    const d = reply.data;
+    const source = typeof d.sourceMessageId === "string" ? byId.get(d.sourceMessageId) : undefined;
+    const pageVisitId = source?.pageVisitId;
+    if (typeof pageVisitId !== "string" || !pageVisitId) return undefined;
+    const { activityId, pageId } = placeFields(source);
+    return {
+      replyId: reply.id, component: "message", stepId: "",
+      visit: { pageVisitId, activityId: activityId ?? this.opts.activityId, pageId: pageId ?? this.opts.getLive().pageId },
+    };
+  }
+
+  private writeReceipt(target: IReceiptTarget, status: ReceiptStatus) {
+    const key = receiptKey(target);
+    const mine = this.written.get(key) ?? {};
+    if (status === "reserved" ? mine.reserved : mine.final) return;
+    this.written.set(key, status === "reserved" ? { ...mine, reserved: true } : { ...mine, final: status });
     if (status === "reserved") {
-      this.reservedHere.add(reply.id);
-      this.reserveTimers.set(reply.id, setTimeout(() => this.reservationTimedOut(reply.id), kReplyTimeoutMs));
+      this.reservedHere.add(key);
+      this.reserveTimers.set(key, setTimeout(() => this.reservationTimedOut(key), kReplyTimeoutMs));
     } else {
-      this.clearReserveTimer(reply.id);
+      this.clearReserveTimer(key);
     }
-    const live = this.opts.getLive();
+    const { visit } = target;
     const receipt = {
       kind: "receipt",
       createdAt: chatServerTimestamp(),
-      sourceMessageId: reply.id,
-      component: "message",
-      stepId: "",
+      sourceMessageId: target.replyId,
+      component: target.component,
+      stepId: target.stepId,
       status,
       pageVisitId: visit.pageVisitId,
-      activityId: visit.activityId ?? this.opts.activityId,
-      pageId: visit.pageId ?? live.pageId,
+      activityId: visit.activityId,
+      pageId: visit.pageId,
       ...this.opts.ownerFields,
     };
-    const docId = status === "reserved" ? reservedReceiptId(reply.id) : finalReceiptId(reply.id);
+    const docId = receiptDocId(target, status === "reserved" ? "reserved" : "final");
     this.messagesRef().doc(docId).set(receipt).catch((e: { code?: string, message?: string }) => {
       const taken = e?.code === "permission-denied";
-      if (taken) this.warnUnlessRecorded(docId, status, e.message);
+      // A taken id is another tab's reservation, which this tab then follows: always for a caller waiting on
+      // the answer, and off the live visit for a reply in the panel.
+      const follow = status === "reserved" && taken
+        && (this.pendingReserves.has(key) || visit.pageVisitId !== this.opts.getLive().pageVisitId);
+      if (taken) this.warnUnlessRecorded(docId, status, e.message, follow ? key : undefined);
       else console.warn(`[chat] ${status} receipt failed:`, e?.message);
       if (status !== "reserved") return;
-      this.clearReserveTimer(reply.id);
-      this.reservedHere.delete(reply.id);
-      // A taken id off the live visit is another tab's reservation, which this tab then follows.
-      if (!taken || visit.pageVisitId === this.opts.getLive().pageVisitId) this.reserveFailed.add(reply.id);
+      this.clearReserveTimer(key);
+      this.reservedHere.delete(key);
+      if (!follow) this.reserveFailed.add(key);
       if (!this.disposed && this.onTurns) this.update();
     });
   }
 
-  private warnUnlessRecorded(docId: string, status: ReceiptStatus, message?: string) {
+  // A refusal is reported only when no doc arrives at that id soon after, since then something else
+  // refused it; a reservation followed at that id then fails.
+  private warnUnlessRecorded(docId: string, status: ReceiptStatus, message?: string, followedKey?: string) {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
       if (this.docs.some(doc => doc.id === docId)) return;
       console.warn(`[chat] ${status} receipt failed:`, message);
+      if (followedKey === undefined) return;
+      this.reserveFailed.add(followedKey);
+      if (!this.disposed && this.onTurns) this.update();
     }, kVisitEndSettleMs);
     this.retryTimers.add(timer);
   }
 
-  // Decides a receipt for a reply bound to another page visit at once when the visit was this tab's,
+  // Decides a receipt for a target bound to another page visit at once when the visit was this tab's,
   // and otherwise only once no tab holds it, so a second tab open on the conversation leaves the reply
   // to the tab the student asked from. `stale` for a reservation still unanswered is only noted here,
   // and written once the grant arrives.
-  private async writeIfVisitEnded(reply: MessageDoc, status: ReceiptStatus, pageVisitId: string) {
-    if (this.receiptsWritten.has(receiptKey(reply.id, status)) || this.settlingVisits.has(pageVisitId)) return;
+  private async writeIfVisitEnded(target: IReceiptTarget, status: ReceiptStatus) {
+    const key = receiptKey(target);
+    const pageVisitId = target.visit.pageVisitId;
+    const mine = this.written.get(key);
+    if ((status === "reserved" ? mine?.reserved : mine?.final) || this.settlingVisits.has(pageVisitId)) return;
     const signal = this.watchAbort.signal;
     if (!this.ownVisits.has(pageVisitId) && await isVisitLive(pageVisitId)) {
       this.watchVisit(pageVisitId);
       return;
     }
     if (signal.aborted || this.settlingVisits.has(pageVisitId)) return;
-    const found = this.readReceipts(this.docs).get(reply.id);
+    const found = this.readReceipts(this.docs).get(key);
     if (found?.final || (status === "reserved" && found?.reserved)) return;
     if (status === "stale") {
       // A grant that arrived meanwhile makes the reply `unknown`, written by the call that grant queued.
-      if (found?.mayPresent === undefined) this.endedBeforeAnswer.add(reply.id);
+      if (found?.mayPresent === undefined) this.endedBeforeAnswer.add(key);
       return;
     }
-    this.writeReceipt(reply, status, this.docsById());
+    this.writeReceipt(target, status);
   }
 
   private watchVisit(pageVisitId: string) {
@@ -501,20 +613,123 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     }, () => undefined);
   }
 
-  private clearReserveTimer(id: string) {
-    const timer = this.reserveTimers.get(id);
+  private clearReserveTimer(key: string) {
+    const timer = this.reserveTimers.get(key);
     if (timer) clearTimeout(timer);
-    this.reserveTimers.delete(id);
+    this.reserveTimers.delete(key);
   }
 
-  private reservationTimedOut(id: string) {
-    this.reserveTimers.delete(id);
+  private reservationTimedOut(key: string) {
+    this.reserveTimers.delete(key);
     if (this.disposed) return;
-    const reply = this.docs.find(doc => doc.id === id);
-    const found = this.readReceipts(this.docs).get(id);
-    if (!reply || found?.final || found?.mayPresent !== undefined) return;
-    this.reserveTimedOut.add(id);
+    const found = this.readReceipts(this.docs).get(key);
+    if (found?.final || found?.mayPresent !== undefined) return;
+    this.reserveTimedOut.add(key);
     if (this.onTurns) this.update();
+  }
+
+  reserve(target: IReceiptTarget): Promise<boolean> {
+    const key = receiptKey(target);
+    const pending = this.pendingReserves.get(key);
+    if (pending) return pending.promise;
+    const found = this.readReceipts(this.docs).get(key);
+    if (this.reserveFailed.has(key) || this.disposed) return Promise.resolve(false);
+    if (found?.mayPresent !== undefined) return Promise.resolve(found.mayPresent);
+    let resolve: (granted: boolean) => void = () => undefined;
+    const promise = new Promise<boolean>(r => { resolve = r; });
+    this.pendingReserves.set(key, { promise, resolve });
+    if (!found?.reserved) this.writeReceipt(target, "reserved");
+    return promise;
+  }
+
+  report(target: IReceiptTarget, status: FinalReceipt): void {
+    const key = receiptKey(target);
+    if (this.heldReports.has(key)) return;
+    const found = this.readReceipts(this.docs).get(key);
+    if (found?.final || found?.mayPresent === false) return;
+    if (found?.mayPresent === true) this.writeReceipt(target, status);
+    else this.heldReports.set(key, { target, status });
+  }
+
+  private settleTurn(turn: InteractiveTurn) {
+    turn.settled = true;
+    if (turn.timer) clearTimeout(turn.timer);
+    turn.timer = undefined;
+  }
+
+  private async sendToInteractive(turnId: string, turn: InteractiveTurn, content: AiReplyContent) {
+    await turn.ready;
+    return aiManager.sendReply(turnId, content);
+  }
+
+  // Sends an interactive turn's reply back to the interactive. A reply that needs a reservation is sent only
+  // once granted, and only while the turn's page visit and the interactive's epoch are unchanged; a silent or
+  // failed reply presents nothing, so it is sent at once with no receipt.
+  private async routeInteractiveReply(reply: MessageDoc, turnId: string, turn: InteractiveTurn) {
+    const d = reply.data;
+    if (d.errorCode != null) return void this.sendToInteractive(turnId, turn, { error: "failed" });
+    if (d.userText == null) return void this.sendToInteractive(turnId, turn, { noReply: true });
+    const content = { text: String(d.userText) };
+    if (d.needsReservation !== true) return void this.sendToInteractive(turnId, turn, content);
+    const target: IReceiptTarget = { replyId: reply.id, component: "message", stepId: "", visit: turn.visit };
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void this.sendToInteractive(turnId, turn, { error: "timeout" });
+    }, kReplyTimeoutMs);
+    const granted = await this.reserve(target);
+    clearTimeout(timer);
+    if (timedOut) {
+      if (granted) this.report(target, "unavailable");
+      return;
+    }
+    if (!granted) return void this.sendToInteractive(turnId, turn, { error: "failed" });
+    if (this.opts.getLive().pageVisitId !== turn.visit.pageVisitId
+        || basisOf(turn.interactiveId)?.stateEpoch !== turn.epoch) {
+      this.report(target, "stale");
+      return void this.sendToInteractive(turnId, turn, { error: "failed" });
+    }
+    if (!(await this.sendToInteractive(turnId, turn, content))) return this.report(target, "unavailable");
+    turn.awaitingStatus = {
+      target, timer: setTimeout(() => this.endAwaitingStatus(turn, "unknown"), kReplyTimeoutMs),
+    };
+  }
+
+  private endAwaitingStatus(turn: InteractiveTurn, status: FinalReceipt) {
+    const awaiting = turn.awaitingStatus;
+    if (!awaiting) return;
+    turn.awaitingStatus = undefined;
+    clearTimeout(awaiting.timer);
+    this.report(awaiting.target, status);
+  }
+
+  private onReplyStatus = (interactiveId: string, status: IAiReplyStatusMessage) => {
+    const turn = this.interactiveTurns.get(status.turnId);
+    if (turn?.interactiveId === interactiveId) this.endAwaitingStatus(turn, status.shown ? "rendered" : "unavailable");
+  };
+
+  // A reply sent to an interactive is `unknown` once the page visit ends or the interactive reloads or
+  // unmounts before it reports.
+  private checkAwaitingStatus = () => {
+    const pageVisitId = this.opts.getLive().pageVisitId;
+    this.interactiveTurns.forEach(turn => {
+      if (turn.awaitingStatus && (turn.visit.pageVisitId !== pageVisitId
+          || basisOf(turn.interactiveId)?.stateEpoch !== turn.epoch)) {
+        this.endAwaitingStatus(turn, "unknown");
+      }
+    });
+  };
+
+  // The parent's error ends the student's last unanswered turn; an interactive waiting on it falls back.
+  private failUnansweredTurn() {
+    if (this.parentStatus !== "error") {
+      this.interactiveTurns.forEach(t => { if (t.written) t.parentCleared = true; });
+    }
+    const turnId = this.parentStatus === "error" && this.awaitingReply ? this.lastUserId : undefined;
+    const turn = turnId !== undefined ? this.interactiveTurns.get(turnId) : undefined;
+    if (!turnId || !turn?.parentCleared || turn.settled) return;
+    this.settleTurn(turn);
+    void this.sendToInteractive(turnId, turn, { error: "failed" });
   }
 
   presentationChanged(): void {
@@ -594,6 +809,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     this.parentAttempts = 0;
     this.parentStopped = false;
     this.quietReplies.clear();
+    this.unsubHost?.();
+    const unsubStatus = addReplyStatusListener(this.onReplyStatus);
+    const unsubChange = onHostChange(this.checkAwaitingStatus);
+    this.unsubHost = () => { unsubStatus(); unsubChange(); };
     onTurns([]);
     this.emitStatus();
     this.attachMessages();
@@ -662,12 +881,35 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
     if (this.recoveryOffered) return { error: "refused" };
     if (!interactive) return { error: "failed", message: "The interactive is gone" };
     const ref = this.messagesRef().doc();
+    // Recorded before the write, since its reply may arrive in the snapshot that carries the write.
+    let ready: () => void = () => undefined;
+    const turn: InteractiveTurn | undefined = request.replyTo !== "interactive" ? undefined : {
+      interactiveId,
+      epoch: interactive.basis.stateEpoch,
+      visit: { pageVisitId: base.pageVisitId, activityId: base.activityId, pageId: base.pageId },
+      ready: new Promise<void>(resolve => { ready = resolve; }),
+    };
+    if (turn) this.interactiveTurns.set(ref.id, turn);
     try {
       await ref.set({
         ...base, text: request.text?.trim() ?? "", replyTo: request.replyTo, targetId: request.targetId, interactive,
       });
     } catch (e) {
+      this.interactiveTurns.delete(ref.id);
       return { error: "failed", message: (e as Error)?.message };
+    }
+    if (turn) {
+      turn.written = true;
+      turn.parentCleared = this.parentStatus !== "error";
+      // The AI manager posts aiTurnStarted, and accepts the reply, a few microtasks after this returns.
+      setTimeout(ready, 0);
+      if (!turn.settled) {
+        turn.timer = setTimeout(() => {
+          if (turn.settled) return;
+          this.settleTurn(turn);
+          void this.sendToInteractive(ref.id, turn, { error: "timeout" });
+        }, kReplyTimeoutMs);
+      }
     }
     this.reviveParent();
     return { turnId: ref.id };
@@ -727,6 +969,16 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink {
   // A reservation still waiting for its answer is left to the next tab or load that sees the answer.
   dispose(): void {
     this.disposed = true;
+    this.unsubHost?.();
+    this.unsubHost = undefined;
+    this.interactiveTurns.forEach(turn => {
+      if (turn.timer) clearTimeout(turn.timer);
+      turn.timer = undefined;
+      this.endAwaitingStatus(turn, "unknown");
+    });
+    this.heldReports.clear();
+    this.pendingReserves.forEach(pending => pending.resolve(false));
+    this.pendingReserves.clear();
     this.unsubMessages?.();
     this.unsubParent?.();
     this.unsubMessages = undefined;

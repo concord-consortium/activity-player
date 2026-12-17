@@ -7,7 +7,8 @@ import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
 import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
 import {
-  addHostedInteractive, removeHostedInteractive, resetInteractiveHostForTests, setHostedSupport, setTurnHandler
+  addHostedInteractive, aiManager, removeHostedInteractive, resetInteractiveHostForTests, setHostedSupport,
+  setTurnHandler
 } from "../interactive-host/interactive-host";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
@@ -21,6 +22,10 @@ const messageSetIds: string[] = [];
 let autoDocIds = 0;
 // Returns true for a doc whose `add` should reject, as a rules rejection would.
 let rejectAdd: ((doc: any) => boolean) | undefined;
+// The code such a rejection carries.
+let rejectCode = "permission-denied";
+// Runs once a `doc(id).set` write has landed, before the write's promise resolves.
+let afterSet: ((id: string, doc: any) => void) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
 let messagesErrorCb: ((err: any) => void) | undefined;
 let parentSnapshotCb: ((doc: any) => void) | undefined;
@@ -47,11 +52,12 @@ jest.mock("../../firebase-db", () => {
   return {
     getChatMessagesRef: (path: ChatPath) => {
       refPaths.push(path);
-      const denied = () => Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" });
+      const denied = (code = "permission-denied") =>
+        Object.assign(new Error("Missing or insufficient permissions."), { code });
       return {
         ...query,
         add: async (doc: any) => {
-          if (rejectAdd?.(doc)) throw denied();
+          if (rejectAdd?.(doc)) throw denied(rejectCode);
           messageAdds.push(doc);
         },
         doc: (given?: string) => {
@@ -59,9 +65,11 @@ jest.mock("../../firebase-db", () => {
           return {
             id,
             set: async (doc: any) => {
-              if (rejectAdd?.(doc) || messageSetIds.includes(id)) throw denied();
+              if (rejectAdd?.(doc)) throw denied(rejectCode);
+              if (messageSetIds.includes(id)) throw denied();
               messageSetIds.push(id);
               messageAdds.push(doc);
+              afterSet?.(id, doc);
             },
           };
         },
@@ -141,6 +149,8 @@ describe("FirestoreTransport", () => {
     messageAdds.length = 0;
     messageSetIds.length = 0;
     rejectAdd = undefined;
+    afterSet = undefined;
+    rejectCode = "permission-denied";
     refPaths.length = 0;
     live = { pageId: 2000, pageVisitId: "visit-1", hints: kHints };
     messagesWhere = [];
@@ -1532,6 +1542,122 @@ describe("FirestoreTransport", () => {
     });
   });
 
+  describe("receipts for any component and step", () => {
+    const user = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+    const reply = { id: "a1", data: { kind: "assistant", userText: "Look", sourceMessageId: "u1" } };
+    const target = { replyId: "a1", component: "d/1", stepId: "s1", visit: { pageVisitId: "visit-1", activityId: 10, pageId: 3000 } };
+    const reservedDoc = (extra: any = {}) => ({
+      id: "a1:d%2F1:s1:reserved",
+      data: {
+        kind: "receipt", sourceMessageId: "a1", component: "d/1", stepId: "s1", status: "reserved",
+        pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...extra,
+      },
+    });
+    const statuses = () => messageAdds.filter(d => d.kind === "receipt").map(d => d.status);
+    const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+    let transport: FirestoreTransport;
+    beforeEach(() => {
+      transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitMessages([user, reply]);
+    });
+    afterEach(() => transport.dispose());
+
+    it("reserves at the target's fixed id, holds a report until the grant, and writes one final receipt", async () => {
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      expect(messageAdds.filter(d => d.kind === "receipt")).toEqual([{
+        kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "d/1", stepId: "s1",
+        status: "reserved", pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...kLearnerOwner,
+      }]);
+      transport.report(target, "stale");
+      transport.report(target, "rendered");
+      await settle();
+      expect(granted).toBeUndefined();
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(granted).toBe(true);
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      expect(messageSetIds).toEqual(["a1:d%2F1:s1:reserved", "a1:d%2F1:s1:final"]);
+      transport.report(target, "rendered");
+      expect(statuses()).toEqual(["reserved", "stale"]);
+    });
+
+    it("resolves false on a refusal and drops a report held for it", async () => {
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      transport.report(target, "unavailable");
+      emitMessages([user, reply, reservedDoc({ mayPresent: false })]);
+      await settle();
+      expect(granted).toBe(false);
+      transport.report(target, "unavailable");
+      expect(statuses()).toEqual(["reserved"]);
+    });
+
+    it("resolves false when the reserved write fails for a reason other than the id being taken", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "receipt";
+      rejectCode = "unavailable";
+      expect(await transport.reserve(target)).toBe(false);
+      expect(warn).toHaveBeenCalledWith("[chat] reserved receipt failed:", "Missing or insufficient permissions.");
+      warn.mockRestore();
+    });
+
+    it("follows the doc another tab reserved at the same id", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1:d%2F1:s1:reserved");
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      await settle();
+      emitMessages([user, reply, reservedDoc()]);
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      await settle();
+      expect(granted).toBeUndefined();
+      expect(warn).not.toHaveBeenCalled();
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(granted).toBe(true);
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("resolves false when another tab's reservation never arrives at the taken id", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1:d%2F1:s1:reserved");
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      await settle();
+      expect(granted).toBeUndefined();
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      await settle();
+      expect(granted).toBe(false);
+      expect(warn).toHaveBeenCalledWith("[chat] reserved receipt failed:", "Missing or insufficient permissions.");
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("writes unknown on load for a granted directive reservation with no final receipt", async () => {
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["unknown"]);
+      expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({
+        component: "d/1", stepId: "s1", pageVisitId: "visit-1", activityId: 10, pageId: 3000,
+      });
+      expect(messageSetIds).toEqual(["a1:d%2F1:s1:final"]);
+    });
+
+    it("writes nothing on load for a directive reservation that has its final receipt or is unanswered", async () => {
+      emitMessages([user, reply, reservedDoc(),
+        { ...reservedDoc({ mayPresent: true, component: "d2" }), id: "a1:d2:s1:reserved" },
+        { id: "a1:d2:s1:final", data: { kind: "receipt", sourceMessageId: "a1", component: "d2", stepId: "s1", status: "rendered" } }]);
+      await settle();
+      expect(statuses()).toEqual([]);
+    });
+  });
+
   describe("interactive turns", () => {
     const kTurnDocKeys = [
       "kind", "text", "createdAt", "activityUrl", "activityId", "pageId", "pageVisitId",
@@ -1781,6 +1907,394 @@ describe("FirestoreTransport", () => {
         emitMessages([interactiveDoc(), { id: "a1", data: { kind: "assistant", userText: "Try it", sourceMessageId: "i1" } }]);
         expect(states[states.length - 1].status).toBe("idle");
         transport.dispose();
+      });
+    });
+
+    describe("replies", () => {
+      let transport: FirestoreTransport;
+      let turnId: string;
+      let turnDoc: { id: string; data: any };
+      let turns: ChatTurn[][];
+      let sendReply: jest.SpyInstance;
+      const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+      const replies = () => phone.postsOf("aiReply").map(p => p.content);
+      const statuses = () => messageAdds.filter(d => d.kind === "receipt").map(d => d.status);
+      const lastTurns = () => turns[turns.length - 1];
+      const reply = (extra: any = {}) =>
+        ({ id: "a1", data: { kind: "assistant", userText: "Because.", sourceMessageId: turnId, ...extra } });
+      const grant = (mayPresent: boolean) => ({
+        id: "a1-reserved",
+        data: {
+          kind: "receipt", sourceMessageId: "a1", component: "message", stepId: "", status: "reserved", mayPresent,
+          pageVisitId: "visit-1", activityId: 9, pageId: 2000,
+        },
+      });
+      const deliver = async (...docs: Array<{ id: string; data: any }>) => {
+        emitMessages([turnDoc, ...docs]);
+        await settle();
+      };
+      // An interactive turn started through the AI manager, on visit-1, with its reply surface.
+      const begin = async (replyTo = "interactive") => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        turns = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo, text: "why?", context: { wind: 4 } });
+        await settle();
+        const started = phone.postsOf("aiTurnStarted");
+        expect(started).toHaveLength(1);
+        turnId = started[0].content.turnId;
+        expect(messageAdds).toHaveLength(1);
+        turnDoc = { id: turnId, data: messageAdds[0] };
+        jest.advanceTimersByTime(0);
+        sendReply = jest.spyOn(aiManager, "sendReply");
+      };
+
+      beforeEach(() => { jest.useFakeTimers(); });
+      afterEach(() => {
+        transport.dispose();
+        sendReply?.mockRestore();
+        jest.useRealTimers();
+      });
+
+      it("sends a text reply once, with no receipt, and maps it as a quiet turn", async () => {
+        await begin();
+        await deliver(reply());
+        await deliver(reply());
+        expect(replies()).toEqual([{ turnId, text: "Because." }]);
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1"]);
+        expect(lastTurns()[1]).toMatchObject({ sender: "assistant", text: "Because.", quiet: true });
+        phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        expect(statuses()).toEqual([]);
+      });
+
+      it("sends a silent reply once as noReply", async () => {
+        await begin();
+        await deliver(reply({ userText: null }));
+        await deliver(reply({ userText: null }));
+        expect(replies()).toEqual([{ turnId, noReply: true }]);
+        expect(lastTurns().map(t => t.id)).toEqual([turnId]);
+      });
+
+      it("sends failed, not noReply, for a reply with an error code, and writes no receipt", async () => {
+        await begin();
+        await deliver(reply({ userText: null, errorCode: "TEXT_REQUIRED", needsReservation: true }));
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "failed" }]);
+        expect(statuses()).toEqual([]);
+      });
+
+      it("sends timeout once when no reply arrives within the reply timeout, and nothing for a later one", async () => {
+        await begin();
+        jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+        await settle();
+        expect(replies()).toEqual([]);
+        jest.advanceTimersByTime(1);
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+        await deliver(reply());
+        expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+      });
+
+      it("sends failed once when the parent's error ends the turn", async () => {
+        await begin();
+        await deliver();
+        emitParent({ status: "error", errorCode: "X" });
+        emitParent({ status: "error", errorCode: "X" });
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "failed" }]);
+      });
+
+      it("does not take an earlier turn's parent error as ending a new turn", async () => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitParent({ status: "error", errorCode: "X" });
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "again" });
+        await settle();
+        const started = phone.postsOf("aiTurnStarted");
+        expect(started).toHaveLength(1);
+        turnId = started[0].content.turnId;
+        turnDoc = { id: turnId, data: messageAdds[0] };
+        jest.advanceTimersByTime(0);
+        await deliver();
+        emitParent({ status: "error", errorCode: "X" });
+        await settle();
+        expect(replies()).toEqual([]);
+        emitParent({ status: "generating" });
+        emitParent({ status: "error", errorCode: "Y" });
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "failed" }]);
+      });
+
+      it("sends nothing for an in-flight unknown delivery while generating", async () => {
+        await begin();
+        await deliver();
+        emitParent({ status: "generating", delivery: { id: "d1", messageId: turnId, state: "unknown", code: "X" } });
+        await settle();
+        expect(replies()).toEqual([]);
+      });
+
+      it("shows a reply to a chat turn as an ordinary reply and sends it nowhere", async () => {
+        await begin("chat");
+        await deliver(reply());
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", text: "Because." });
+        expect(lastTurns()[1].quiet).toBeUndefined();
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(sendReply).not.toHaveBeenCalled();
+        expect(replies()).toEqual([]);
+      });
+
+      describe("that need a reservation", () => {
+        const needs = () => reply({ needsReservation: true });
+
+        it("reserves the reply, sends it once granted, and writes rendered when it is shown", async () => {
+          await begin();
+          await deliver(needs());
+          expect(messageAdds.filter(d => d.kind === "receipt")).toEqual([{
+            kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "message", stepId: "",
+            status: "reserved", pageVisitId: "visit-1", activityId: 9, pageId: 2000, ...kLearnerOwner,
+          }]);
+          expect(messageSetIds).toContain("a1-reserved");
+          await deliver(needs(), { ...grant(true), data: { ...grant(true).data, mayPresent: undefined } });
+          expect(replies()).toEqual([]);
+          await deliver(needs(), grant(true));
+          await deliver(needs(), grant(true));
+          expect(replies()).toEqual([{ turnId, text: "Because." }]);
+          expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          expect(statuses()).toEqual(["reserved", "rendered"]);
+          expect(messageSetIds).toContain("a1-final");
+        });
+
+        it("writes unavailable when the interactive reports the reply was not shown", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: false });
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          expect(statuses()).toEqual(["reserved", "unavailable"]);
+        });
+
+        it("sends failed and writes nothing more when the reservation is refused", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(false));
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          expect(replies()).toEqual([{ turnId, error: "failed" }]);
+          expect(statuses()).toEqual(["reserved"]);
+        });
+
+        it("reserves on the turn's visit, and writes stale and sends failed once granted after the visit changed",
+          async () => {
+            await begin();
+            live = { ...live, pageVisitId: "visit-2" };
+            transport.presentationChanged();
+            await deliver(needs());
+            expect(messageAdds.filter(d => d.kind === "receipt")).toHaveLength(1);
+            expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+            await deliver(needs(), { ...grant(true), data: { ...grant(true).data, mayPresent: undefined } });
+            expect(statuses()).toEqual(["reserved"]);
+            await deliver(needs(), grant(true));
+            expect(statuses()).toEqual(["reserved", "stale"]);
+            expect(replies()).toEqual([{ turnId, error: "failed" }]);
+          });
+
+        it("writes stale and sends failed once granted after the interactive reloaded", async () => {
+          await begin();
+          await deliver(needs());
+          addHostedInteractive("sim", phone);
+          await deliver(needs());
+          expect(statuses()).toEqual(["reserved"]);
+          await deliver(needs(), grant(true));
+          expect(statuses()).toEqual(["reserved", "stale"]);
+          expect(sendReply.mock.calls).toEqual([[turnId, { error: "failed" }]]);
+        });
+
+        it("sends timeout for a reservation unanswered at the reply timeout, and writes unavailable once granted",
+          async () => {
+            await begin();
+            await deliver(needs());
+            jest.advanceTimersByTime(kReplyTimeoutMs);
+            await settle();
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+            expect(statuses()).toEqual(["reserved"]);
+            await deliver(needs(), grant(true));
+            expect(statuses()).toEqual(["reserved", "unavailable"]);
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+          });
+
+        it("reserves a reply that arrives after the turn timed out, writes stale once granted, and sends nothing",
+          async () => {
+            await begin();
+            jest.advanceTimersByTime(kReplyTimeoutMs);
+            await settle();
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+            await deliver(needs());
+            expect(statuses()).toEqual(["reserved"]);
+            expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+            await deliver(needs(), grant(true));
+            await deliver(needs(), grant(true), { id: "a1-final", data: { ...grant(true).data, status: "stale" } });
+            expect(statuses()).toEqual(["reserved", "stale"]);
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+          });
+
+        it("follows another tab's reservation when its own is refused at the same id", async () => {
+          await begin();
+          messageSetIds.push("a1-reserved");
+          await deliver(needs());
+          expect(statuses()).toEqual([]);
+          expect(replies()).toEqual([]);
+          await deliver(needs(), grant(true));
+          expect(replies()).toEqual([{ turnId, text: "Because." }]);
+          jest.advanceTimersByTime(kVisitEndSettleMs);
+          expect(warn).not.toHaveBeenCalled();
+        });
+
+        it("writes unavailable when the interactive no longer takes the reply", async () => {
+          await begin();
+          sendReply.mockReturnValue(false);
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          expect(sendReply).toHaveBeenCalledTimes(1);
+          expect(statuses()).toEqual(["reserved", "unavailable"]);
+        });
+
+        it("writes unknown when no status arrives within the reply timeout, and nothing for a later status",
+          async () => {
+            await begin();
+            await deliver(needs());
+            await deliver(needs(), grant(true));
+            jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+            expect(statuses()).toEqual(["reserved"]);
+            jest.advanceTimersByTime(1);
+            expect(statuses()).toEqual(["reserved", "unknown"]);
+            phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+            expect(statuses()).toEqual(["reserved", "unknown"]);
+          });
+
+        it("writes unknown when the page visit changes before the status, but not when the panel opens or closes",
+          async () => {
+            await begin();
+            await deliver(needs());
+            await deliver(needs(), grant(true));
+            live = { ...live, panelOpen: true };
+            transport.presentationChanged();
+            live = { ...live, panelOpen: false };
+            transport.presentationChanged();
+            expect(statuses()).toEqual(["reserved"]);
+            live = { ...live, pageVisitId: "visit-2" };
+            transport.presentationChanged();
+            expect(statuses()).toEqual(["reserved", "unknown"]);
+          });
+
+        it("writes unknown when the interactive reloads before the status", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          addHostedInteractive("sim", phone);
+          expect(statuses()).toEqual(["reserved", "unknown"]);
+        });
+
+        it("writes unknown on unsubscribe while the status is awaited", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          transport.dispose();
+          expect(statuses()).toEqual(["reserved", "unknown"]);
+        });
+
+        it("sends a silent reply as noReply with no reservation, receipt or timer", async () => {
+          await begin();
+          await deliver(reply({ userText: null, needsReservation: true }));
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          expect(statuses()).toEqual([]);
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+        });
+
+        describe("to a turn this tab did not start", () => {
+          beforeEach(() => { installFakeLocks(); });
+          afterEach(() => { removeFakeLocks(); });
+
+          it("leaves it to the tab holding the turn's visit, then reserves it there, writes stale and sends nothing",
+            async () => {
+              await begin();
+              const releaseOther = holdVisitLock("visit-1");
+              await settle();
+              transport.dispose();
+              live = { ...live, pageVisitId: "visit-2" };
+              const other = makeLearnerTransport();
+              const otherTurns: ChatTurn[][] = [];
+              other.subscribe(t => otherTurns.push(t), () => undefined);
+              await deliver(needs());
+              expect(statuses()).toEqual([]);
+              expect(otherTurns[otherTurns.length - 1][1]).toMatchObject({ id: "a1", quiet: true });
+              releaseOther();
+              await settle();
+              jest.advanceTimersByTime(kVisitEndSettleMs);
+              await settle();
+              expect(statuses()).toEqual(["reserved"]);
+              expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+              await deliver(needs(), grant(true));
+              await settle();
+              expect(statuses()).toEqual(["reserved", "stale"]);
+              expect(sendReply).not.toHaveBeenCalled();
+              other.dispose();
+            });
+
+          it("writes unknown for a granted reservation with no final receipt once the turn's visit ends", async () => {
+            const releaseOther = holdVisitLock("visit-1");
+            await settle();
+            live = { ...live, pageVisitId: "visit-2" };
+            hostDeclaring();
+            transport = makeLearnerTransport();
+            transport.subscribe(() => undefined, () => undefined);
+            turnId = "t1";
+            turnDoc = {
+              id: "t1",
+              data: {
+                kind: "interactive", text: "why?", replyTo: "interactive", targetId: "help",
+                pageVisitId: "visit-1", activityId: 9, pageId: 2000,
+              },
+            };
+            await deliver(needs(), grant(true));
+            expect(statuses()).toEqual([]);
+            releaseOther();
+            await settle();
+            jest.advanceTimersByTime(kVisitEndSettleMs);
+            await settle();
+            expect(statuses()).toEqual(["unknown"]);
+            expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+            expect(messageSetIds).toEqual(["a1-final"]);
+          });
+        });
+      });
+
+      // With the real AI manager, a reply that arrives with the turn's own write still reaches the
+      // interactive after the manager has acknowledged the turn.
+      it("posts a reply delivered with the turn's write after aiTurnStarted", async () => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        afterSet = (id, doc) => emitMessages([
+          { id, data: doc }, { id: "a1", data: { kind: "assistant", userText: "Right away.", sourceMessageId: id } },
+        ]);
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+        await settle();
+        jest.advanceTimersByTime(0);
+        await settle();
+        const posted = phone.posts.filter(p => p.message === "aiTurnStarted" || p.message === "aiReply");
+        expect(posted.map(p => p.message)).toEqual(["aiTurnStarted", "aiReply"]);
+        expect(posted[1].content).toEqual({ turnId: posted[0].content.turnId, text: "Right away." });
       });
     });
   });
