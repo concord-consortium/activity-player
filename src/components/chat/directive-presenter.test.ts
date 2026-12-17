@@ -336,12 +336,12 @@ describe("DirectivePresenter", () => {
     });
   });
 
-  it("skips a directive id over 64 characters with a warning and no receipt", async () => {
+  it("skips a directive id over 128 characters with a warning and no receipt", async () => {
     const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
-    const id = "d".repeat(65);
-    presenter.present(reply([highlight(id), highlight("d".repeat(64))]));
+    const id = "d".repeat(129);
+    presenter.present(reply([highlight(id), highlight("d".repeat(128))]));
     await flush();
-    expect(channel.calls).toEqual([`reserve ${"d".repeat(64)}`]);
+    expect(channel.calls).toEqual([`reserve ${"d".repeat(128)}`]);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(id));
     warn.mockRestore();
   });
@@ -685,9 +685,9 @@ describe("DirectivePresenter", () => {
       expect(channel.calls).toEqual([]);
     });
 
-    it("skips a tour whose id is over 64 characters with a warning and no receipt", async () => {
+    it("skips a tour whose id is over 128 characters with a warning and no receipt", async () => {
       const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
-      const id = "t".repeat(65);
+      const id = "t".repeat(129);
       presenter.present(reply([tour(id)]));
       await flush();
       expect(channel.calls).toEqual([]);

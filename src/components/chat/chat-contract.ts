@@ -147,7 +147,7 @@ export interface ITutorTour { tourId: string; basis: IDirectiveBasis; order: num
 export type ITutorDirective = { kind: "highlight"; highlight: ITargetedHighlight } | { kind: "tour"; tour: ITutorTour };
 
 const kMaxStepText = 512;
-const kMaxIdLength = 128;
+export const kMaxIdLength = 128;
 
 const isId = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= kMaxIdLength;

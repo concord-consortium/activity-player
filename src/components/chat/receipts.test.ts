@@ -32,9 +32,9 @@ describe("receiptDocId", () => {
 });
 
 describe("fitsReceiptLimits", () => {
-  it("accepts a 64-character component and a 128-character step id, and refuses one more of either", () => {
-    expect(fitsReceiptLimits(id("a", "c".repeat(64), "s".repeat(128)))).toBe(true);
-    expect(fitsReceiptLimits(id("a", "c".repeat(65)))).toBe(false);
+  it("accepts a 128-character component and step id, and refuses one more of either", () => {
+    expect(fitsReceiptLimits(id("a", "c".repeat(128), "s".repeat(128)))).toBe(true);
+    expect(fitsReceiptLimits(id("a", "c".repeat(129)))).toBe(false);
     expect(fitsReceiptLimits(id("a", "c", "s".repeat(129)))).toBe(false);
   });
 });
