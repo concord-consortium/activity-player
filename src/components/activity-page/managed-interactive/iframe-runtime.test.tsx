@@ -566,6 +566,40 @@ describe("IframeRuntime component", () => {
     await expect(request).resolves.toBeUndefined();
   });
 
+  it("still tells the interactive it is unloading when a state request is already pending", () => {
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    renderWith({ ref });
+    act(() => { jest.runAllTimers(); });
+    mockPost.mockClear();
+    const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const pending = ref.current!.saveInteractiveStateBeforeClose();
+    const unloading = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    expect(unloading).toBe(pending);
+    expect(stateRequests()).toEqual([["getInteractiveState", undefined], ["getInteractiveState", { unloading: true }]]);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });
+  });
+
+  it("leaves a later state request alone when an answered one's timeout comes due", async () => {
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    renderWith({ ref });
+    act(() => { jest.runAllTimers(); });
+    const first = ref.current!.saveInteractiveStateBeforeClose();
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "first" }); });
+    await expect(first).resolves.toBeUndefined();
+    act(() => { jest.advanceTimersByTime(19999); });
+    const settled = jest.fn();
+    const second = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    void second.then(settled, settled);
+    act(() => { jest.advanceTimersByTime(1); });
+    await act(async () => { await Promise.resolve(); });
+    expect(error).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "second" }); });
+    await expect(second).resolves.toBeUndefined();
+  });
+
   it("loads an interactive embedded with a scheme-relative url", () => {
     // Older LARA content was authored with "//host/path", which the browser loads using
     // the scheme of the page it is on.

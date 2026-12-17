@@ -9,6 +9,7 @@ import { IAttachmentUrlRequest } from "@concord-consortium/lara-interactive-api"
 import { DynamicTextTester } from "../../../test-utils/dynamic-text";
 import { IConfig } from "../../../firebase-db";
 import * as interactiveHost from "../../interactive-host/interactive-host";
+import { clearAnswerSavesForTests, saveAndSettle } from "../../interactive-host/answer-saves";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -130,7 +131,9 @@ jest.mock("@concord-consortium/interactive-api-host", () => {
 type ErrorCallback = (error: Error) => void;
 const mockWatchAnswer = jest.fn((id: string, callback: (answer: any) => void, onError?: ErrorCallback) => callback({ meta: {} }));
 const mockGetLegacyLinkedInteractiveInfo = jest.fn();
+const mockCreateOrUpdateAnswer = jest.fn();
 jest.mock("../../../firebase-db", () => ({
+  createOrUpdateAnswer: (...args: any[]) => mockCreateOrUpdateAnswer(...args),
   watchAnswer: (id: string, callback: (answer: any) => void, onError?: ErrorCallback) => mockWatchAnswer(id, callback, onError),
   getLegacyLinkedInteractiveInfo: (...args: any[]) => mockGetLegacyLinkedInteractiveInfo(...args),
   getAnswer: () => { return { answerType: "multiple_choice_answer", selectedChoiceIds: []}; },
@@ -612,6 +615,72 @@ describe("ManagedInteractive component", () => {
       expect(onQuestionGateEvent.mock.calls).toEqual([[{ type: "stateUnavailable" }]]);
       expect(screen.getByText("Loading...")).toBeInTheDocument();
       warn.mockRestore();
+    });
+  });
+
+  describe("the save before a turn", () => {
+    const question: IMwInteractive = {
+      type: "MwInteractive",
+      name: "saved question",
+      is_hidden: false,
+      ref_id: "save-test",
+      url: "https://models-resources.concord.org/interactive/index.html",
+      enable_learner_state: true
+    };
+    const renderQuestion = (embeddable: IMwInteractive = question) => {
+      const result = render(
+        <DynamicTextTester>
+          <ManagedInteractive
+            embeddable={embeddable}
+            questionNumber={1}
+            setSupportedFeatures={mockSetSupportedFeatures}
+            setSendCustomMessage={mockSetSendCustomMessage}
+            setNavigation={mockSetNavigation}
+            showQuestionPrefix={true}
+          />
+        </DynamicTextTester>
+      );
+      act(() => { jest.advanceTimersByTime(0); });
+      return result;
+    };
+    const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const settleUnanswered = async () => {
+      const wait = saveAndSettle(2000);
+      expect(stateRequests()).toHaveLength(0);
+      await wait;
+    };
+
+    beforeEach(() => mockPost.mockClear());
+    afterEach(() => {
+      mockCreateOrUpdateAnswer.mockReset();
+      clearAnswerSavesForTests();
+    });
+
+    it("asks the interactive to save, and waits for the answer write its state starts", async () => {
+      let commit: () => void = () => undefined;
+      mockCreateOrUpdateAnswer.mockReturnValue(new Promise<void>(resolve => { commit = resolve; }));
+      renderQuestion();
+      let done = false;
+      void saveAndSettle(2000).then(() => { done = true; });
+      expect(stateRequests()).toHaveLength(1);
+      act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });
+      expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+      await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+      expect(done).toBe(false);
+      commit();
+      await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+      expect(done).toBe(true);
+    });
+
+    it("asks nothing of an interactive that saves no answers", async () => {
+      renderQuestion({ ...question, enable_learner_state: false });
+      await settleUnanswered();
+    });
+
+    it("asks nothing of an interactive that has unmounted", async () => {
+      const { unmount } = renderQuestion();
+      unmount();
+      await settleUnanswered();
     });
   });
 

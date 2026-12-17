@@ -192,6 +192,11 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     if (!forwarding) transport.noteForwardingGap?.();
   }, [transport, forwarding, pageVisitId]);
 
+  const uploadInteractiveState = !!match?.uploadInteractiveState;
+  useEffect(() => {
+    transport.setSaveBeforeTurn?.(uploadInteractiveState);
+  }, [transport, uploadInteractiveState]);
+
   const multiActivity = outline.length > 1;
   const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
   const [view, setView] = useState<ChatView>(initialView);

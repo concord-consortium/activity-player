@@ -75,6 +75,8 @@ export interface ChatTransport {
   recover?(action: RecoveryAction): Promise<void>;
   // Tells the transport the panel opened or closed or the page visit changed (live path only).
   presentationChanged?(): void;
+  // Whether each turn first has the page's interactives save their answers (live path only).
+  setSaveBeforeTurn?(on: boolean): void;
   // Writes a turn an interactive started (live path only).
   startInteractiveTurn?(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision>;
   // Calls the listener for each reply shown as a new arrival, whose directives may then be shown; returns an

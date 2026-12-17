@@ -30,6 +30,7 @@ const constructed: FirestoreTransportOptions[] = [];
 const forwardingCalls: boolean[] = [];
 // The page visit of each forwarding gap the panel noted.
 const forwardingGaps: string[] = [];
+const saveBeforeTurnCalls: boolean[] = [];
 let presentationChanges = 0;
 // The listener the panel's directive presenter subscribed with, standing in for a reply shown as a new arrival.
 let presentReply: ((reply: IPresentedReply) => void) | undefined;
@@ -56,6 +57,7 @@ jest.mock("./transport-firestore", () => {
           presentReply = listener;
           return () => { if (presentReply === listener) presentReply = undefined; };
         },
+        setSaveBeforeTurn: (on: boolean) => { saveBeforeTurnCalls.push(on); },
         setLogForwarding: (enabled: boolean) => {
           forwardingCalls.push(enabled);
           if (enabled) forwarder.registerChatLogSink(transport); else forwarder.unregisterChatLogSink(transport);
@@ -181,7 +183,8 @@ const anonymousIdentity: ChatIdentity = {
 };
 const liveOutline: ChatOutlineActivity[] = [{ id: 9, name: "Wildfire", pages: [page1, page2, page3] }];
 const match = (overrides: Partial<AssistantMatch> = {}): AssistantMatch => ({
-  provider: "foreverlearning", view: "page", studentCanChooseView: false, forwardLogsWhileClosed: false, ...overrides,
+  provider: "foreverlearning", view: "page", studentCanChooseView: false, forwardLogsWhileClosed: false,
+  uploadInteractiveState: false, ...overrides,
 });
 
 interface ILiveProps {
@@ -216,6 +219,7 @@ describe("ChatSidebar on the live path", () => {
     constructed.length = 0;
     forwardingCalls.length = 0;
     forwardingGaps.length = 0;
+    saveBeforeTurnCalls.length = 0;
     presentationChanges = 0;
     mockMatch.mockReset();
     (FirestoreTransport as unknown as jest.Mock).mockClear();
@@ -646,6 +650,19 @@ describe("ChatSidebar on the live path", () => {
       expect(constructed).toHaveLength(1);
       expect(forwardingGaps).toEqual([]);
     });
+  });
+
+  it("tells the transport whether to save the page before a turn, from the assistant's setting", async () => {
+    mockMatch.mockResolvedValue(match({ uploadInteractiveState: true }));
+    const { unmount } = render(liveSidebar());
+    await settle();
+    expect(saveBeforeTurnCalls).toEqual([true]);
+    unmount();
+    saveBeforeTurnCalls.length = 0;
+    mockMatch.mockResolvedValue(match({ uploadInteractiveState: false }));
+    render(liveSidebar());
+    await settle();
+    expect(saveBeforeTurnCalls).toEqual([false]);
   });
 
   it("tells the transport the student is typing only while the open composer holds unsent text", async () => {

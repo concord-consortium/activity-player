@@ -23,11 +23,11 @@ describe("assistant lookup", () => {
   it("resolves a match with its settings", async () => {
     mockCall.mockResolvedValue({
       provider: "foreverlearning", intro: " Hi there ", view: "activity", studentCanChooseView: true,
-      pageIds: [3, 4], forwardLogsWhileClosed: true,
+      pageIds: [3, 4], forwardLogsWhileClosed: true, uploadInteractiveState: true,
     });
     await expect(matchAssistant(kUrl)).resolves.toEqual({
       provider: "foreverlearning", intro: "Hi there", view: "activity", studentCanChooseView: true,
-      pageIds: [3, 4], forwardLogsWhileClosed: true,
+      pageIds: [3, 4], forwardLogsWhileClosed: true, uploadInteractiveState: true,
     });
     expect(mockCall).toHaveBeenCalledWith(kUrl);
   });
@@ -50,6 +50,14 @@ describe("assistant lookup", () => {
       .toMatchObject({ studentCanChooseView: false, forwardLogsWhileClosed: false });
     expect(readAssistantMatch({ provider: "p", studentCanChooseView: true, forwardLogsWhileClosed: true }))
       .toMatchObject({ studentCanChooseView: true, forwardLogsWhileClosed: true });
+  });
+
+  it("turns uploadInteractiveState on only for a literal true", () => {
+    expect(readAssistantMatch({ provider: "p", uploadInteractiveState: true })!.uploadInteractiveState).toBe(true);
+    expect(readAssistantMatch({ provider: "p" })!.uploadInteractiveState).toBe(false);
+    for (const value of [false, "true", 1]) {
+      expect(readAssistantMatch({ provider: "p", uploadInteractiveState: value })!.uploadInteractiveState).toBe(false);
+    }
   });
 
   it("keeps pageIds only when they are a non-empty array of numbers", () => {

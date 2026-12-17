@@ -7,11 +7,12 @@ import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
 import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
 import {
-  addHostedInteractive, aiManager, noteHostedReload, removeHostedInteractive, resetInteractiveHostForTests,
-  setHostedSupport, setTurnHandler, tourRunner
+  addHostedInteractive, aiManager, kTurnPrepareMs, noteHostedReload, removeHostedInteractive,
+  resetInteractiveHostForTests, setHostedSupport, setTurnHandler, tourRunner
 } from "../interactive-host/interactive-host";
 import { forwardInteractiveLog, kLogCoalesceMs } from "./chat-log-forwarder";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
+import { clearAnswerSavesForTests, registerStateSaver, trackAnswerWrite } from "../interactive-host/answer-saves";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
@@ -2772,6 +2773,143 @@ describe("FirestoreTransport", () => {
         expect(transport.learnerRequestActive()).toBe(false);
         transport.dispose();
       });
+    });
+  });
+
+  describe("the save before a turn", () => {
+    // What happened, in order: each save request, each answer write's commit and each turn doc's write.
+    let events: string[];
+    // An interactive whose save starts an answer write that commits when `commit` is called.
+    const savingInteractive = (refId: string) => {
+      const answer = { commit: () => undefined as void };
+      registerStateSaver(refId, () => {
+        events.push(`save ${refId}`);
+        trackAnswerWrite(new Promise<void>(resolve => {
+          answer.commit = () => { events.push(`commit ${refId}`); resolve(); };
+        }));
+        return Promise.resolve();
+      });
+      return answer;
+    };
+    const learnerSaving = (on = true) => {
+      const transport = makeLearnerTransport();
+      transport.setSaveBeforeTurn(on);
+      return transport;
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      events = [];
+      afterSet = (id, doc) => events.push(`write ${doc.kind}`);
+      addHostedInteractive("sim", new MockInteractivePhone());
+    });
+    afterEach(() => {
+      clearAnswerSavesForTests();
+      resetInteractiveHostForTests();
+      jest.useRealTimers();
+    });
+
+    it("writes a typed turn only after every interactive saved and its answer write committed", async () => {
+      const first = savingInteractive("q1");
+      const second = savingInteractive("q2");
+      const sent = learnerSaving().sendUserMessage("hi");
+      await jest.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(["save q1", "save q2"]);
+      first.commit();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(messageAdds).toHaveLength(0);
+      second.commit();
+      await sent;
+      expect(events).toEqual(["save q1", "save q2", "commit q1", "commit q2", "write user"]);
+    });
+
+    it("writes an interactive turn only after the answer write committed", async () => {
+      const answer = savingInteractive("q1");
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(messageAdds).toHaveLength(0);
+      answer.commit();
+      expect(await decision).toHaveProperty("turnId");
+      expect(events).toEqual(["save q1", "commit q1", "write interactive"]);
+    });
+
+    it("writes the turn at 2 s when a save never answers", async () => {
+      registerStateSaver("q1", () => new Promise<void>(() => undefined));
+      const sent = learnerSaving().sendUserMessage("hi");
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      await sent;
+      expect(events).toEqual(["write user"]);
+    });
+
+    it("writes the turn at 2 s when an answer write never commits", async () => {
+      savingInteractive("q1");
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await decision).toHaveProperty("turnId");
+      expect(events).toEqual(["save q1", "write interactive"]);
+    });
+
+    // The turn's interactive supports fresh contexts and never answers one, while a save never answers either.
+    const contextAndSaveUnanswered = () => {
+      const phone = new MockInteractivePhone();
+      addHostedInteractive("sim", phone);
+      phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+      phone.fakeMessage("aiContext", { context: { wind: 3 } });
+      setHostedSupport("sim", { aiConversation: true });
+      registerStateSaver("q1", () => new Promise<void>(() => undefined));
+      return phone;
+    };
+
+    it("waits for a typed turn's context and the saves together, 2 s in all", async () => {
+      const phone = contextAndSaveUnanswered();
+      const sent = learnerSaving().sendUserMessage("hi");
+      expect(phone.postsOf("getAiContext")).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      await sent;
+      expect(events).toEqual(["write user"]);
+    });
+
+    it("waits for an interactive turn's context and the saves together, 2 s in all", async () => {
+      const phone = contextAndSaveUnanswered();
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+      expect(phone.postsOf("getAiContext")).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await decision).toHaveProperty("turnId");
+      expect(events).toEqual(["write interactive"]);
+    });
+
+    it("writes the turn at once when a save or an answer write fails", async () => {
+      registerStateSaver("q1", () => Promise.reject(new Error("Some items on this page did not save")));
+      registerStateSaver("q2", () => {
+        trackAnswerWrite(Promise.reject(new Error("permission-denied")));
+        return Promise.resolve();
+      });
+      await learnerSaving().sendUserMessage("hi");
+      expect(events).toEqual(["write user"]);
+    });
+
+    it("asks for no save, and writes at once, when it is off", async () => {
+      savingInteractive("q1");
+      await learnerSaving(false).sendUserMessage("hi");
+      expect(await learnerSaving(false).startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" }))
+        .toHaveProperty("turnId");
+      expect(events).toEqual(["write user", "write interactive"]);
+    });
+
+    it("asks for no save, and writes at once, on the anonymous path", async () => {
+      savingInteractive("q1");
+      const transport = makeTransport();
+      transport.setSaveBeforeTurn(true);
+      await transport.sendUserMessage("hi");
+      expect(events).toEqual(["write user"]);
     });
   });
 });

@@ -415,9 +415,9 @@ Tests: each flag from each `run` state (`running`, `paused`, `ended` with `compl
 **Files affected**:
 - `src/components/chat/assistant-lookup.ts`, `assistant-lookup.test.ts`: `AssistantMatch.uploadInteractiveState`, read in `readAssistantMatch` with `=== true`, as `forwardLogsWhileClosed` is.
 - `src/components/interactive-host/answer-saves.ts` (new), `answer-saves.test.ts` (new): `registerStateSaver(refId, save)`, `trackAnswerWrite(promise)` and `saveAndSettle(timeoutMs)`.
-- `src/components/activity-page/managed-interactive/iframe-runtime.tsx`: registers its `saveInteractiveStateBeforeClose` for its `ref_id` on each `hello`, beside `addInteractive`, and removes it on unmount.
+- `src/components/activity-page/managed-interactive/iframe-runtime.tsx`: registers its `saveInteractiveStateBeforeClose` (a named function read through a ref, so the saver is always the current one) for its `ref_id` on each `hello`, beside `addInteractive`, and removes it on unmount. It registers only when its new `saveBeforeTurn` prop is true, which `ManagedInteractive` sets from `shouldWatchAnswer`, so an interactive the page-change save skips is never asked before a turn either. A page change's `{unloading: true}` request made while a pre-turn request is pending still posts, once, and returns the pending promise.
 - `src/components/activity-page/managed-interactive/managed-interactive.tsx`, `managed-interactive.test.tsx`: `handleNewInteractiveState` passes `createOrUpdateAnswer`'s promise to `trackAnswerWrite`.
-- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`, `chat-sidebar.tsx`: the sidebar passes `uploadInteractiveState` to the transport; `prepareTurn()` runs before a turn's doc is written.
+- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`, `chat-sidebar.tsx`: the sidebar passes `uploadInteractiveState` to the transport through an optional `setSaveBeforeTurn(on)`, from an effect, so the lookup answering never rebuilds the transport; `prepareTurn()` runs alongside the context wait (`Promise.all`), so the two 2 s waits overlap, and both use `kTurnPrepareMs`; `prepareTurn()` runs before a turn's doc is written.
 
 **Estimated diff size**: ~260 lines (about 60% tests).
 
@@ -443,10 +443,10 @@ export const trackAnswerWrite = (write: Promise<unknown> | undefined) => {
 
 export async function saveAndSettle(timeoutMs: number): Promise<void> {
   const settle = async () => {
-    await Promise.all([...savers.values()].map(save => save().catch(() => undefined)));
-    while (pendingWrites.size) await Promise.all([...pendingWrites]);
+    await Promise.all(Array.from(savers.values()).map(save => save().catch(() => undefined)));
+    while (pendingWrites.size) await Promise.all(Array.from(pendingWrites));   // no downlevelIteration
   };
-  await Promise.race([settle(), new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+  await Promise.race([settle(), new Promise(resolve => setTimeout(resolve, timeoutMs))]);   // the timer is cleared once settled
 }
 ```
 

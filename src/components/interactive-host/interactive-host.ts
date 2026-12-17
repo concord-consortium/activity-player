@@ -38,8 +38,11 @@ export const guidanceManager = new GuidanceManager({
   onTargetsChange: changed,
   onStepStatus: (interactiveId, status) => stepStatusListeners.forEach(l => l(interactiveId, status)),
 });
+// How long a turn waits for its interactive's fresh context, and for the page's saves.
+export const kTurnPrepareMs = 2000;
+
 export const aiManager = new AiManager({
-  contextTimeoutMs: 2000,
+  contextTimeoutMs: kTurnPrepareMs,
   // Called for every context the interactive sends: a push, an answer to getAiContext, or a turn's context.
   onContextChange: (id, context) => {
     const entry = interactives.get(id);

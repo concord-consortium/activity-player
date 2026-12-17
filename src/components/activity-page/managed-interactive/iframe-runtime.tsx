@@ -40,6 +40,7 @@ import { QuestionGateReporter } from "./question-gate-reporter";
 import {
   addHostedInteractive, noteHostedReload, removeHostedInteractive, setHostedSupport
 } from "../../interactive-host/interactive-host";
+import { registerStateSaver } from "../../interactive-host/answer-saves";
 
 import "./iframe-runtime.scss";
 
@@ -113,6 +114,8 @@ interface IProps {
   disabled?: boolean;
   /** Set for a gating item: receives its gate events. */
   onQuestionGateEvent?: (event: GateEvent) => void;
+  /** Asks the interactive to save before each turn; set for interactives that save answers. */
+  saveBeforeTurn?: boolean;
 }
 
 // these are managed outside of the component to persist across component unmount/mount cycles
@@ -133,10 +136,11 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     setSendCustomMessage, setNavigation, iframeTitle, portalData, answerMetadata, interactiveInfo,
     showDeleteDataButton, setAspectRatio, setHeightFromInteractive, feedback, log,
     iframeRef: externalIframeRef, beforeSentinelRef, afterSentinelRef, onFocusTransportReady, disabled = false,
-    onQuestionGateEvent } = props;
+    onQuestionGateEvent, saveBeforeTurn } = props;
 
   const [reloadCount, setReloadCount] = useState<number>(0);
   const iframePhoneTimeout = useRef<number|undefined>(undefined);
+  const unregisterStateSaver = useRef<() => void>();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   // Stable composed ref so the iframe isn't detached/reattached every render
   // (which would churn focus-trap wiring); see useCompositeRef.
@@ -154,6 +158,8 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
   const interactiveStateRequest = {
     promise: useRef<Promise<void>>(),
     resolveAndCleanup: useRef<() => void>(),
+    // The pending request told the interactive it is unloading.
+    unloading: useRef(false),
   };
   // The latest interactive state, sent by every initInteractive. The interactiveState listener updates it,
   // Clear & start over clears it, and a url change takes the parent's, which includes saves made elsewhere.
@@ -191,6 +197,8 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
       pubSubManager.addInteractive(id, phone);
       jobManager.addInteractive(id, phone, buildJobContext(id, runPortalData));
       addHostedInteractive(id, phone);
+      unregisterStateSaver.current?.();
+      unregisterStateSaver.current = saveBeforeTurn ? registerStateSaver(id, () => saveStateRef.current()) : undefined;
 
       // Just to add some type checking to phone post (ServerMessage).
       const post = (type: ServerMessage, data: any) => phone.post(type, data);
@@ -545,6 +553,8 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
       pubSubManager.removeInteractive(id);
       jobManager.removeInteractive(id);
       removeHostedInteractive(id);
+      unregisterStateSaver.current?.();
+      unregisterStateSaver.current = undefined;
       firebaseJobExecutor.removeInteractive(id);
 
       if (focusManagerRef.current) {
@@ -569,35 +579,51 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     });
   }, []);
 
-  useImperativeHandle(ref, () => ({
-    saveInteractiveStateBeforeClose: (options?: IGetInteractiveState) => {
-      // An iframe that never loaded an interactive has no state to request, and nothing
-      // would arrive to resolve the request, so it would time out and report a save failure.
-      const phone = phoneRef.current;
-      if (!phone || startedPhoneRef.current !== phone) return Promise.resolve();
-      if (!interactiveStateRequest.promise.current) {
+  const saveInteractiveStateBeforeClose = (options?: IGetInteractiveState) => {
+    // An iframe that never loaded an interactive has no state to request, and nothing
+    // would arrive to resolve the request, so it would time out and report a save failure.
+    const phone = phoneRef.current;
+    if (!phone || startedPhoneRef.current !== phone) return Promise.resolve();
+    if (interactiveStateRequest.promise.current) {
+      if (options?.unloading && !interactiveStateRequest.unloading.current) {
         phone.post("getInteractiveState", options);
-        interactiveStateRequest.promise.current = new Promise<void>((resolve, reject) => {
-          const cleanup = () => {
+        interactiveStateRequest.unloading.current = true;
+      }
+    } else {
+      phone.post("getInteractiveState", options);
+      interactiveStateRequest.unloading.current = !!options?.unloading;
+      let timer: number | undefined;
+      const request: Promise<void> = new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          if (iframePhoneTimeout.current === timer) iframePhoneTimeout.current = undefined;
+          if (interactiveStateRequest.promise.current === request) {
             interactiveStateRequest.promise.current = undefined;
             interactiveStateRequest.resolveAndCleanup.current = undefined;
-          };
-          interactiveStateRequest.resolveAndCleanup.current = () => {
-            resolve();
-            cleanup();
-          };
-          iframePhoneTimeout.current = window.setTimeout(() => {
-              if (interactiveStateRequest.promise.current) {
-                const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
-                console.error(msg);
-                reject(msg);
-                cleanup();
-              }
-            }, kInteractiveStateRequestTimeout);
-          });
-      }
-      return interactiveStateRequest.promise.current;
-    },
+          }
+        };
+        interactiveStateRequest.resolveAndCleanup.current = () => {
+          resolve();
+          cleanup();
+        };
+        timer = window.setTimeout(() => {
+          if (interactiveStateRequest.promise.current !== request) return;
+          const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
+          console.error(msg);
+          reject(msg);
+          cleanup();
+        }, kInteractiveStateRequestTimeout);
+        iframePhoneTimeout.current = timer;
+      });
+      interactiveStateRequest.promise.current = request;
+    }
+    return interactiveStateRequest.promise.current;
+  };
+  const saveStateRef = useRef(saveInteractiveStateBeforeClose);
+  saveStateRef.current = saveInteractiveStateBeforeClose;
+
+  useImperativeHandle(ref, () => ({
+    saveInteractiveStateBeforeClose,
     getIframeElement: () => iframeRef.current,
   }));
 

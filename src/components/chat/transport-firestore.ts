@@ -5,6 +5,8 @@
 //          display-only orientation hints and owner fields. The backend creates the parent doc.
 //          A turn an interactive starts is an `interactive` doc with the same common fields plus
 //          `replyTo`, `targetId` and `interactive`, set at a pre-made id that is the turn's id.
+//          With the save before a turn on, a learner turn is written once the page's answer saves have
+//          committed, or after a bounded wait.
 // Receive: onSnapshot on the messages subcollection (ordered by createdAt); render `user`,
 //          `interactive`, non-null `assistant` and `delivery` notice docs. A reply with `needsReservation` shows
 //          only once granted. Reload restores history via the same subscription.
@@ -24,9 +26,10 @@ import { AiReplyContent, AiTurnDecision, AiTurnRequest } from "@concord-consorti
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
 import {
-  addReloadListener, addReplyStatusListener, aiManager, basisOf, onHostChange, turnInteractive
+  addReloadListener, addReplyStatusListener, aiManager, basisOf, kTurnPrepareMs, onHostChange, turnInteractive
 } from "../interactive-host/interactive-host";
 import { buildTurnInteractive, interactiveMap } from "../interactive-host/turn-interactive";
+import { saveAndSettle } from "../interactive-host/answer-saves";
 import { observe } from "../interactive-host/observation";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
@@ -194,6 +197,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
   private seenReplies = new Set<string>();
   private historyRead = false;
   private learnerRequests = new Map<string, LearnerRequest>();
+  private saveBeforeTurn = false;
   private completeness = new VisitCompleteness();
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
@@ -962,12 +966,24 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     };
   }
 
+  setSaveBeforeTurn(on: boolean): void {
+    this.saveBeforeTurn = on;
+  }
+
+  // Asks the page's interactives to save, so the turn's doc follows the answer writes those saves start.
+  private prepareTurn(): Promise<void> {
+    if (!this.saveBeforeTurn || this.opts.path.kind !== "learner") return Promise.resolve();
+    return saveAndSettle(kTurnPrepareMs);
+  }
+
   async sendUserMessage(text: string): Promise<void> {
     if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
     const base = this.turnDocBase("user");
     // The anonymous path's rules deny the `interactive` map.
     const interactiveId = this.opts.path.kind === "learner" ? turnInteractive() : undefined;
-    const interactive = interactiveId ? await buildTurnInteractive(interactiveId) : undefined;
+    const [interactive] = await Promise.all([
+      interactiveId ? buildTurnInteractive(interactiveId) : undefined, this.prepareTurn(),
+    ]);
     if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
     const ref = this.messagesRef().doc();
     this.addLearnerRequest(ref.id);
@@ -986,7 +1002,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     if (this.opts.path.kind !== "learner") return { error: "unavailable" };
     if (this.recoveryOffered) return { error: "refused" };
     const base = this.turnDocBase("interactive");
-    const interactive = await buildTurnInteractive(interactiveId, request.context);
+    const [interactive] = await Promise.all([buildTurnInteractive(interactiveId, request.context), this.prepareTurn()]);
     if (this.recoveryOffered) return { error: "refused" };
     if (!interactive) return { error: "failed", message: "The interactive is gone" };
     const ref = this.messagesRef().doc();
