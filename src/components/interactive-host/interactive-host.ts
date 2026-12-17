@@ -90,6 +90,7 @@ export const runOf = (id: string) => aiManager.getRun(id);
 export const targetsOf = (id: string): IGuidanceTarget[] => guidanceManager.getTargets(id);
 export const contextOf = (id: string): JsonObject | undefined => aiManager.getContext(id);
 export const isHosted = (id: string) => interactives.has(id);
+export const hostedIds = () => Array.from(interactives.keys());
 
 // The interactive a typed chat turn is about. Only the current page's interactives are mounted, so every hosted
 // interactive is on the current page.
@@ -127,7 +128,7 @@ export const addReloadListener = (l: ReloadListener) => {
 
 export function resetInteractiveHostForTests() {
   tourRunner.cancel();
-  Array.from(interactives.keys()).forEach(removeHostedInteractive);
+  hostedIds().forEach(removeHostedInteractive);
   listeners.clear();
   replyStatusListeners.clear();
   stepStatusListeners.clear();

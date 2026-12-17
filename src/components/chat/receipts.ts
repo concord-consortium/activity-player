@@ -3,6 +3,11 @@ export type ReceiptStatus = "reserved" | "rendered" | "stale" | "unavailable" | 
 export type FinalReceipt = Exclude<ReceiptStatus, "reserved">;
 export const kFinalReceipts: readonly FinalReceipt[] = ["rendered", "stale", "unavailable", "unknown", "dismissed"];
 
+// How long an unanswered student doc may sit before the wait is called a failure, and how long a reply waits
+// for its reservation's answer or its interactive's report. Long enough to clear a cold start plus a slow
+// generation, short enough that the student isn't left watching dots.
+export const kReplyTimeoutMs = 75000;
+
 export interface IReplyVisit { pageVisitId: string; activityId: number; pageId: number; }
 
 export interface IReceiptTarget {

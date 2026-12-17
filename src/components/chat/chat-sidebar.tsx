@@ -122,7 +122,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
       pageId: live.current.page.id, pageVisitId: live.current.pageVisitId, hints: live.current.hints,
       panelOpen: live.current.open, typing: live.current.typing,
     });
-    if (debugMode === "fake") return new FakeAssistantTransport();
+    if (debugMode === "fake") return new FakeAssistantTransport({ getLive, activityId });
     const path: ChatPath | undefined = !isLive || typeof activityId !== "number" ? undefined
       : uid && offeringId ? { kind: "learner", source, uid, offeringId }
       : runKey ? { kind: "anonymous", source, key: runKey, activityId, pageId: pageScopedId as number }

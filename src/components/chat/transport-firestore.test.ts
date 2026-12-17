@@ -1,6 +1,7 @@
 import {
-  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs, kVisitEndSettleMs,
+  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kVisitEndSettleMs,
 } from "./transport-firestore";
+import { kReplyTimeoutMs } from "./receipts";
 import { holdVisitLock } from "./visit-locks";
 import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";

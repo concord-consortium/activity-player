@@ -42,7 +42,8 @@ import {
 } from "./chat-answer-forwarder";
 import { isVisitLive, whenVisitEnds } from "./visit-locks";
 import {
-  FinalReceipt, IReceiptTarget, IReplyVisit, kFinalReceipts, ReceiptChannel, receiptDocId, receiptKey, ReceiptStatus
+  FinalReceipt, IReceiptTarget, IReplyVisit, kFinalReceipts, kReplyTimeoutMs, ReceiptChannel, receiptDocId, receiptKey,
+  ReceiptStatus
 } from "./receipts";
 import {
   ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kHelpNoMessageLine,
@@ -136,9 +137,6 @@ const placeFields = (d: any) => {
 // conversation until the student navigates away.
 export const kMaxResubscribeAttempts = 5;
 export const kResubscribeBaseMs = 1000;
-// How long an unanswered student doc may sit before the wait is called a failure. Long enough to clear
-// a cold start plus a slow generation, short enough that the student isn't left watching dots.
-export const kReplyTimeoutMs = 75000;
 // After another tab's page visit ends, how long to wait for that tab's own receipt before deciding.
 export const kVisitEndSettleMs = 2000;
 

@@ -1,5 +1,5 @@
 import React from "react";
-import { act, configure, fireEvent, render, screen } from "@testing-library/react";
+import { act, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ChatOutlineActivity, ChatSidebar, outlineDividerLabel } from "./chat-sidebar";
 import { ChatIdentity } from "./chat-eligibility";
 import { getChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
@@ -16,6 +16,7 @@ import {
 import { IPresentedReply } from "./directive-presenter";
 import { Logger } from "../../lib/logger";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
+import { kFakeHelpReply } from "./transport-fake";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -211,8 +212,8 @@ const settle = () => act(async () => { await Promise.resolve(); });
 const answerToInteractiveTurn = async () => {
   const phone = new MockInteractivePhone();
   addHostedInteractive("sim", phone);
-  phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
   await act(async () => {
+    phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
     for (let i = 0; i < 10; i++) await Promise.resolve();
   });
   const answers = phone.postsOf("aiTurnStarted");
@@ -819,6 +820,7 @@ describe("ChatSidebar with the fake assistant", () => {
     window.history.replaceState(null, "", "/?chatDebug=fake");
   });
   afterEach(() => {
+    resetInteractiveHostForTests();
     window.history.replaceState(null, "", "/");
     document.body.classList.remove("ap-chat-open", "ap-chat-push-open");
   });
@@ -832,6 +834,32 @@ describe("ChatSidebar with the fake assistant", () => {
     expect(await screen.findByText('You said: "hi". What do you notice?')).toBeInTheDocument();
     expect(mockMatch).not.toHaveBeenCalled();
     expect(constructed).toHaveLength(0);
+  });
+
+  it("answers the page's interactive turns", async () => {
+    render(liveSidebar({ p: page1 }));
+    await settle();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, turnId: expect.any(String) });
+    openChat();
+    expect(await screen.findByText(kFakeHelpReply)).toBeInTheDocument();
+  });
+
+  it("shows its highlights inside an interactive that declares targets, with each receipt as a debug row", async () => {
+    render(liveSidebar({ p: page1 }));
+    await settle();
+    const phone = new MockInteractivePhone();
+    addHostedInteractive("wild", phone);
+    setHostedSupport("wild", { guidance: true });
+    phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+    openChat();
+    fireEvent.change(screen.getByTestId("chat-input"), { target: { value: "/highlight" } });
+    fireEvent.submit(screen.getByTestId("chat-composer"));
+    await waitFor(() => expect(phone.postsOf("showGuidanceStep")).toHaveLength(1));
+    expect(phone.postsOf("showGuidanceStep")[0].content).toMatchObject({ targetId: "start", text: "Start" });
+    expect(screen.getAllByTestId("chat-row-debug")).toHaveLength(1);
+    const { stepId } = phone.postsOf("showGuidanceStep")[0].content;
+    act(() => phone.fakeMessage("guidanceStepStatus", { stepId, status: "shown" }));
+    await waitFor(() => expect(screen.getAllByTestId("chat-row-debug")).toHaveLength(2));
   });
 });
 
