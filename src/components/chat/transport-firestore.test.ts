@@ -3116,6 +3116,80 @@ describe("FirestoreTransport", () => {
       transport.dispose();
     });
 
+    describe("a log still queued when its interactive goes", () => {
+      const queue = (action = "SimulationEnded") =>
+        forwardInteractiveLog({ logData: { action }, interactiveId: "sim", interactiveUrl: "u" });
+      const logs = () => messageAdds.filter(d => d.kind === "log");
+      let transport: FirestoreTransport;
+      beforeEach(() => {
+        jest.useFakeTimers();
+        pushRun(kCompleted);
+        transport = learner();
+        transport.setLogForwarding(true);
+      });
+      afterEach(() => transport.dispose());
+
+      it("is written at once, with its observation and map, when the interactive is removed", () => {
+        queue();
+        removeHostedInteractive("sim");
+        expect(logs()).toHaveLength(1);
+        expect(logs()[0]).toMatchObject({ action: "SimulationEnded", runId: "r1" });
+        expect(logs()[0].observation).toMatchObject({ completedRun: true });
+        expect(logs()[0].interactive).toMatchObject({ interactiveId: "sim" });
+        jest.advanceTimersByTime(kLogCoalesceMs);
+        expect(logs()).toHaveLength(1);
+      });
+
+      it("is written at once, with its observation and no gap, when the interactive reloads its own page", () => {
+        queue();
+        addHostedInteractive("sim", new MockInteractivePhone());
+        expect(logs()).toHaveLength(1);
+        expect(logs()[0].observation).toMatchObject({ completedRun: true });
+        expect(logs()[0].completeness).toEqual(clean);
+      });
+
+      it("leaves a new log with the same key to its own window after a reload", () => {
+        queue();
+        jest.advanceTimersByTime(1000);
+        addHostedInteractive("sim", phone);
+        pushRun(kCompleted);
+        expect(logs()).toHaveLength(1);
+        jest.advanceTimersByTime(1000);
+        queue();
+        jest.advanceTimersByTime(kLogCoalesceMs - 1);
+        expect(logs()).toHaveLength(1);
+        jest.advanceTimersByTime(1);
+        expect(logs()).toHaveLength(2);
+      });
+
+      it("writes only the removed interactive's log, leaving another's to its window", () => {
+        addHostedInteractive("other", new MockInteractivePhone());
+        queue();
+        forwardInteractiveLog({ logData: { action: "SimulationEnded" }, interactiveId: "other", interactiveUrl: "u" });
+        removeHostedInteractive("sim");
+        expect(logs().map(d => d.interactive_id)).toEqual(["sim"]);
+        jest.advanceTimersByTime(kLogCoalesceMs);
+        expect(logs().map(d => d.interactive_id)).toEqual(["sim", "other"]);
+      });
+
+      it("writes nothing when a transport that is not the registered sink is disposed", () => {
+        const other = learner();
+        queue();
+        other.dispose();
+        expect(logs()).toHaveLength(0);
+        jest.advanceTimersByTime(kLogCoalesceMs);
+        expect(logs()).toHaveLength(1);
+      });
+
+      it("is written, with its observation, when the transport is disposed first", () => {
+        queue();
+        transport.dispose();
+        expect(logs()).toHaveLength(1);
+        expect(logs()[0].observation).toMatchObject({ completedRun: true });
+        expect(logs()[0].interactive).toMatchObject({ interactiveId: "sim" });
+      });
+    });
+
     describe("completeness", () => {
       beforeEach(() => pushRun(kRunning));
 

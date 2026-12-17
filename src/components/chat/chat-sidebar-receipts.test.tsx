@@ -1,15 +1,16 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { act, configure, fireEvent, render, screen } from "@testing-library/react";
 import { ChatOutlineActivity, ChatSidebar } from "./chat-sidebar";
 import { ChatIdentity } from "./chat-eligibility";
 import { AssistantMatch, matchAssistant } from "./assistant-lookup";
-import { getChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import { forwardInteractiveLog, getChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { Activity } from "../../types";
 import { installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { getVisiblePages } from "../../utilities/page-walk";
 import _activity from "../../data/version-2/sample-new-sections-activity-1.json";
-import { addHostedInteractive, basisOf, resetInteractiveHostForTests, setHostedSupport }
-  from "../interactive-host/interactive-host";
+import {
+  addHostedInteractive, basisOf, removeHostedInteractive, resetInteractiveHostForTests, setHostedSupport
+} from "../interactive-host/interactive-host";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
 configure({ testIdAttribute: "data-cy" });
@@ -154,5 +155,52 @@ describe("ChatSidebar receipts on the live transport", () => {
     await settle();
     expect(screen.queryByTestId("chat-launcher")).toBeNull();
     expect(finals()).toEqual(["message rendered", "t1/s0 stale"]);
+  });
+});
+
+describe("ChatSidebar and an interactive leaving in the same commit", () => {
+  // Stands in for the iframe runtime, which hosts the interactive while mounted.
+  const Interactive: React.FC<{ phone: MockInteractivePhone }> = ({ phone }) => {
+    useEffect(() => {
+      addHostedInteractive("sim", phone);
+      setHostedSupport("sim", { aiConversation: true });
+      phone.fakeMessage("aiContext", { context: { wind: 1 }, run: { state: "ended", runId: "r1", endReason: "completed" } });
+      return () => removeHostedInteractive("sim");
+    }, [phone]);
+    return null;
+  };
+  const page = (chatFirst: boolean, phone: MockInteractivePhone) => {
+    const chat = sidebar(page1);
+    const interactive = <Interactive phone={phone} />;
+    return chatFirst ? <>{chat}{interactive}</> : <>{interactive}{chat}</>;
+  };
+
+  beforeEach(() => {
+    installFakeLocks();
+    written.length = 0;
+    backend.length = 0;
+    (matchAssistant as jest.Mock).mockResolvedValue({ ...match, forwardLogsWhileClosed: true });
+  });
+  afterEach(() => {
+    resetInteractiveHostForTests();
+    removeFakeLocks();
+  });
+
+  it.each([
+    ["the page's content comes first, as in the app", false],
+    ["the chat comes first", true],
+  ])("writes a queued log with its observation when %s", async (_case, chatFirst) => {
+    const { unmount } = render(page(chatFirst, new MockInteractivePhone()));
+    await settle();
+    expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
+    forwardInteractiveLog({ logData: { action: "SimulationEnded" }, interactiveId: "sim", interactiveUrl: "u" });
+    expect(written.filter(d => d.data.kind === "log")).toHaveLength(0);
+    unmount();
+    await settle();
+    const logs = written.filter(d => d.data.kind === "log");
+    expect(logs).toHaveLength(1);
+    expect(logs[0].data).toMatchObject({ action: "SimulationEnded", runId: "r1" });
+    expect(logs[0].data.observation).toMatchObject({ completedRun: true });
+    expect(logs[0].data.interactive).toMatchObject({ interactiveId: "sim" });
   });
 });

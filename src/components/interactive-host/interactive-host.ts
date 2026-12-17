@@ -29,6 +29,7 @@ const listeners = new Set<Listener>();
 const replyStatusListeners = new Set<ReplyStatusListener>();
 const stepStatusListeners = new Set<StepStatusListener>();
 const reloadListeners = new Set<ReloadListener>();
+const retireListeners = new Set<ReloadListener>();
 let turnHandler: AiTurnHandler | undefined;
 let tourStepGate: GuidanceTourStepCheck | undefined;
 
@@ -68,6 +69,7 @@ export function addHostedInteractive(id: string, phone: IInteractivePhone) {
   changed();
 }
 export function removeHostedInteractive(id: string) {
+  retireListeners.forEach(l => l(id));
   guidanceManager.removeInteractive(id);
   aiManager.removeInteractive(id);
   interactives.delete(id);
@@ -82,6 +84,7 @@ export function setHostedSupport(id: string, features: { guidance?: boolean; aiC
 export const noteInteractiveActivity = touch;
 // For a reload that removes the interactive before its next hello, which then looks like a first one.
 export function noteHostedReload(id: string) {
+  retireListeners.forEach(l => l(id));
   reloadListeners.forEach(l => l(id));
 }
 
@@ -133,6 +136,12 @@ export const addReloadListener = (l: ReloadListener) => {
   reloadListeners.add(l);
   return () => { reloadListeners.delete(l); };
 };
+// Called while an interactive's run, basis and targets can still be read, just before they are reset: on
+// removal, and before a reload's listeners.
+export const addRetireListener = (l: ReloadListener) => {
+  retireListeners.add(l);
+  return () => { retireListeners.delete(l); };
+};
 
 export function resetInteractiveHostForTests() {
   tourRunner.cancel();
@@ -141,6 +150,7 @@ export function resetInteractiveHostForTests() {
   replyStatusListeners.clear();
   stepStatusListeners.clear();
   reloadListeners.clear();
+  retireListeners.clear();
   turnHandler = undefined;
   tourStepGate = undefined;
 }

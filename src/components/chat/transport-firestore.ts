@@ -27,7 +27,7 @@ import { AiReplyContent, AiTurnDecision, AiTurnRequest } from "@concord-consorti
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
 import {
-  addReloadListener, addReplyStatusListener, aiManager, basisOf, kTurnPrepareMs, onHostChange, turnInteractive
+  addReloadListener, addReplyStatusListener, addRetireListener, aiManager, basisOf, kTurnPrepareMs, onHostChange, turnInteractive
 } from "../interactive-host/interactive-host";
 import { buildTurnInteractive, interactiveMap } from "../interactive-host/turn-interactive";
 import { saveAndSettle } from "../interactive-host/answer-saves";
@@ -36,7 +36,9 @@ import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { IPresentedReply } from "./directive-presenter";
 import { ChatOwnerFields } from "./chat-eligibility";
-import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
+import {
+  ChatLogPayload, ChatLogSink, flushPendingLogsFor, flushPendingLogsTo, registerChatLogSink, unregisterChatLogSink
+} from "./chat-log-forwarder";
 import {
   ChatAnswerDoc, ChatAnswerSink, registerChatAnswerSink, unregisterChatAnswerSink,
 } from "./chat-answer-forwarder";
@@ -977,7 +979,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     const unsubStatus = addReplyStatusListener(this.onReplyStatus);
     const unsubChange = onHostChange(this.checkAwaitingStatus);
     const unsubReload = addReloadListener(this.noteForwardingGap);
-    this.unsubHost = () => { unsubStatus(); unsubChange(); unsubReload(); };
+    const unsubRetire = addRetireListener(flushPendingLogsFor);
+    this.unsubHost = () => { unsubStatus(); unsubChange(); unsubReload(); unsubRetire(); };
     onTurns([]);
     this.emitStatus();
     this.attachMessages();
@@ -1180,23 +1183,24 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   forwardLog(payload: ChatLogPayload): void {
     const live = this.opts.getLive();
     const pageVisitId = payload.pageVisitId ?? live.pageVisitId;
+    const doc = {
+      kind: "log",
+      createdAt: chatServerTimestamp(),
+      activityUrl: this.opts.activityUrl,
+      activityId: this.opts.activityId,
+      pageId: payload.pageId ?? live.pageId,
+      pageVisitId,
+      interactive_id: payload.interactive_id,
+      interactive_url: payload.interactive_url,
+      action: payload.action,
+      value: payload.value,
+      data: payload.data,
+      ...this.opts.ownerFields,
+      ...this.observationFields(payload, pageVisitId, live),
+    };
     void (async () => {
       try {
-        await this.messagesRef().add({
-          kind: "log",
-          createdAt: chatServerTimestamp(),
-          activityUrl: this.opts.activityUrl,
-          activityId: this.opts.activityId,
-          pageId: payload.pageId ?? live.pageId,
-          pageVisitId,
-          interactive_id: payload.interactive_id,
-          interactive_url: payload.interactive_url,
-          action: payload.action,
-          value: payload.value,
-          data: payload.data,
-          ...this.opts.ownerFields,
-          ...this.observationFields(payload, pageVisitId, live),
-        });
+        await this.messagesRef().add(doc);
         this.reviveParent();
       } catch (e) {
         this.completeness.noteDropped(pageVisitId);
@@ -1211,6 +1215,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   // up to the reply timeout, to write it once granted.
   dispose(): void {
     if (this.disposed) return;
+    // Queued logs belong to this conversation; the page's interactives may unmount after it in the same commit.
+    flushPendingLogsTo(this);
     this.disposed = true;
     this.unsubHost?.();
     this.unsubHost = undefined;
