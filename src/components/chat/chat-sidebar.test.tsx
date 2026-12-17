@@ -10,7 +10,11 @@ import { Activity } from "../../types";
 import { installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { getVisiblePages } from "../../utilities/page-walk";
 import _activity from "../../data/version-2/sample-new-sections-activity-1.json";
-import { addHostedInteractive, resetInteractiveHostForTests } from "../interactive-host/interactive-host";
+import {
+  addHostedInteractive, basisOf, guidanceManager, resetInteractiveHostForTests, setHostedSupport
+} from "../interactive-host/interactive-host";
+import { IPresentedReply } from "./directive-presenter";
+import { Logger } from "../../lib/logger";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
 configure({ testIdAttribute: "data-cy" });
@@ -25,6 +29,8 @@ jest.mock("./assistant-lookup", () => ({
 const constructed: FirestoreTransportOptions[] = [];
 const forwardingCalls: boolean[] = [];
 let presentationChanges = 0;
+// The listener the panel's directive presenter subscribed with, standing in for a reply shown as a new arrival.
+let presentReply: ((reply: IPresentedReply) => void) | undefined;
 jest.mock("./transport-firestore", () => {
   const forwarder = jest.requireActual("./chat-log-forwarder");
   return {
@@ -39,6 +45,13 @@ jest.mock("./transport-firestore", () => {
         forwardLog: () => undefined,
         presentationChanged: () => { presentationChanges++; },
         startInteractiveTurn: async () => ({ turnId: `turn-${constructed.length}` }),
+        reserve: async () => true,
+        report: () => undefined,
+        currentPageVisitId: () => opts.getLive().pageVisitId,
+        onReplyPresented: (listener: (reply: IPresentedReply) => void) => {
+          presentReply = listener;
+          return () => { if (presentReply === listener) presentReply = undefined; };
+        },
         setLogForwarding: (enabled: boolean) => {
           forwardingCalls.push(enabled);
           if (enabled) forwarder.registerChatLogSink(transport); else forwarder.unregisterChatLogSink(transport);
@@ -353,6 +366,87 @@ describe("ChatSidebar on the live path", () => {
     act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
     expect(presentationChanges).toBe(before + 3);
     expect(constructed[0].getLive().panelOpen).toBe(false);
+  });
+
+  it("leaves a shown highlight up while the panel opens and closes, and takes it down on a page change", async () => {
+    mockMatch.mockResolvedValue(match({ view: "activity" }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    const phone = new MockInteractivePhone();
+    addHostedInteractive("wild", phone);
+    setHostedSupport("wild", { guidance: true });
+    phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+    expect(presentReply).toBeDefined();
+    await act(async () => {
+      presentReply?.({
+        replyId: "a1", needsReservation: false,
+        visit: { pageVisitId: constructed[0].getLive().pageVisitId, activityId: 1, pageId: page1.id },
+        directives: [{ kind: "highlight", highlight: {
+          label: "Press Start", interactiveId: "wild", targetId: "start", directiveId: "d1",
+          basis: basisOf("wild")!, order: 0,
+        } }],
+      });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    const shown = phone.postsOf("showGuidanceStep");
+    expect(shown).toHaveLength(1);
+    const log = jest.spyOn(Logger, "log").mockImplementation(() => undefined);
+    phone.fakeMessage("guidanceStepStatus", { stepId: shown[0].content.stepId, status: "shown" });
+    expect(log.mock.calls.map(([params]) => params)).toEqual([{
+      event: "TutorGuidanceStep", interactive_id: "wild",
+      parameters: { stepId: shown[0].content.stepId, status: "shown", targetId: "start", directiveId: "d1" },
+    }]);
+    log.mockRestore();
+    openChat();
+    act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+    await settle();
+    expect(phone.postsOf("endGuidanceStep")).toHaveLength(0);
+    rerender(liveSidebar({ p: page2 }));
+    await settle();
+    expect(phone.postsOf("endGuidanceStep").map(p => p.content)).toEqual([{ stepId: shown[0].content.stepId }]);
+  });
+
+  it("takes down a shown highlight on unmount and logs no step status after", async () => {
+    mockMatch.mockResolvedValue(match());
+    const { unmount } = render(liveSidebar());
+    await settle();
+    const phone = new MockInteractivePhone();
+    addHostedInteractive("wild", phone);
+    setHostedSupport("wild", { guidance: true });
+    phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+    await act(async () => {
+      presentReply?.({
+        replyId: "a1", needsReservation: false,
+        visit: { pageVisitId: constructed[0].getLive().pageVisitId, activityId: 1, pageId: page1.id },
+        directives: [{ kind: "highlight", highlight: {
+          label: "Press Start", interactiveId: "wild", targetId: "start", directiveId: "d1",
+          basis: basisOf("wild")!, order: 0,
+        } }],
+      });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    const shown = phone.postsOf("showGuidanceStep");
+    expect(shown).toHaveLength(1);
+    const stepId = shown[0].content.stepId;
+    const log = jest.spyOn(Logger, "log").mockImplementation(() => undefined);
+    unmount();
+    await settle();
+    expect(phone.postsOf("endGuidanceStep").map(p => p.content)).toEqual([{ stepId }]);
+    log.mockClear();
+    phone.fakeMessage("guidanceStepStatus", { stepId, status: "shown" });
+    const later = guidanceManager.showStep("wild", { targetId: "start", text: "Later", advance: "button" });
+    phone.fakeMessage("guidanceStepStatus", { stepId: later.stepId, status: "shown" });
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("stops presenting replies once unmounted", async () => {
+    mockMatch.mockResolvedValue(match());
+    const { unmount } = render(liveSidebar());
+    await settle();
+    expect(presentReply).toBeDefined();
+    unmount();
+    expect(presentReply).toBeUndefined();
   });
 
   describe("open state", () => {

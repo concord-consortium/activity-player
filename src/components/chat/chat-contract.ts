@@ -134,6 +134,83 @@ export function readHighlights(value: unknown): ChatHighlight[] | undefined {
   return highlights.length ? highlights : undefined;
 }
 
+export interface IDirectiveBasis { stateEpoch: string; stateCursor: string; }
+export interface ITargetedHighlight {
+  label: string;
+  op?: "highlight" | "focus";
+  interactiveId: string;
+  targetId: string;
+  directiveId: string;
+  basis: IDirectiveBasis;
+  order: number;
+}
+export interface ITutorTourStep {
+  interactiveId: string; targetId: string; text: string; advance: "button"; receiptStepId: string;
+}
+export interface ITutorTour { tourId: string; basis: IDirectiveBasis; order: number; steps: ITutorTourStep[]; }
+export type ITutorDirective = { kind: "highlight"; highlight: ITargetedHighlight } | { kind: "tour"; tour: ITutorTour };
+
+const kMaxStepText = 512;
+const kMaxIdLength = 128;
+
+const isId = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= kMaxIdLength;
+const isText = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value.trim().length > 0 && value.length <= max;
+const isOrder = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 0;
+
+const readBasis = (value: any): IDirectiveBasis | undefined =>
+  value && isId(value.stateEpoch) && typeof value.stateCursor === "string" && value.stateCursor.length > 0
+    ? { stateEpoch: value.stateEpoch, stateCursor: value.stateCursor } : undefined;
+
+function readTargetedHighlight(h: any): ITargetedHighlight | undefined {
+  const basis = h && readBasis(h.basis);
+  if (!basis || !isText(h.label, kMaxHighlightLabel) || !isId(h.interactiveId) || !isId(h.targetId)
+      || !isId(h.directiveId) || !isOrder(h.order)) {
+    return undefined;
+  }
+  const { label, op, interactiveId, targetId, directiveId, order } = h;
+  return {
+    label: label.trim(), ...(op === "highlight" || op === "focus" ? { op } : {}),
+    interactiveId, targetId, directiveId, basis, order,
+  };
+}
+
+function readTourStep(s: any): ITutorTourStep | undefined {
+  if (!s || !isId(s.interactiveId) || !isId(s.targetId) || !isText(s.text, kMaxStepText)
+      || s.advance !== "button" || !isId(s.receiptStepId)) {
+    return undefined;
+  }
+  const { interactiveId, targetId, text, receiptStepId } = s;
+  return { interactiveId, targetId, text, advance: "button", receiptStepId };
+}
+
+function readTour(t: any): ITutorTour | undefined {
+  const basis = t && readBasis(t.basis);
+  if (!basis || !isId(t.tourId) || !isOrder(t.order) || !Array.isArray(t.steps) || t.steps.length === 0) {
+    return undefined;
+  }
+  const steps = t.steps.map(readTourStep);
+  if (steps.some((s: ITutorTourStep | undefined) => !s)) return undefined;
+  return { tourId: t.tourId, basis, order: t.order, steps };
+}
+
+// A reply's targeted highlights and tours in ForeverLearning's directive order: each carries its index in that
+// list as `order`, so the two arrays are merged by it. An entry with anything malformed, `order` included, is
+// skipped; a highlight without an interactive and target still shows as a label (readHighlights).
+export function readDirectives(doc: any): ITutorDirective[] {
+  const highlights: ITutorDirective[] = (Array.isArray(doc?.highlights) ? doc.highlights : [])
+    .map(readTargetedHighlight)
+    .filter((h: ITargetedHighlight | undefined): h is ITargetedHighlight => !!h)
+    .map((highlight: ITargetedHighlight) => ({ kind: "highlight", highlight }));
+  const tours: ITutorDirective[] = (Array.isArray(doc?.tours) ? doc.tours : [])
+    .map(readTour)
+    .filter((t: ITutorTour | undefined): t is ITutorTour => !!t)
+    .map((tour: ITutorTour) => ({ kind: "tour", tour }));
+  const orderOf = (d: ITutorDirective) => (d.kind === "highlight" ? d.highlight.order : d.tour.order);
+  return [...highlights, ...tours].sort((a, b) => orderOf(a) - orderOf(b));
+}
+
 export function readErrorCode(value: unknown): string | undefined {
   return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : undefined;
 }

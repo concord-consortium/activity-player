@@ -29,7 +29,9 @@ import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
 import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
-import { setTurnHandler } from "../interactive-host/interactive-host";
+import { addStepStatusListener, setTurnHandler } from "../interactive-host/interactive-host";
+import { logStepStatus } from "../interactive-host/guidance-log";
+import { DirectivePresenter, directiveChannelOf } from "./directive-presenter";
 
 import "./chat-sidebar.scss";
 
@@ -151,6 +153,26 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     if (!startInteractiveTurn) return;
     return setTurnHandler((id, request) => startInteractiveTurn.call(transport, id, request));
   }, [transport]);
+
+  // Shows the highlights of replies shown here inside the page's interactives, and logs their steps.
+  const presenter = useMemo(() => {
+    const channel = directiveChannelOf(transport);
+    return channel && transport.onReplyPresented ? new DirectivePresenter(channel) : undefined;
+  }, [transport]);
+  useEffect(() => {
+    if (!presenter || !transport.onReplyPresented) return;
+    const unlog = addStepStatusListener(logStepStatus);
+    const unsubscribe = transport.onReplyPresented(reply => presenter.present(reply));
+    return () => {
+      unsubscribe();
+      unlog();
+      presenter.dispose();
+    };
+  }, [transport, presenter]);
+  // Only leaving the page visit takes guidance down; opening or closing the panel leaves it up.
+  useEffect(() => {
+    presenter?.pageVisitEnded();
+  }, [presenter, pageVisitId]);
 
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });

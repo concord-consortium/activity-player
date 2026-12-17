@@ -8,6 +8,7 @@ import { Activity, Page } from "../../types";
 import { assemblePageContext, renderPageContext, OrientationHints } from "../../utilities/chat-context";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { ChatDelivery, ChatHighlight, RecoveryAction } from "./chat-contract";
+import { IPresentedReply } from "./directive-presenter";
 
 // Authoritative per-conversation status, mirrored from the parent doc in the live path.
 export type ChatStatus = "idle" | "generating" | "error";
@@ -74,6 +75,9 @@ export interface ChatTransport {
   presentationChanged?(): void;
   // Writes a turn an interactive started (live path only).
   startInteractiveTurn?(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision>;
+  // Calls the listener for each reply shown as a new arrival, whose directives may then be shown; returns an
+  // unsubscribe function (live path only).
+  onReplyPresented?(listener: (reply: IPresentedReply) => void): () => void;
 }
 
 export interface DebugTransportOptions {

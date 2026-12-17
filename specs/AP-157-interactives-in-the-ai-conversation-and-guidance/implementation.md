@@ -255,8 +255,8 @@ Tests (fake timers; the AI manager mocked with `sendReply` returning true or fal
 - `src/components/chat/chat-contract.ts`, `chat-contract.test.ts`: `readDirectives(doc)` reads C12's targeted highlights and tours.
 - `src/components/chat/directive-presenter.ts` (new), `directive-presenter.test.ts` (new)
 - `src/components/chat/transport.ts`: `ChatTransport.onReplyPresented?(listener: (reply: IPresentedReply) => void): () => void`.
-- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`: calls the listener when a reply is emitted as a new arrival (after `rendered` is written for a reserved reply, at once for one without `needsReservation`; never for quiet or historical replies), and after an interactive reply's `rendered`.
-- `src/components/chat/chat-sidebar.tsx`: `const presenter = useMemo(() => new DirectivePresenter(transport), [transport]);` subscribed to `onReplyPresented`, `presenter.pageVisitEnded()` from an effect of its own on `[presenter, pageVisitId]` (not AP-156's `presentationChanged` effect, which also runs on `open` and would take guidance down whenever the panel opens or closes), `presenter.dispose()` on unmount.
+- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`: calls the listener when a reply is emitted as a new arrival (after `rendered` is written for a reserved reply, at once for one without `needsReservation`; never for quiet or historical replies, where the history is the first messages snapshot after `subscribe`), and after an interactive reply's `rendered`, so an interactive reply without `needsReservation` is never presented. A reply whose source doc has no page visit is never presented, since the visit recheck needs one.
+- `src/components/chat/chat-sidebar.tsx`: `const presenter = useMemo(() => new DirectivePresenter(transport), [transport]);` subscribed to `onReplyPresented`, `presenter.pageVisitEnded()` from an effect of its own on `[presenter, pageVisitId]` (not AP-156's `presentationChanged` effect, which also runs on `open` and would take guidance down whenever the panel opens or closes), `presenter.dispose()` on unmount; the same effect registers `logStepStatus` with `addStepStatusListener`. A presenter is built only for a transport that is also a `ReceiptChannel` with `currentPageVisitId`.
 - `src/components/interactive-host/interactive-host.ts`: `addStepStatusListener`.
 - `src/components/interactive-host/guidance-log.ts` (new): `logGuidanceStep(...)` through `Logger.log`.
 
@@ -272,7 +272,7 @@ export type ITutorDirective = { kind: "highlight"; highlight: ITargetedHighlight
 
 // Directives in ForeverLearning's order: REPORT-216 writes each highlight's and tour's index in that list as `order`,
 // and the two arrays are merged by it. Anything malformed, `order` included, is skipped.
-export function readDirectives(doc: any): ITutorDirective[] { /* validate each field's type; label <= 256, text <= 512 */ }
+export function readDirectives(doc: any): ITutorDirective[] { /* validate each field's type; an entry with a label over 256 or text over 512 is skipped, not truncated; ids up to 128 */ }
 ```
 
 ```ts
@@ -285,7 +285,7 @@ export interface IPresentedReply { replyId: string; visit: IReplyVisit; needsRes
 export class DirectivePresenter {
   private queue: Array<{ reply: IPresentedReply; directive: ITutorDirective }> = [];
   private active?: { end: () => void };
-  private visitEnded = false;
+  private generation = 0;           // bumped by pageVisitEnded, so work from an ended visit stops at its next await
   constructor(private channel: ReceiptChannel & { currentPageVisitId(): string }) {}
 
   present(reply: IPresentedReply) { reply.directives.forEach(d => this.queue.push({ reply, directive: d })); this.next(); }
@@ -302,6 +302,7 @@ export class DirectivePresenter {
   }
 
   private async showHighlight(reply: IPresentedReply, h: ITargetedHighlight) {
+    if (!isHosted(h.interactiveId)) return;                                               // not on the page: never reserved
     const target = { replyId: reply.replyId, component: h.directiveId, stepId: "", visit: reply.visit };
     if (reply.needsReservation && !fitsReceiptLimits(target)) { console.warn(`directive id ${h.directiveId} is too long to report`); return; }
     if (reply.needsReservation && !(await this.channel.reserve(target))) return;          // refused: skip it

@@ -1,6 +1,6 @@
 import {
   DeliveryState, deliveryMessage, kChatDefaultView, noticeText, readChatDelivery, readChatView, readErrorCode,
-  readHighlights, recoveryAction, recoveryButtonLabel, showsDeliveryCode
+  readDirectives, readHighlights, recoveryAction, recoveryButtonLabel, showsDeliveryCode
 } from "./chat-contract";
 
 describe("chat contract", () => {
@@ -130,5 +130,91 @@ describe("chat contract", () => {
     expect(showsDeliveryCode("DEVELOPER_POLICY_BLOCKED")).toBe(false);
     expect(showsDeliveryCode("DEVELOPER_MISUSE_COOLDOWN")).toBe(true);
     expect(showsDeliveryCode("HTTP_429")).toBe(true);
+  });
+
+  describe("readDirectives", () => {
+    const basis = { stateEpoch: "e1", stateCursor: "3" };
+    const highlight = (order: number, extra: any = {}) => ({
+      label: `Look ${order}`, op: "focus", interactiveId: "wild", targetId: `t${order}`, directiveId: `d${order}`,
+      basis, order, ...extra,
+    });
+    const step = (extra: any = {}) =>
+      ({ interactiveId: "wild", targetId: "start", text: "Press Start", advance: "button", receiptStepId: "s1", ...extra });
+    const tour = (order: number, extra: any = {}) => ({ tourId: `tour${order}`, basis, order, steps: [step()], ...extra });
+    const orderOf = (d: any) => (d.kind === "highlight" ? d.highlight.order : d.tour.order);
+
+    it("reads a targeted highlight and a tour with every field", () => {
+      expect(readDirectives({ highlights: [highlight(1)], tours: [tour(0)] })).toEqual([
+        { kind: "tour", tour: { tourId: "tour0", basis, order: 0, steps: [step()] } },
+        { kind: "highlight", highlight: {
+          label: "Look 1", op: "focus", interactiveId: "wild", targetId: "t1", directiveId: "d1", basis, order: 1,
+        } },
+      ]);
+    });
+
+    it("merges highlights and tours by order, not by array position", () => {
+      const read = readDirectives({ highlights: [highlight(2), highlight(1)], tours: [tour(0)] });
+      expect(read.map(orderOf)).toEqual([0, 1, 2]);
+      expect(read.map(d => d.kind)).toEqual(["tour", "highlight", "highlight"]);
+    });
+
+    it("keeps every directive when a dropped directive's order is skipped", () => {
+      const read = readDirectives({ highlights: [highlight(2)], tours: [tour(0)] });
+      expect(read.map(orderOf)).toEqual([0, 2]);
+      expect(read.map(d => d.kind)).toEqual(["tour", "highlight"]);
+    });
+
+    it("reads nothing from a reply with no directives", () => {
+      expect(readDirectives({ highlights: [{ label: "Look" }] })).toEqual([]);
+      expect(readDirectives({})).toEqual([]);
+      expect(readDirectives(undefined)).toEqual([]);
+    });
+
+    it("drops an op it does not know, keeping the highlight", () => {
+      const read = readDirectives({ highlights: [highlight(0, { op: "zoom" })] });
+      expect(read).toHaveLength(1);
+      expect(read[0].kind === "highlight" && Object.keys(read[0].highlight)).not.toContain("op");
+      expect(read[0]).toMatchObject({ highlight: { directiveId: "d0" } });
+    });
+
+    it.each([
+      ["a missing order", { order: undefined }],
+      ["a fractional order", { order: 1.5 }],
+      ["a negative order", { order: -1 }],
+      ["a string order", { order: "1" }],
+      ["no interactive", { interactiveId: undefined }],
+      ["an empty target", { targetId: "" }],
+      ["no directive id", { directiveId: undefined }],
+      ["no basis", { basis: undefined }],
+      ["a basis without its cursor", { basis: { stateEpoch: "e1" } }],
+      ["a numeric cursor", { basis: { stateEpoch: "e1", stateCursor: 3 } }],
+      ["a blank label", { label: "  " }],
+      ["a label over 256 characters", { label: "x".repeat(257) }],
+    ])("skips a highlight with %s", (_, extra) => {
+      const read = readDirectives({ highlights: [highlight(0, extra), highlight(1)] });
+      expect(read.map(orderOf)).toEqual([1]);
+    });
+
+    it.each([
+      ["a missing order", { order: undefined }],
+      ["no tour id", { tourId: undefined }],
+      ["no basis", { basis: undefined }],
+      ["no steps", { steps: [] }],
+      ["steps that are not an array", { steps: step() }],
+      ["a step with targetAction", { steps: [step(), step({ advance: "targetAction" })] }],
+      ["a step with no receipt step id", { steps: [step({ receiptStepId: undefined })] }],
+      ["a step with no interactive", { steps: [step({ interactiveId: undefined })] }],
+      ["a step with text over 512 characters", { steps: [step({ text: "x".repeat(513) })] }],
+    ])("skips a tour with %s", (_, extra) => {
+      const read = readDirectives({ tours: [tour(0, extra), tour(1)] });
+      expect(read.map(orderOf)).toEqual([1]);
+    });
+
+    it("accepts a label of 256 characters and step text of 512", () => {
+      const read = readDirectives({
+        highlights: [highlight(0, { label: "x".repeat(256) })], tours: [tour(1, { steps: [step({ text: "y".repeat(512) })] })],
+      });
+      expect(read.map(orderOf)).toEqual([0, 1]);
+    });
   });
 });

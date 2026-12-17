@@ -1540,6 +1540,128 @@ describe("FirestoreTransport", () => {
       transport.dispose();
       jest.useRealTimers();
     });
+
+    describe("presented replies", () => {
+      const kDirective = {
+        label: "Press Start", interactiveId: "wild", targetId: "start", directiveId: "d1",
+        basis: { stateEpoch: "e1", stateCursor: "2" }, order: 0,
+      };
+      const kVisit = { pageVisitId: "visit-1", activityId: 10, pageId: 3000 };
+      let presented: any[];
+      const watch = (transport: FirestoreTransport) => {
+        presented = [];
+        return transport.onReplyPresented(r => presented.push({ ...r, rendered: statuses().includes("rendered") }));
+      };
+
+      it("presents a reply without needsReservation once, when it arrives after the history", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        const arrived = reply({ needsReservation: undefined, highlights: [kDirective] });
+        emitMessages([user, arrived]);
+        emitMessages([user, arrived]);
+        expect(presented).toEqual([{
+          replyId: "a1", visit: kVisit, needsReservation: false, rendered: false,
+          directives: [{ kind: "highlight", highlight: kDirective }],
+        }]);
+        transport.dispose();
+      });
+
+      it("never presents a reply whose source carries no page visit", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        const noVisit = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000 } };
+        emitMessages([noVisit]);
+        emitMessages([noVisit, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("never presents a reply found in the history on load", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        emitMessages([user, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("presents a reserved reply once, after its rendered receipt is written", () => {
+        open();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        expect(presented).toHaveLength(0);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+        expect(presented).toEqual([{
+          replyId: "a1", visit: kVisit, needsReservation: true, rendered: true, directives: [],
+        }]);
+        transport.dispose();
+      });
+
+      it("never presents a reply in the history when the panel opens or closes before it loads", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        transport.presentationChanged();
+        emitMessages([user, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("never presents a rendered reply found on load", () => {
+        open();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it.each([
+        ["refused", [receipt("r1", "reserved", { mayPresent: false })], true],
+        ["granted to another tab's reservation", [receipt("r1", "reserved", { mayPresent: true })], false],
+      ])("never presents a reply that is %s", (_, docs, panelOpen) => {
+        if (panelOpen) open();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        emitMessages([user, reply()]);
+        emitMessages([user, reply(), ...docs]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("never presents a historyOnly reply", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        emitMessages([user, reply({ needsReservation: undefined, historyOnly: true })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("stops calling a listener once it unsubscribes", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        const unsubscribe = watch(transport);
+        unsubscribe();
+        emitMessages([user]);
+        emitMessages([user, reply({ needsReservation: undefined })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+    });
   });
 
   describe("receipts for any component and step", () => {
@@ -2070,6 +2192,39 @@ describe("FirestoreTransport", () => {
           phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
           expect(statuses()).toEqual(["reserved", "rendered"]);
           expect(messageSetIds).toContain("a1-final");
+        });
+
+        it("presents the reply once the interactive reports it shown, after its rendered", async () => {
+          const presented: any[] = [];
+          await begin();
+          transport.onReplyPresented(r => presented.push({ ...r, rendered: statuses().includes("rendered") }));
+          const directive = {
+            label: "Press Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+            basis: { stateEpoch: "e1", stateCursor: "1" }, order: 0,
+          };
+          await deliver(reply({ needsReservation: true, highlights: [directive] }), grant(true));
+          expect(replies()).toHaveLength(1);
+          expect(presented).toHaveLength(0);
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          expect(presented).toEqual([{
+            replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: true,
+            rendered: true, directives: [{ kind: "highlight", highlight: directive }],
+          }]);
+        });
+
+        it.each([
+          ["did not show", () => phone.fakeMessage("aiReplyStatus", { turnId, shown: false }), "unavailable"],
+          ["never reported", () => jest.advanceTimersByTime(kReplyTimeoutMs), "unknown"],
+        ])("does not present a reply the interactive %s", async (_, act, final) => {
+          const presented: any[] = [];
+          await begin();
+          transport.onReplyPresented(r => presented.push(r));
+          await deliver(needs(), grant(true));
+          expect(replies()).toHaveLength(1);
+          act();
+          expect(statuses()).toEqual([final]);
+          expect(presented).toHaveLength(0);
         });
 
         it("writes unavailable when the interactive reports the reply was not shown", async () => {

@@ -12,6 +12,8 @@
 // Receipts: `receipt` docs report what happened to each reply that needs a reservation, and to its
 //          directives and tour steps (ReceiptChannel). A reply to an interactive turn goes back to the
 //          interactive through the AI manager.
+// Directives: each reply shown as a new arrival goes to the onReplyPresented listeners, which show its
+//          highlights in the interactives.
 //
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
@@ -25,6 +27,7 @@ import {
 import { buildTurnInteractive } from "../interactive-host/turn-interactive";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
+import { IPresentedReply } from "./directive-presenter";
 import { ChatOwnerFields } from "./chat-eligibility";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { isVisitLive, whenVisitEnds } from "./visit-locks";
@@ -33,7 +36,7 @@ import {
 } from "./receipts";
 import {
   ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kRecoveryUnavailable,
-  kSendWhileRecoveryOffered, noticeText, readChatDelivery, readErrorCode, readHighlights, recoveryAction
+  kSendWhileRecoveryOffered, noticeText, readChatDelivery, readDirectives, readErrorCode, readHighlights, recoveryAction
 } from "./chat-contract";
 
 export interface ChatLiveContext {
@@ -83,7 +86,7 @@ interface InteractiveTurn {
   routedReplyId?: string;
   timer?: ReturnType<typeof setTimeout>;
   // A text reply sent to the interactive, waiting for its aiReplyStatus.
-  awaitingStatus?: { target: IReceiptTarget; timer: ReturnType<typeof setTimeout> };
+  awaitingStatus?: { target: IReceiptTarget; timer: ReturnType<typeof setTimeout>; reply: IPresentedReply };
 }
 
 const numberField = (value: unknown) => (typeof value === "number" ? value : undefined);
@@ -157,6 +160,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
   private interactiveTurns = new Map<string, InteractiveTurn>();
   private unsubHost?: () => void;
   private watchAbort = new AbortController();
+  private presentedListeners = new Set<(reply: IPresentedReply) => void>();
+  // Replies seen in a snapshot, and whether the first messages snapshot (the history) has been read, so only a
+  // reply that arrives in a later snapshot is a new arrival.
+  private seenReplies = new Set<string>();
+  private historyRead = false;
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
 
@@ -274,6 +282,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
         });
         this.docs = docs;
         this.update();
+        this.historyRead = true;
       },
       err => this.onMessagesError(err)
     );
@@ -290,6 +299,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     // A receipt to write, and whether it is about a visit another tab may still hold.
     const toWrite: Array<[IReceiptTarget, ReceiptStatus, boolean]> = [];
     const toRoute: Array<[MessageDoc, string, InteractiveTurn]> = [];
+    const toPresent: IPresentedReply[] = [];
     // Message targets this snapshot's replies decide; the scan below reports the rest.
     const decided = new Set<string>();
     let lastUserIdx = -1;
@@ -341,9 +351,20 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
           }
           return;
         }
+        const arrived = this.historyRead && !this.seenReplies.has(doc.id);
+        this.seenReplies.add(doc.id);
         if (!turn) return;
         if (sourceIdx < lastUserIdx && idx > lastUserIdx) turn.answersEarlier = true;
-        const shown = this.presentation(doc, receipts.get(key), byId, live, toWrite);
+        const found = receipts.get(key);
+        const shown = this.presentation(doc, found, byId, live, toWrite);
+        // A reserved reply is presented when its `rendered` is written, any other when it first arrives.
+        const presented = d.needsReservation === true ? !found?.final : arrived;
+        const visit = this.messageTarget(doc, byId)?.visit;
+        if (shown === "shown" && presented && visit) {
+          toPresent.push({
+            replyId: doc.id, visit, needsReservation: d.needsReservation === true, directives: readDirectives(d),
+          });
+        }
         if (shown === "held") {
           // Only a reply whose turn includes the student's own message keeps the typing indicator on.
           if (userIdxs.some(u => u > prevAnsweredIdx && u <= sourceIdx)) holding = true;
@@ -394,6 +415,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     });
     toRoute.forEach(([reply, turnId, turn]) => { void this.routeInteractiveReply(reply, turnId, turn); });
     this.checkAwaitingStatus();
+    toPresent.forEach(reply => this.presentedListeners.forEach(l => l(reply)));
+  }
+
+  // Called for each reply shown as a new arrival here, after its `rendered` receipt when it needs one, and for
+  // a reply to an interactive turn once the interactive reports it shown.
+  onReplyPresented(listener: (reply: IPresentedReply) => void): () => void {
+    this.presentedListeners.add(listener);
+    return () => { this.presentedListeners.delete(listener); };
   }
 
   private readReceipts(docs: MessageDoc[]) {
@@ -692,6 +721,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     if (!(await this.sendToInteractive(turnId, turn, content))) return this.report(target, "unavailable");
     turn.awaitingStatus = {
       target, timer: setTimeout(() => this.endAwaitingStatus(turn, "unknown"), kReplyTimeoutMs),
+      reply: { replyId: reply.id, visit: turn.visit, needsReservation: true, directives: readDirectives(d) },
     };
   }
 
@@ -701,6 +731,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     turn.awaitingStatus = undefined;
     clearTimeout(awaiting.timer);
     this.report(awaiting.target, status);
+    if (status === "rendered") this.presentedListeners.forEach(l => l(awaiting.reply));
   }
 
   private onReplyStatus = (interactiveId: string, status: IAiReplyStatusMessage) => {
@@ -809,6 +840,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     this.parentAttempts = 0;
     this.parentStopped = false;
     this.quietReplies.clear();
+    this.seenReplies.clear();
+    this.historyRead = false;
     this.unsubHost?.();
     const unsubStatus = addReplyStatusListener(this.onReplyStatus);
     const unsubChange = onHostChange(this.checkAwaitingStatus);
