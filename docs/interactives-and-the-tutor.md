@@ -51,7 +51,7 @@ ForeverLearning offers help unprompted only after an observed opportunity whose 
 
 - **Run state comes only from the interactive's `run`,** never from its logs. A `paused` run is neither active nor completed, and an `ended` run with `endReason: "reset"` is not a completion. An interactive that never reports a run gets no observation, so its logs never start an event turn.
 - **Logs are written late:** the log forwarder drops spam and replaces a queued log with a newer one of the same interactive and action within 3 s (`kLogCoalesceMs`). Wildfire pushes its ended run with the `SimulationEnded` log, so by the time the coalesced log is written the run state it reads is the ended one. A log still queued when its interactive unmounts or reloads, or its transport is torn down, is written at once with its observation.
-- **`dropped` counts only log docs whose write failed.** The 3-second merge is an allowed burst merge (`ap-attention` §4), not an omission, so it is not counted, and AP writes no `coalesced` count; ForeverLearning's engine never reads one (Doug, 2026-12-15).
+- **`dropped` counts only log docs whose write failed.** The 3-second merge is an allowed burst merge (`ap-attention` §4), not an omission, so it is not counted, and AP writes no `coalesced` count; ForeverLearning's engine never reads one.
 - **Known limit:** the merge can fold a burn-out and a quick Restart into one `restarted` end, or a start, Restart and start inside 3 s into one short run. The backend accepts this. If research ever needs those cases, the fix is to exempt Wildfire's run actions from the merge.
 - Logs still queued in the 3 s window when the tab closes or reloads are lost, as they were before.
 
