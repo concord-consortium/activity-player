@@ -1,7 +1,7 @@
 import {
-  addHostedInteractive, addReplyStatusListener, addStepStatusListener, aiManager, basisOf, guidanceManager,
-  isHosted, noteInteractiveActivity, onHostChange, removeHostedInteractive, resetInteractiveHostForTests, runOf,
-  setHostedSupport, setTurnHandler, targetsOf, turnInteractive
+  addHostedInteractive, addReloadListener, addReplyStatusListener, addStepStatusListener, aiManager, basisOf,
+  guidanceManager, isHosted, noteHostedReload, noteInteractiveActivity, onHostChange, removeHostedInteractive,
+  resetInteractiveHostForTests, runOf, setHostedSupport, setTurnHandler, targetsOf, turnInteractive
 } from "./interactive-host";
 import { MockInteractivePhone as MockPhone } from "../../test-utils/mock-interactive-phone";
 
@@ -233,6 +233,22 @@ describe("interactive host", () => {
       unsubscribe();
       phone.fakeMessage("guidanceStepStatus", { stepId, status: "completed" });
       expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports a reload on a second hello and when noted, not on a first hello, until unsubscribed", () => {
+      const listener = jest.fn();
+      const unsubscribe = addReloadListener(listener);
+      addHostedInteractive("a", new MockPhone());
+      addHostedInteractive("b", new MockPhone());
+      expect(listener).not.toHaveBeenCalled();
+      addHostedInteractive("a", new MockPhone());
+      expect(listener.mock.calls).toEqual([["a"]]);
+      removeHostedInteractive("b");
+      noteHostedReload("b");
+      expect(listener.mock.calls).toEqual([["a"], ["b"]]);
+      unsubscribe();
+      addHostedInteractive("a", new MockPhone());
+      expect(listener).toHaveBeenCalledTimes(2);
     });
   });
 });

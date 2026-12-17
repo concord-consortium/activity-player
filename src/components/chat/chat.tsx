@@ -32,6 +32,8 @@ interface IProps {
   onViewChange?: (view: ChatView) => void;
   current?: ChatLocation;
   dividerLabel?: ChatDividerLabel;
+  // Whether the composer has focus and holds unsent text; false once the chat unmounts.
+  onDraftChange?: (typing: boolean) => void;
 }
 
 export interface ChatLocation {
@@ -272,12 +274,16 @@ const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recoveri
 };
 
 export const Chat: React.FC<IProps> = (props) => {
-  const { chat, onClose, closeLabel, transcriptTitle, intro, view, views, onViewChange, current, dividerLabel } = props;
+  const {
+    chat, onClose, closeLabel, transcriptTitle, intro, view, views, onViewChange, current, dividerLabel, onDraftChange
+  } = props;
   const { turns: allTurns, error, errorCode, pending, sendMessage, header, state, recover } = chat;
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const typing = inputFocused && input.trim() !== "";
   const turns = useMemo(() => visibleChatTurns(allTurns, view, current), [allTurns, view, current]);
   const dividers = useMemo(() => chatTurnDividers(turns, view, dividerLabel), [turns, view, dividerLabel]);
   const recoveryOffered = state.recoveryOffered && !!state.delivery;
@@ -295,6 +301,11 @@ export const Chat: React.FC<IProps> = (props) => {
   const inputRef = useRef<HTMLInputElement>(null);
   // Unique id so a <label htmlFor> stays valid even if two chat instances ever coexist.
   const inputId = useMemo(() => `chat-input-${uuidv4()}`, []);
+
+  useEffect(() => {
+    onDraftChange?.(typing);
+    return () => onDraftChange?.(false);
+  }, [typing, onDraftChange]);
 
   // Copy-to-clipboard: only offer it when there's real conversation to copy (skip debug/empty turns).
   const hasCopyableTurns = useMemo(
@@ -499,6 +510,8 @@ export const Chat: React.FC<IProps> = (props) => {
           className="chat-input"
           value={input}
           onChange={e => setInput(e.target.value)}
+          onFocus={() => setInputFocused(true)}
+          onBlur={() => setInputFocused(false)}
           maxLength={kMaxMessageLength}
           placeholder="Message the tutor…"
           disabled={sending}

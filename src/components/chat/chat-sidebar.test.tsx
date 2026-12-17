@@ -28,6 +28,8 @@ jest.mock("./assistant-lookup", () => ({
 // real one does, with no Firestore.
 const constructed: FirestoreTransportOptions[] = [];
 const forwardingCalls: boolean[] = [];
+// The page visit of each forwarding gap the panel noted.
+const forwardingGaps: string[] = [];
 let presentationChanges = 0;
 // The listener the panel's directive presenter subscribed with, standing in for a reply shown as a new arrival.
 let presentReply: ((reply: IPresentedReply) => void) | undefined;
@@ -44,6 +46,7 @@ jest.mock("./transport-firestore", () => {
         sendUserMessage: async () => undefined,
         forwardLog: () => undefined,
         presentationChanged: () => { presentationChanges++; },
+        noteForwardingGap: () => { forwardingGaps.push(opts.getLive().pageVisitId); },
         startInteractiveTurn: async () => ({ turnId: `turn-${constructed.length}` }),
         reserve: async () => true,
         report: () => undefined,
@@ -212,6 +215,7 @@ describe("ChatSidebar on the live path", () => {
   beforeEach(() => {
     constructed.length = 0;
     forwardingCalls.length = 0;
+    forwardingGaps.length = 0;
     presentationChanges = 0;
     mockMatch.mockReset();
     (FirestoreTransport as unknown as jest.Mock).mockClear();
@@ -612,6 +616,55 @@ describe("ChatSidebar on the live path", () => {
       expect(getChatLogSink()).not.toBeNull();
       expect(forwardingCalls).toEqual([true]);
     });
+
+    it("notes a gap for each visit that starts without forwarding and each time forwarding stops", async () => {
+      mockMatch.mockResolvedValue(match({ view: "activity", forwardLogsWhileClosed: false }));
+      const { rerender } = render(liveSidebar({ p: page1 }));
+      await settle();
+      const visit = () => constructed[0].getLive().pageVisitId;
+      const first = visit();
+      expect(forwardingGaps).toEqual([first]);
+      openChat();
+      rerender(liveSidebar({ p: page2 }));
+      const second = visit();
+      expect(second).not.toBe(first);
+      expect(forwardingGaps).toEqual([first]);
+      act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+      expect(forwardingGaps).toEqual([first, second]);
+      rerender(liveSidebar({ p: page3 }));
+      expect(forwardingGaps).toEqual([first, second, visit()]);
+      expect(new Set(forwardingGaps).size).toBe(3);
+    });
+
+    it("notes no gap for an assistant that forwards while closed", async () => {
+      mockMatch.mockResolvedValue(match({ view: "activity", forwardLogsWhileClosed: true }));
+      const { rerender } = render(liveSidebar({ p: page1 }));
+      await settle();
+      openChat();
+      act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+      rerender(liveSidebar({ p: page2 }));
+      expect(constructed).toHaveLength(1);
+      expect(forwardingGaps).toEqual([]);
+    });
+  });
+
+  it("tells the transport the student is typing only while the open composer holds unsent text", async () => {
+    mockMatch.mockResolvedValue(match());
+    render(liveSidebar());
+    await settle();
+    const typing = () => constructed[0].getLive().typing;
+    expect(typing()).toBe(false);
+    openChat();
+    const input = screen.getByTestId("chat-input") as HTMLInputElement;
+    act(() => { input.focus(); });
+    fireEvent.change(input, { target: { value: "why" } });
+    expect(typing()).toBe(true);
+    act(() => { input.blur(); });
+    expect(typing()).toBe(false);
+    act(() => { input.focus(); });
+    expect(typing()).toBe(true);
+    act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
+    expect(typing()).toBe(false);
   });
 });
 

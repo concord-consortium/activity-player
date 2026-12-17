@@ -37,7 +37,9 @@ import { useInert } from "../../../utilities/use-inert";
 import { applyOverrides } from "../../../utilities/url-overrides/state";
 import { GateEvent } from "../../../utilities/disabled-questions";
 import { QuestionGateReporter } from "./question-gate-reporter";
-import { addHostedInteractive, removeHostedInteractive, setHostedSupport } from "../../interactive-host/interactive-host";
+import {
+  addHostedInteractive, noteHostedReload, removeHostedInteractive, setHostedSupport
+} from "../../interactive-host/interactive-host";
 
 import "./iframe-runtime.scss";
 
@@ -609,6 +611,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
       setInteractiveStateRef.current(null);
       setInteractiveState(null);
       currentInteractiveState.current = undefined;
+      noteHostedReload(id);
       // incrementing reloadCount modifies the iframe's key, causing the iframe to reload.
       setReloadCount(reloadCount + 1);
     }

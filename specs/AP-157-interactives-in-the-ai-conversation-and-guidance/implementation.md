@@ -359,7 +359,7 @@ Tests: a three-step tour reserves step 0, shows it only after the grant, reports
 
 **Files affected**:
 - `src/components/interactive-host/observation.ts` (new), `observation.test.ts` (new)
-- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`: `forwardLog` adds the observation, the completeness and the map; `learnerRequestActive()` from the turns it tracks; a `VisitCompleteness` record per page visit.
+- `src/components/chat/transport-firestore.ts`, `transport-firestore.test.ts`: `forwardLog` adds the observation, the completeness and the map; `learnerRequestActive()` from the turns it tracks; a `VisitCompleteness` record per page visit. A typed turn is written with `doc().set()` at an id made first, like an interactive turn, so it counts as active from the start of its write. A turn settles on a reply whose source is that turn or a later doc (AP-156's `awaitingReply` rule, since one reply may answer several queued docs), on a parent error seen after the parent was off `error` since the turn was written, on the parent's current `delivery` naming it while the recovery row offers it, or after 75 s.
 - `src/components/interactive-host/interactive-host.ts`: `addReloadListener` and `noteHostedReload(id)`; `addHostedInteractive` calls the listeners when the `ref_id` is already hosted (a second `hello`, the interactive reloaded in place), and so does `noteHostedReload`.
 - `src/components/activity-page/managed-interactive/iframe-runtime.tsx`: `handleResetButtonClick` calls `noteHostedReload(id)`, since its reload removes the interactive in the effect's cleanup before the new `hello`, which then looks like a first one.
 - `src/components/chat/chat-sidebar.tsx`: tells the transport when forwarding is off during a page visit (`transport.noteForwardingGap?.()` when `forwarding` turns false, and at a visit's start while it is false).
@@ -377,12 +377,12 @@ export interface IObservation {
   runId?: string;
 }
 
-const kMaxId = 128;
+export const kMaxRunId = 128;
 
 export function observe(interactiveId: string, host: { typing: boolean; learnerRequestActive: boolean }): IObservation | undefined {
   const run = runOf(interactiveId);
   if (!run) return undefined;                              // no run reported since its last hello
-  if (run.state !== "idle" && run.runId.length > kMaxId) {  // the rules would deny the whole log (C12)
+  if (run.state !== "idle" && run.runId.length > kMaxRunId) {  // the rules would deny the whole log (C12)
     console.warn(`run id from ${interactiveId} is too long to send`);
     return undefined;
   }
@@ -402,7 +402,7 @@ export function observe(interactiveId: string, host: { typing: boolean; learnerR
 
 `FirestoreTransport.forwardLog`: `const obs = observe(payload.interactive_id, { typing: !!live.typing, learnerRequestActive: this.learnerRequestActive() });` and, when `obs` and `this.path.kind === "learner"` (R23), spreads `{...obs, completeness: this.completeness.of(payload.pageVisitId), ...(obs.observation.completedRun ? { interactive: interactiveMap(payload.interactive_id) } : {})}` into the log doc.
 
-`VisitCompleteness` (inside `transport-firestore.ts`) keeps `{unknownPeriods: boolean, dropped: number}` per page visit id, created fresh at a visit's first use: `noteForwardingGap()` and a reload listener (registered in the constructor, removed in `unsubscribe`) set `unknownPeriods` for the current visit; a failed log write increments `dropped` for the log's visit; `of(visitId)` returns `{collectionActive: true, unknownPeriods, dropped}`. Logs the forwarder filters on purpose never reach the transport, so they count as neither. `learnerRequestActive()` is true while any `user` doc this transport wrote (typed or interactive) is unsettled: no reply with its `sourceMessageId`, no error, no offered `delivery` naming it (matched by `messageId`, the latest of its notices used, since REPORT-214 writes one per `delivery.id`), and its reply timer not expired; AP-156's reply bookkeeping tracks only the last unanswered doc, so this keeps the set beside it.
+`VisitCompleteness` (inside `transport-firestore.ts`) keeps `{unknownPeriods: boolean, dropped: number}` per page visit id, created fresh at a visit's first use: `noteForwardingGap()` and a reload listener (registered in `subscribe`, removed in `dispose`) set `unknownPeriods` for the current visit; a failed log write increments `dropped` for the log's visit; `of(visitId)` returns `{collectionActive: true, unknownPeriods, dropped}`. Logs the forwarder filters on purpose never reach the transport, so they count as neither. `learnerRequestActive()` is true while any `user` doc this transport wrote (typed or interactive) is unsettled: no reply with its `sourceMessageId`, no error, no offered `delivery` naming it (matched by `messageId`, the latest of its notices used, since REPORT-214 writes one per `delivery.id`), and its reply timer not expired; AP-156's reply bookkeeping tracks only the last unanswered doc, so this keeps the set beside it.
 
 Tests: each flag from each `run` state (`running`, `paused`, `ended` with `completed` and with `reset`, `idle` without `runId`); no observation for an interactive with no run, and none after its reload until it reports again; `guidanceActive` follows a running tour; `typing` follows `onDraftChange` (focus with text true, blur false, empty false, panel closed false); `learnerRequestActive` from send until the reply, the error, an offered delivery or the timeout (with two notices for one turn, an earlier not offered and the latest offered, the latest settles it), and still true during an in-flight `unknown` delivery while `generating`; a log queued while running and flushed after an `ended`/`completed` push carries the ended state (fake timers across `kLogCoalesceMs`). On an anonymous path a log from an interactive with a running run carries no `observation`, `runId`, `completeness` or `interactive`, and is still written. Completeness: a fresh visit writes `{collectionActive: true, unknownPeriods: false, dropped: 0}`; `noteForwardingGap` and a second `hello` for a hosted id each turn `unknownPeriods` true for that visit only, and the next visit starts clean; a rejected log write makes the next doc's `dropped` 1; a first `hello` sets nothing; the Reset button's reload sets it; a `runId` of 129 characters gives no observation and the log is still written. The map: present with `completedRun` and absent otherwise, built without a `getAiContext` post (the mock phone's log shows none).
 

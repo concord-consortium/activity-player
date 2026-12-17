@@ -19,6 +19,34 @@ const makeChat = (overrides: Partial<UseChatResult> = {}): UseChatResult => ({
 });
 
 describe("Chat component", () => {
+  it("reports a draft only while the composer has focus and holds unsent text, and none once unmounted", async () => {
+    const onDraftChange = jest.fn();
+    const { unmount } = render(<Chat chat={makeChat()} onDraftChange={onDraftChange} />);
+    const input = screen.getByTestId("chat-input") as HTMLInputElement;
+    const typing = () => onDraftChange.mock.calls[onDraftChange.mock.calls.length - 1][0];
+    act(() => { input.focus(); });
+    expect(onDraftChange).toHaveBeenCalled();
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "   " } });
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "why" } });
+    expect(typing()).toBe(true);
+    act(() => { input.blur(); });
+    expect(typing()).toBe(false);
+    act(() => { input.focus(); });
+    expect(typing()).toBe(true);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "why" } });
+    await act(async () => { fireEvent.submit(screen.getByTestId("chat-composer")); });
+    expect(input.value).toBe("");
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "and then?" } });
+    expect(typing()).toBe(true);
+    unmount();
+    expect(typing()).toBe(false);
+  });
+
   it("renders the page-scope header and empty state", () => {
     render(<Chat chat={makeChat()} />);
     expect(screen.getByTestId("chat-header")).toHaveTextContent("Chat about: Page 2 — Photosynthesis");

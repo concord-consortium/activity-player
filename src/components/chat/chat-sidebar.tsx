@@ -16,7 +16,7 @@
 // its initial view and log forwarding; ChatPanel builds one transport per conversation: a learner's
 // offering conversation spans the activity's pages, while anonymous runs, the dry run and the fake
 // are per page.
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Page } from "../../types";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatDebugMode, resolveChatDebugMode } from "../../utilities/chat-flag";
@@ -104,9 +104,10 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
 
   const visit = useRef<{ pageId: number; id: string }>();
   if (visit.current?.pageId !== page.id) visit.current = { pageId: page.id, id: newPageVisitId() };
-  // The latest page, visit, hints and open state, read by the transport when it writes.
-  const live = useRef({ page, hints, pageVisitId: visit.current.id, open });
-  live.current = { page, hints, pageVisitId: visit.current.id, open };
+  // The latest page, visit, hints, open state and draft, read by the transport when it writes.
+  const live = useRef({ page, hints, pageVisitId: visit.current.id, open, typing: false });
+  live.current = { ...live.current, page, hints, pageVisitId: visit.current.id, open };
+  const onDraftChange = useCallback((typing: boolean) => { live.current.typing = typing; }, []);
 
   // Chat requires an activity URL and a numeric activity id; an activity without one, such as most
   // bundled samples, takes the dry run.
@@ -119,7 +120,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const transport: ChatTransport = useMemo(() => {
     const getLive = () => ({
       pageId: live.current.page.id, pageVisitId: live.current.pageVisitId, hints: live.current.hints,
-      panelOpen: live.current.open,
+      panelOpen: live.current.open, typing: live.current.typing,
     });
     if (debugMode === "fake") return new FakeAssistantTransport();
     const path: ChatPath | undefined = !isLive || typeof activityId !== "number" ? undefined
@@ -186,6 +187,10 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     transport.setLogForwarding(true);
     return () => transport.setLogForwarding(false);
   }, [transport, forwarding]);
+  // A visit that starts, or carries on, without forwarding has logs that never reached the conversation.
+  useEffect(() => {
+    if (!forwarding) transport.noteForwardingGap?.();
+  }, [transport, forwarding, pageVisitId]);
 
   const multiActivity = outline.length > 1;
   const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
@@ -280,7 +285,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
       data-cy="chat-sidebar"
     >
       <Chat chat={chat} onClose={() => setOpen(false)} closeLabel="Close chat" transcriptTitle={transcriptTitle}
-        intro={match?.intro} {...viewProps} />
+        intro={match?.intro} onDraftChange={onDraftChange} {...viewProps} />
     </div>
   );
 };

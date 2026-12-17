@@ -12,6 +12,8 @@
 // Receipts: `receipt` docs report what happened to each reply that needs a reservation, and to its
 //          directives and tour steps (ReceiptChannel). A reply to an interactive turn goes back to the
 //          interactive through the AI manager.
+// Logs:    a log from an interactive that has reported a run carries the event observation and the page
+//          visit's capture completeness, read when the doc is written, on learner paths.
 // Directives: each reply shown as a new arrival goes to the onReplyPresented listeners, which show its
 //          highlights in the interactives.
 //
@@ -22,9 +24,10 @@ import { AiReplyContent, AiTurnDecision, AiTurnRequest } from "@concord-consorti
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { getChatMessagesRef, getChatParentRef, chatServerTimestamp } from "../../firebase-db";
 import {
-  addReplyStatusListener, aiManager, basisOf, onHostChange, turnInteractive
+  addReloadListener, addReplyStatusListener, aiManager, basisOf, onHostChange, turnInteractive
 } from "../interactive-host/interactive-host";
-import { buildTurnInteractive } from "../interactive-host/turn-interactive";
+import { buildTurnInteractive, interactiveMap } from "../interactive-host/turn-interactive";
+import { observe } from "../interactive-host/observation";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { IPresentedReply } from "./directive-presenter";
@@ -44,6 +47,8 @@ export interface ChatLiveContext {
   pageVisitId: string;
   hints: OrientationHints;
   panelOpen?: boolean;
+  // The composer has focus and holds unsent text.
+  typing?: boolean;
 }
 
 export interface FirestoreTransportOptions {
@@ -87,6 +92,29 @@ interface InteractiveTurn {
   timer?: ReturnType<typeof setTimeout>;
   // A text reply sent to the interactive, waiting for its aiReplyStatus.
   awaitingStatus?: { target: IReceiptTarget; timer: ReturnType<typeof setTimeout>; reply: IPresentedReply };
+}
+
+// A student turn this transport wrote that is not yet settled.
+interface LearnerRequest {
+  deadline: number;
+  // The parent has been seen off "error" since the turn was written, so a parent error settles it.
+  parentCleared: boolean;
+}
+
+// Per page visit: whether forwarding had a break, and how many of its log docs failed to write.
+class VisitCompleteness {
+  private visits = new Map<string, { unknownPeriods: boolean; dropped: number }>();
+  private entry(visitId: string) {
+    let found = this.visits.get(visitId);
+    if (!found) this.visits.set(visitId, found = { unknownPeriods: false, dropped: 0 });
+    return found;
+  }
+  noteGap(visitId: string) { this.entry(visitId).unknownPeriods = true; }
+  noteDropped(visitId: string) { this.entry(visitId).dropped += 1; }
+  of(visitId: string) {
+    const { unknownPeriods, dropped } = this.entry(visitId);
+    return { collectionActive: true, unknownPeriods, dropped };
+  }
 }
 
 const numberField = (value: unknown) => (typeof value === "number" ? value : undefined);
@@ -165,6 +193,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
   // reply that arrives in a later snapshot is a new arrival.
   private seenReplies = new Set<string>();
   private historyRead = false;
+  private learnerRequests = new Map<string, LearnerRequest>();
+  private completeness = new VisitCompleteness();
 
   constructor(private readonly opts: FirestoreTransportOptions) {}
 
@@ -192,6 +222,34 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     };
     this.onState?.(state);
     this.failUnansweredTurn();
+    this.settleLearnerRequests();
+  }
+
+  // A parent error settles every turn written before it; an offered delivery settles the turn it names.
+  private settleLearnerRequests() {
+    const offeredId = this.recoveryOffered ? this.delivery?.messageId : undefined;
+    this.learnerRequests.forEach((request, id) => {
+      if (id === offeredId || (this.parentStatus === "error" && request.parentCleared)) {
+        this.learnerRequests.delete(id);
+      } else if (this.parentStatus !== "error") {
+        request.parentCleared = true;
+      }
+    });
+  }
+
+  // Some student turn this transport wrote is still waiting on its reply.
+  learnerRequestActive(): boolean {
+    const now = Date.now();
+    this.learnerRequests.forEach((request, id) => {
+      if (request.deadline <= now) this.learnerRequests.delete(id);
+    });
+    return this.learnerRequests.size > 0;
+  }
+
+  private addLearnerRequest(id: string) {
+    this.learnerRequests.set(id, {
+      deadline: Date.now() + kReplyTimeoutMs, parentCleared: this.parentStatus !== "error",
+    });
   }
 
   private messagesRef() {
@@ -391,6 +449,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     // Awaiting a reply when the last student doc comes after the last source a reply answered, so a
     // reply to an earlier log turn that lands after the student types does not end the student's wait.
     this.awaitingReply = lastUserIdx > lastAnsweredIdx;
+    userIdxs.forEach(idx => { if (idx <= lastAnsweredIdx) this.learnerRequests.delete(docs[idx].id); });
     this.holdingReply = holding;
     this.lastUserId = lastUserId;
     this.updateReplyTimeout(this.awaitingReply ? lastUserId : undefined);
@@ -849,7 +908,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     this.unsubHost?.();
     const unsubStatus = addReplyStatusListener(this.onReplyStatus);
     const unsubChange = onHostChange(this.checkAwaitingStatus);
-    this.unsubHost = () => { unsubStatus(); unsubChange(); };
+    const unsubReload = addReloadListener(this.noteForwardingGap);
+    this.unsubHost = () => { unsubStatus(); unsubChange(); unsubReload(); };
     onTurns([]);
     this.emitStatus();
     this.attachMessages();
@@ -866,6 +926,11 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
       unregisterChatLogSink(this);
     }
   }
+
+  // Logs of the current page visit were not forwarded for a while, or an interactive on it reloaded.
+  noteForwardingGap = (): void => {
+    this.completeness.noteGap(this.opts.getLive().pageVisitId);
+  };
 
   currentPageId(): number {
     return this.opts.getLive().pageId;
@@ -904,7 +969,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     const interactiveId = this.opts.path.kind === "learner" ? turnInteractive() : undefined;
     const interactive = interactiveId ? await buildTurnInteractive(interactiveId) : undefined;
     if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
-    await this.messagesRef().add({ ...base, text, ...(interactive ? { interactive } : {}) });
+    const ref = this.messagesRef().doc();
+    this.addLearnerRequest(ref.id);
+    try {
+      await ref.set({ ...base, text, ...(interactive ? { interactive } : {}) });
+    } catch (e) {
+      this.learnerRequests.delete(ref.id);
+      throw e;
+    }
     this.reviveParent();
   }
 
@@ -927,12 +999,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
       ready: new Promise<void>(resolve => { ready = resolve; }),
     };
     if (turn) this.interactiveTurns.set(ref.id, turn);
+    this.addLearnerRequest(ref.id);
     try {
       await ref.set({
         ...base, text: request.text?.trim() ?? "", replyTo: request.replyTo, targetId: request.targetId, interactive,
       });
     } catch (e) {
       this.interactiveTurns.delete(ref.id);
+      this.learnerRequests.delete(ref.id);
       return { error: "failed", message: (e as Error)?.message };
     }
     if (turn) {
@@ -975,28 +1049,43 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ReceiptCh
     this.emitStatus();
   }
 
+  // The event observation, the visit's completeness and, after a completed run, the interactive's map, all
+  // read now. The anonymous path's rules deny them.
+  private observationFields(payload: ChatLogPayload, pageVisitId: string, live: ChatLiveContext) {
+    if (this.opts.path.kind !== "learner") return {};
+    const obs = observe(payload.interactive_id, {
+      typing: !!live.typing, learnerRequestActive: this.learnerRequestActive(),
+    });
+    if (!obs) return {};
+    const interactive = obs.observation.completedRun ? interactiveMap(payload.interactive_id) : undefined;
+    return { ...obs, completeness: this.completeness.of(pageVisitId), ...(interactive ? { interactive } : {}) };
+  }
+
   // Forward an interactive log as a `kind:"log"` doc. The payload is already MC-enriched,
   // spam-filtered and debounced by the forwarder, and stamped with the page it came from.
   forwardLog(payload: ChatLogPayload): void {
+    const live = this.opts.getLive();
+    const pageVisitId = payload.pageVisitId ?? live.pageVisitId;
     void (async () => {
       try {
-        const live = this.opts.getLive();
         await this.messagesRef().add({
           kind: "log",
           createdAt: chatServerTimestamp(),
           activityUrl: this.opts.activityUrl,
           activityId: this.opts.activityId,
           pageId: payload.pageId ?? live.pageId,
-          pageVisitId: payload.pageVisitId ?? live.pageVisitId,
+          pageVisitId,
           interactive_id: payload.interactive_id,
           interactive_url: payload.interactive_url,
           action: payload.action,
           value: payload.value,
           data: payload.data,
           ...this.opts.ownerFields,
+          ...this.observationFields(payload, pageVisitId, live),
         });
         this.reviveParent();
       } catch (e) {
+        this.completeness.noteDropped(pageVisitId);
         // Log forwarding is best-effort; never surface it on the student-facing error line.
         console.warn("[chat] log forward failed:", (e as Error)?.message);
       }

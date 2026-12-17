@@ -21,11 +21,13 @@ export interface IHostedInteractive {
 type Listener = () => void;
 type ReplyStatusListener = (interactiveId: string, status: IAiReplyStatusMessage) => void;
 type StepStatusListener = (interactiveId: string, status: IGuidanceStepStatusMessage) => void;
+type ReloadListener = (interactiveId: string) => void;
 
 const interactives = new Map<string, IHostedInteractive>();
 const listeners = new Set<Listener>();
 const replyStatusListeners = new Set<ReplyStatusListener>();
 const stepStatusListeners = new Set<StepStatusListener>();
+const reloadListeners = new Set<ReloadListener>();
 let turnHandler: AiTurnHandler | undefined;
 let tourStepGate: GuidanceTourStepCheck | undefined;
 
@@ -55,6 +57,7 @@ export const tourRunner = new GuidanceTourRunner(guidanceManager, {
 
 // Called on every hello: an interactive that reloaded starts a new epoch.
 export function addHostedInteractive(id: string, phone: IInteractivePhone) {
+  if (interactives.has(id)) noteHostedReload(id);
   interactives.set(id, { id, epoch: uuidv4(), cursor: 0, lastActiveAt: 0 });
   guidanceManager.addInteractive(id, phone);
   aiManager.addInteractive(id, phone);
@@ -71,6 +74,10 @@ export function setHostedSupport(id: string, features: { guidance?: boolean; aiC
   aiManager.setSupported(id, !!features.aiConversation);
 }
 export const noteInteractiveActivity = touch;
+// For a reload that removes the interactive before its next hello, which then looks like a first one.
+export function noteHostedReload(id: string) {
+  reloadListeners.forEach(l => l(id));
+}
 
 export function basisOf(id: string): IStateBasis | undefined {
   const e = interactives.get(id);
@@ -110,12 +117,18 @@ export const addStepStatusListener = (l: StepStatusListener) => {
   return () => { stepStatusListeners.delete(l); };
 };
 
+export const addReloadListener = (l: ReloadListener) => {
+  reloadListeners.add(l);
+  return () => { reloadListeners.delete(l); };
+};
+
 export function resetInteractiveHostForTests() {
   tourRunner.cancel();
   Array.from(interactives.keys()).forEach(removeHostedInteractive);
   listeners.clear();
   replyStatusListeners.clear();
   stepStatusListeners.clear();
+  reloadListeners.clear();
   turnHandler = undefined;
   tourStepGate = undefined;
 }

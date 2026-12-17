@@ -834,6 +834,16 @@ describe("IframeRuntime component", () => {
       expect(remove).toHaveBeenCalledWith("123-Interactive");
       expect(interactiveHost.isHosted("123-Interactive")).toBe(false);
     });
+
+    it("reports the Reset button's reload, which the next hello cannot show", () => {
+      const reloads: string[] = [];
+      interactiveHost.addReloadListener(id => reloads.push(id));
+      const { getByTestId } = renderWith({ showDeleteDataButton: true });
+      act(() => { jest.runAllTimers(); });
+      expect(reloads).toEqual([]);
+      act(() => { fireEvent.click(getByTestId("reset-button")); });
+      expect(reloads).toEqual(["123-Interactive"]);
+    });
   });
 });
 
