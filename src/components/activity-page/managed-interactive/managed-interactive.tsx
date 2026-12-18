@@ -207,7 +207,8 @@ export const ManagedInteractive: React.ForwardRefExoticComponent<IProps> = forwa
     const exportableAnswer = shouldWatchAnswer && getAnswerWithMetadata(state, props.embeddable as IManagedInteractive, answerMeta.current);
     if (exportableAnswer && !isOfferingLocked(portalData)) {
       const interactiveStateHistoryId = saveInteractiveStateHistory ? interactiveStateHistoryIdRef.current : undefined;
-      const forwardAnswer = prepareAnswerForward(exportableAnswer, authoredState, embeddableRefId);
+      const resetFrom = state === null ? answerMeta.current : undefined;
+      const forwardAnswer = prepareAnswerForward(exportableAnswer, authoredState, embeddableRefId, resetFrom);
       trackAnswerWrite(createOrUpdateAnswer(exportableAnswer, interactiveStateHistoryId, forwardAnswer));
       if (interactiveStateHistoryId) {
         interactiveStateHistoryIdRef.current = nanoid();

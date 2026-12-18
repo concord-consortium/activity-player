@@ -444,7 +444,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         if (!this.historyRead) this.historyReplies.add(doc.id);
         if (helpLine) {
           if (sourceIdx < lastUserIdx && idx > lastUserIdx) helpLine.answersEarlier = true;
-          turns.push(this.historyReplies.has(doc.id) ? helpLine : { ...helpLine, arrival: true });
+          turns.push(this.historyReplies.has(doc.id) ? helpLine
+            : d.historyOnly === true ? { ...helpLine, quiet: true } : { ...helpLine, arrival: true });
         }
         if (!turn) return;
         if (this.historyReplies.has(doc.id)) turn.fromHistory = true;

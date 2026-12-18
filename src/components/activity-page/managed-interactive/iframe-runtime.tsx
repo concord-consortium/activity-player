@@ -625,7 +625,6 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     if (accessibilityClick(event) && confirm("Are you sure you want to clear your work and start over on this item?")) {
       phoneRef.current?.disconnect();
       setInteractiveStateRef.current(null);
-      setInteractiveState(null);
       currentInteractiveState.current = undefined;
       noteHostedReload(id);
       // incrementing reloadCount modifies the iframe's key, causing the iframe to reload.

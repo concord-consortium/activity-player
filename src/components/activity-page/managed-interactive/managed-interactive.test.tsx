@@ -709,6 +709,18 @@ describe("ManagedInteractive component", () => {
         warn.mockRestore();
       });
 
+      it("writes a cleared answer doc when Clear & start over resets a saved answer", () => {
+        mockWatchAnswer.mockImplementationOnce((id, callback) =>
+          callback({ meta: { type: "open_response_answer", answer: "light" }, interactiveState: { answerText: "light" } }));
+        const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+        renderQuestion({ ...question, show_delete_data_button: true });
+        act(() => { screen.getByTestId("reset-button").click(); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        mockCreateOrUpdateAnswer.mock.calls[0][2]();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", cleared: true }]);
+        confirm.mockRestore();
+      });
+
       it("still saves the answer when preparing its answer doc throws", () => {
         const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
         const failing: ChatAnswerSink = { ...sink, currentPageVisitId: () => { throw new Error("no visit"); } };

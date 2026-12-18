@@ -114,6 +114,17 @@ describe("prepareAnswerForward", () => {
     expect(written).toEqual([{ refId: "q1", pageId: 2000, pageVisitId: "visit-1", answerText: "hi", cleared: false }]);
   });
 
+  it("forwards a reset of a saved question answer as cleared, with no text", () => {
+    registerChatAnswerSink(sink);
+    prepareAnswerForward(interactiveState, {}, "q1", openResponse("hi"))?.();
+    expect(written).toEqual([{ refId: "q1", pageId: 2000, pageVisitId: "visit-1", cleared: true }]);
+  });
+
+  it("forwards nothing for a reset of an interactive's state", () => {
+    registerChatAnswerSink(sink);
+    expect(prepareAnswerForward(interactiveState, {}, "q1", interactiveState)).toBeUndefined();
+  });
+
   it("forwards nothing once its sink is unregistered", () => {
     registerChatAnswerSink(sink);
     unregisterChatAnswerSink(sink);

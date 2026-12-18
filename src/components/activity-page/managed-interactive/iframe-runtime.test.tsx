@@ -474,7 +474,8 @@ describe("IframeRuntime component", () => {
       fireEvent.click(resetButton);
     });
     expect(global.confirm).toHaveBeenCalledTimes(1);
-    expect(mockSetInteractiveState).toHaveBeenCalledTimes(5);
+    expect(mockSetInteractiveState).toHaveBeenCalledTimes(4);
+    expect(mockSetInteractiveState).toHaveBeenLastCalledWith(null);
   });
 
   it("uses the anonymous run's stored portal data rather than working out new data", () => {

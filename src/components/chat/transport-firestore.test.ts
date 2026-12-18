@@ -2419,6 +2419,17 @@ describe("FirestoreTransport", () => {
         expect(read([help(), silent("i1")])[1]).not.toHaveProperty("arrival");
       });
 
+      it("keeps the line of a historyOnly reply quiet, never an arrival", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()]);
+        emitMessages([help(), silent("i1", { historyOnly: true })]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toEqual(
+          { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, quiet: true });
+      });
+
       it("marks the line as answering an earlier turn when the student typed after the Help", () => {
         const typed = { id: "u2", data: { kind: "user", text: "next" } };
         const turns = read([help(), typed, silent("i1")]);

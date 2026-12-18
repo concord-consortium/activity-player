@@ -47,11 +47,15 @@ export const unregisterChatAnswerSink = (sink: ChatAnswerSink) => { if (answerSi
 
 // Called when the state arrives, so the doc keeps that page and visit even if the answer write's lookup
 // finishes after a page change; the returned callback runs once the answer's batch commit is issued.
+// `resetFrom` is the saved answer a Clear & start over replaces, which is forwarded as cleared.
 // Never throws, so the answer save it rides on goes ahead whatever the answer holds.
-export const prepareAnswerForward = (answer: IExportableAnswerMetadata, authoredState: unknown, refId: string) => {
+export const prepareAnswerForward = (
+  answer: IExportableAnswerMetadata, authoredState: unknown, refId: string, resetFrom?: IExportableAnswerMetadata
+) => {
   try {
     const sink = answerSink;
-    const fields = sink && answerFieldsOf(answer, authoredState);
+    const fields = sink && (answerFieldsOf(answer, authoredState)
+      ?? (resetFrom && answerFieldsOf(resetFrom, authoredState) ? { cleared: true as const } : undefined));
     if (!sink || !fields) return undefined;
     const place = { refId, pageId: sink.currentPageId(), pageVisitId: sink.currentPageVisitId() };
     return () => trackAnswerWrite(sink.writeAnswer({ ...place, ...fields })
