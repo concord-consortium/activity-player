@@ -2525,6 +2525,10 @@ describe("FirestoreTransport", () => {
       const replies = () => phone.postsOf("aiReply").map(p => p.content);
       const statuses = () => messageAdds.filter(d => d.kind === "receipt").map(d => d.status);
       const lastTurns = () => turns[turns.length - 1];
+      // A parent error with an earlier message's delivery failure, which holds the queue until recovery.
+      const fenced = (errorCode: string) => ({
+        status: "error", errorCode, delivery: { id: `d-${errorCode}`, messageId: "earlier", state: "retryable", code: errorCode },
+      });
       const reply = (extra: any = {}) =>
         ({ id: "a1", data: { kind: "assistant", userText: "Because.", sourceMessageId: turnId, ...extra } });
       const grant = (mayPresent: boolean) => ({
@@ -2643,10 +2647,21 @@ describe("FirestoreTransport", () => {
       it("sends failed once when the parent's error ends the turn", async () => {
         await begin();
         await deliver();
-        emitParent({ status: "error", errorCode: "X" });
-        emitParent({ status: "error", errorCode: "X" });
+        emitParent(fenced("X"));
+        emitParent(fenced("X"));
         await settle();
         expect(replies()).toEqual([{ turnId, error: "failed" }]);
+      });
+
+      it("keeps waiting through a parent error with no delivery, which the backend retries, and sends the reply", async () => {
+        await begin();
+        await deliver();
+        emitParent({ status: "error", errorCode: "X" });
+        await settle();
+        expect(replies()).toEqual([]);
+        emitParent({ status: "generating" });
+        await deliver(reply());
+        expect(replies()).toEqual([{ turnId, text: "Because." }]);
       });
 
       it("does not take an earlier turn's parent error as ending a new turn", async () => {
@@ -2663,11 +2678,11 @@ describe("FirestoreTransport", () => {
         turnDoc = { id: turnId, data: messageAdds[0] };
         jest.advanceTimersByTime(0);
         await deliver();
-        emitParent({ status: "error", errorCode: "X" });
+        emitParent(fenced("X"));
         await settle();
         expect(replies()).toEqual([]);
         emitParent({ status: "generating" });
-        emitParent({ status: "error", errorCode: "Y" });
+        emitParent(fenced("Y"));
         await settle();
         expect(replies()).toEqual([{ turnId, error: "failed" }]);
       });
@@ -2692,7 +2707,7 @@ describe("FirestoreTransport", () => {
         expect(pendingDoc).toBeDefined();
         emitMessages([{ ...pendingDoc!, pending: true }]);
         emitParent({ status: "generating" });
-        emitParent({ status: "error", errorCode: "X" });
+        emitParent(fenced("X"));
         await settle();
         expect(replies()).toEqual([]);
         ack();
@@ -2717,7 +2732,7 @@ describe("FirestoreTransport", () => {
         phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
         await settle();
         emitParent({ status: "generating" });
-        emitParent({ status: "error", errorCode: "X" });
+        emitParent(fenced("X"));
         ack();
         await settle();
         jest.advanceTimersByTime(0);

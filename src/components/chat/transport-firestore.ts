@@ -898,12 +898,15 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     });
   };
 
-  // The parent's error ends the student's last unanswered turn; an interactive waiting on it falls back.
+  // A delivery failure holds every later turn until the student recovers, so an interactive waiting on the
+  // student's last unanswered turn falls back. An error with no delivery is retried with the next doc, so the
+  // turn waits for its own reply.
   private failUnansweredTurn() {
     if (this.parentStatus !== "error") {
       this.interactiveTurns.forEach(t => { t.parentCleared = true; });
     }
-    const turnId = this.parentStatus === "error" && this.awaitingReply ? this.lastUserId : undefined;
+    const fenced = this.parentStatus === "error" && !!this.delivery;
+    const turnId = fenced && this.awaitingReply ? this.lastUserId : undefined;
     const turn = turnId !== undefined ? this.interactiveTurns.get(turnId) : undefined;
     if (!turnId || !turn?.parentCleared || turn.settled) return;
     this.settleTurn(turn);
