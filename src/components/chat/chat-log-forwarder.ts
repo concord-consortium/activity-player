@@ -103,6 +103,25 @@ const flushPendingLog = (key: string): void => {
   activeSink?.forwardLog(entry.payload);
 };
 
+const forwardNow = (keep: (entry: PendingLog) => boolean): void => {
+  pendingLogs.forEach((entry, key) => {
+    if (!keep(entry)) return;
+    clearTimeout(entry.timer);
+    pendingLogs.delete(key);
+    activeSink?.forwardLog(entry.payload);
+  });
+};
+
+// Forwards an interactive's queued logs at once, while what they are written with can still be read.
+export const flushPendingLogsFor = (interactiveId: string): void => {
+  forwardNow(entry => entry.payload.interactive_id === interactiveId);
+};
+
+// Forwards every queued log at once, when the sink is about to go and the logs are still its own.
+export const flushPendingLogsTo = (sink: ChatLogSink): void => {
+  if (activeSink === sink) forwardNow(() => true);
+};
+
 // Drop anything still in flight. Called on any sink change: a queued payload belongs to the
 // conversation that was active when it was built, and must never land in a different one.
 const discardPendingLogs = (): void => {

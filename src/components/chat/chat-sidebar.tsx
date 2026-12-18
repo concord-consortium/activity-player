@@ -16,19 +16,21 @@
 // its initial view and log forwarding; ChatPanel builds one transport per conversation: a learner's
 // offering conversation spans the activity's pages, while anonymous runs, the dry run and the fake
 // are per page.
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Page } from "../../types";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatDebugMode, resolveChatDebugMode } from "../../utilities/chat-flag";
-import { Chat, ChatDividerLabel, kUnlistedPageLabel } from "./chat";
+import { Chat, ChatDividerLabel, kUnlistedPageLabel, visibleChatTurns } from "./chat";
 import { useChat } from "./use-chat";
-import { ChatTransport, DebugTransport } from "./transport";
+import { ChatTransport, ChatTurn, DebugTransport } from "./transport";
 import { FakeAssistantTransport } from "./transport-fake";
 import { holdVisitLock } from "./visit-locks";
 import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
 import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
+import { addStepStatusListener, setTurnHandler } from "../interactive-host/interactive-host";
+import { DirectivePresenter, directiveChannelOf } from "./directive-presenter";
 
 import "./chat-sidebar.scss";
 
@@ -71,6 +73,10 @@ export const outlineDividerLabel = (outline: ChatOutlineActivity[]): ChatDivider
   return withActivity ? `Activity ${activityIndex + 1}: ${activity.name}, page ${pageLabel}` : `Page ${pageLabel}`;
 };
 
+// A turn the launcher's dot counts as a reply until the panel is opened.
+const isUnreadable = (turn: ChatTurn) =>
+  (turn.sender === "assistant" || !!turn.arrival) && turn.variant !== "debug" && !turn.quiet && !turn.fromHistory;
+
 export const ChatSidebar: React.FC<IProps> = (props) => {
   const debugMode = resolveChatDebugMode();
   const { activityUrl, learner } = props.identity;
@@ -102,9 +108,10 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
 
   const visit = useRef<{ pageId: number; id: string }>();
   if (visit.current?.pageId !== page.id) visit.current = { pageId: page.id, id: newPageVisitId() };
-  // The latest page, visit, hints and open state, read by the transport when it writes.
-  const live = useRef({ page, hints, pageVisitId: visit.current.id, open });
-  live.current = { page, hints, pageVisitId: visit.current.id, open };
+  // The latest page, visit, hints, open state and draft, read by the transport when it writes.
+  const live = useRef({ page, hints, pageVisitId: visit.current.id, open, typing: false });
+  live.current = { ...live.current, page, hints, pageVisitId: visit.current.id, open };
+  const onDraftChange = useCallback((typing: boolean) => { live.current.typing = typing; }, []);
 
   // Chat requires an activity URL and a numeric activity id; an activity without one, such as most
   // bundled samples, takes the dry run.
@@ -117,9 +124,9 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const transport: ChatTransport = useMemo(() => {
     const getLive = () => ({
       pageId: live.current.page.id, pageVisitId: live.current.pageVisitId, hints: live.current.hints,
-      panelOpen: live.current.open,
+      panelOpen: live.current.open, typing: live.current.typing,
     });
-    if (debugMode === "fake") return new FakeAssistantTransport();
+    if (debugMode === "fake") return new FakeAssistantTransport({ getLive, activityId });
     const path: ChatPath | undefined = !isLive || typeof activityId !== "number" ? undefined
       : uid && offeringId ? { kind: "learner", source, uid, offeringId }
       : runKey ? { kind: "anonymous", source, key: runKey, activityId, pageId: pageScopedId as number }
@@ -143,8 +150,65 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     transport.presentationChanged?.();
   }, [transport, open, pageVisitId]);
 
+  // Turns the page's interactives start go to this panel's conversation while it is mounted; with no
+  // handler, or a transport that cannot write them, they are answered `unavailable`.
+  useEffect(() => {
+    const { startInteractiveTurn } = transport;
+    if (!startInteractiveTurn) return;
+    return setTurnHandler((id, request) => startInteractiveTurn.call(transport, id, request));
+  }, [transport]);
+
+  // Shows the highlights and tours of replies shown here inside the page's interactives, and logs their steps.
+  const presenter = useMemo(() => {
+    const channel = directiveChannelOf(transport);
+    return channel && transport.onReplyPresented ? new DirectivePresenter(channel) : undefined;
+  }, [transport]);
+  useEffect(() => {
+    if (!presenter || !transport.onReplyPresented) return;
+    const unlog = addStepStatusListener(presenter.onStepStatus);
+    const unsubscribe = transport.onReplyPresented(reply => presenter.present(reply));
+    return () => {
+      unsubscribe();
+      unlog();
+      presenter.dispose();
+    };
+  }, [transport, presenter]);
+  // Only leaving the page visit takes guidance down; opening or closing the panel leaves it up.
+  useEffect(() => {
+    presenter?.pageVisitEnded();
+  }, [presenter, pageVisitId]);
+
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });
+
+  const multiActivity = outline.length > 1;
+  const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
+  const [view, setView] = useState<ChatView>(initialView);
+  const views = match?.studentCanChooseView ? chatViews(multiActivity) : [initialView];
+  const dividerLabel = useMemo(() => outlineDividerLabel(outline), [outline]);
+  const current = useMemo(
+    () => (typeof activityId === "number" ? { activityId, pageId: page.id } : undefined), [activityId, page.id]);
+
+  // A reply that arrives while the panel is closed stays unread until the panel opens, when the panel's
+  // view shows it. A held reply is unread only while it waits, so one that turns quiet first clears the dot.
+  const shownTurns = useMemo(
+    () => visibleChatTurns(chat.turns, offeringConversation ? view : undefined, current),
+    [chat.turns, offeringConversation, view, current]);
+  const seenReplies = useRef<Set<string>>();
+  if (!seenReplies.current) seenReplies.current = new Set(chat.turns.filter(isUnreadable).map(t => t.id));
+  const [unreadIds, setUnreadIds] = useState<string[]>([]);
+  useEffect(() => { setUnreadIds([]); }, [transport]);
+  useEffect(() => {
+    const seen = seenReplies.current ?? new Set<string>();
+    const arrived = shownTurns.filter(t => isUnreadable(t) && !seen.has(t.id)).map(t => t.id);
+    chat.turns.forEach(t => { if (isUnreadable(t)) seen.add(t.id); });
+    if (open) setUnreadIds(ids => (ids.length ? [] : ids));
+    else if (arrived.length) setUnreadIds(ids => [...ids, ...arrived]);
+  }, [chat.turns, shownTurns, open]);
+  // Only while one of them is in the panel's current view.
+  const replyUnread = useMemo(
+    () => unreadIds.some(id => shownTurns.some(t => t.id === id)), [unreadIds, shownTurns]);
+  const unread = !open && (replyUnread || !!chat.state.replyWaiting);
 
   // Interactive logs are forwarded while the panel is open, and for the life of the transport when
   // the assistant asks for them while closed. Keyed on `forwarding` rather than `open`, so toggling
@@ -156,14 +220,19 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     transport.setLogForwarding(true);
     return () => transport.setLogForwarding(false);
   }, [transport, forwarding]);
+  // A visit that starts, or carries on, without forwarding has logs that never reached the conversation.
+  useEffect(() => {
+    if (!forwarding) transport.noteForwardingGap?.();
+  }, [transport, forwarding, pageVisitId]);
 
-  const multiActivity = outline.length > 1;
-  const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
-  const [view, setView] = useState<ChatView>(initialView);
-  const views = match?.studentCanChooseView ? chatViews(multiActivity) : [initialView];
-  const dividerLabel = useMemo(() => outlineDividerLabel(outline), [outline]);
-  const current = useMemo(
-    () => (typeof activityId === "number" ? { activityId, pageId: page.id } : undefined), [activityId, page.id]);
+  const uploadInteractiveState = !!match?.uploadInteractiveState;
+  useEffect(() => {
+    transport.setSaveBeforeTurn?.(uploadInteractiveState);
+    if (!uploadInteractiveState) return;
+    transport.setAnswerForwarding?.(true);
+    return () => transport.setAnswerForwarding?.(false);
+  }, [transport, uploadInteractiveState]);
+
   const viewProps = offeringConversation
     ? { view, views, onViewChange: setView, current, dividerLabel }
     : {};
@@ -220,20 +289,28 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
 
   if (!open) {
     return (
-      <button
-        ref={launcherRef}
-        type="button"
-        className={`chat-launcher ${push ? "push" : "overlay"}`}
-        aria-expanded={false}
-        aria-label="Open activity tutor chat"
-        onClick={() => setOpen(true)}
-        data-cy="chat-launcher"
-      >
-        <span aria-hidden="true">💬</span>
-        <span className="chat-launcher-label">Tutor</span>
-        {chat.pending &&
-          <span className="chat-launcher-unread" role="status" aria-label="Tutor is typing" data-cy="chat-launcher-unread" />}
-      </button>
+      <>
+        <button
+          ref={launcherRef}
+          type="button"
+          className={`chat-launcher ${push ? "push" : "overlay"}`}
+          aria-expanded={false}
+          aria-label={unread ? "Open activity tutor chat, new reply" : "Open activity tutor chat"}
+          onClick={() => setOpen(true)}
+          data-cy="chat-launcher"
+        >
+          <span aria-hidden="true">💬</span>
+          <span className="chat-launcher-label">Tutor</span>
+          {chat.pending &&
+            <span className="chat-launcher-unread" role="status" aria-label="Tutor is typing" data-cy="chat-launcher-unread" />}
+          {unread && <span className="chat-launcher-reply" aria-hidden="true" data-cy="chat-launcher-reply" />}
+        </button>
+        {/* Outside the button, whose aria-label would hide it. The text stays while the reply is unread:
+            emptying a live region at once can cut its announcement off. */}
+        <span className="chat-launcher-status" role="status" data-cy="chat-launcher-status">
+          {unread ? "New reply from the tutor" : ""}
+        </span>
+      </>
     );
   }
 
@@ -250,7 +327,7 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
       data-cy="chat-sidebar"
     >
       <Chat chat={chat} onClose={() => setOpen(false)} closeLabel="Close chat" transcriptTitle={transcriptTitle}
-        intro={match?.intro} {...viewProps} />
+        intro={match?.intro} onDraftChange={onDraftChange} {...viewProps} />
     </div>
   );
 };

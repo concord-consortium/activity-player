@@ -12,6 +12,7 @@ export interface AssistantMatch {
   // The pages the chat appears on; absent means every content page.
   pageIds?: number[];
   forwardLogsWhileClosed: boolean;
+  uploadInteractiveState: boolean;
 }
 
 export const kLookupFailed = "failed";
@@ -29,8 +30,9 @@ export const readAssistantMatch = (value: any): AssistantMatch | null => {
   const pageIds = Array.isArray(value.pageIds) && value.pageIds.length > 0
     && value.pageIds.every((id: unknown) => typeof id === "number") ? value.pageIds as number[] : undefined;
   const forwardLogsWhileClosed = value.forwardLogsWhileClosed === true;
+  const uploadInteractiveState = value.uploadInteractiveState === true;
   return {
-    provider: value.provider, view, studentCanChooseView, forwardLogsWhileClosed,
+    provider: value.provider, view, studentCanChooseView, forwardLogsWhileClosed, uploadInteractiveState,
     ...(intro ? { intro } : {}), ...(pageIds ? { pageIds } : {}),
   };
 };

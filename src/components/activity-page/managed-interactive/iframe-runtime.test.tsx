@@ -16,6 +16,7 @@ import {
   resetOverridesForTesting,
 } from "../../../utilities/url-overrides/state";
 import { RegistryJson } from "../../../utilities/url-overrides/types";
+import * as interactiveHost from "../../interactive-host/interactive-host";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -84,6 +85,7 @@ describe("IframeRuntime component", () => {
     // Override state is a module-level singleton; reset here so it can't leak
     // into later tests even if a test throws before its own cleanup.
     resetOverridesForTesting();
+    interactiveHost.resetInteractiveHostForTests();
   });
 
   const runtimeWith = (extraProps: Record<string, any> = {}) =>
@@ -288,7 +290,8 @@ describe("IframeRuntime component", () => {
       globalInteractiveState: null,
       hostFeatures: {
         getFirebaseJwt: {version: "1.0.0"}, modal: {alert: false, dialog: true, lightbox: true, version: "1.0.0"},
-        questionGating: {version: "1.0.0"}, domain: "activity-player.unexisting.url.com"
+        questionGating: {version: "1.0.0"}, aiConversation: {version: "1.0.0"}, guidance: {version: "1.0.0"},
+        domain: "activity-player.unexisting.url.com"
       },
       interactive: {id: "123-Interactive", name: ""},
       interactiveState: {testing: true},
@@ -471,7 +474,8 @@ describe("IframeRuntime component", () => {
       fireEvent.click(resetButton);
     });
     expect(global.confirm).toHaveBeenCalledTimes(1);
-    expect(mockSetInteractiveState).toHaveBeenCalledTimes(5);
+    expect(mockSetInteractiveState).toHaveBeenCalledTimes(4);
+    expect(mockSetInteractiveState).toHaveBeenLastCalledWith(null);
   });
 
   it("uses the anonymous run's stored portal data rather than working out new data", () => {
@@ -563,6 +567,98 @@ describe("IframeRuntime component", () => {
     await expect(request).resolves.toBeUndefined();
   });
 
+  it("answers an unloading request posted behind a pending one only with the response after it", async () => {
+    const setInteractiveState = jest.fn();
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    renderWith({ ref, setInteractiveState });
+    act(() => { jest.runAllTimers(); });
+    mockPost.mockClear();
+    const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const settled = (promise: Promise<void>) => {
+      const seen = { done: false };
+      void promise.then(() => { seen.done = true; });
+      return seen;
+    };
+    const pending = ref.current!.saveInteractiveStateBeforeClose();
+    const unloading = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    expect(ref.current!.saveInteractiveStateBeforeClose({ unloading: true })).toBe(unloading);
+    expect(stateRequests()).toEqual([["getInteractiveState", undefined], ["getInteractiveState", { unloading: true }]]);
+    const pendingDone = settled(pending);
+    const unloadingDone = settled(unloading);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "ordinary" }); });
+    await act(async () => { await Promise.resolve(); });
+    expect(pendingDone.done).toBe(true);
+    expect(unloadingDone.done).toBe(false);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "final" }); });
+    await act(async () => { await Promise.resolve(); });
+    expect(unloadingDone.done).toBe(true);
+    expect(setInteractiveState).toHaveBeenLastCalledWith({ answer: "final" });
+  });
+
+  it("settles a pending state request on Clear & start over, and asks the new iframe afresh", async () => {
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    const { getByTestId } = renderWith({ ref, showDeleteDataButton: true });
+    act(() => { jest.runAllTimers(); });
+    const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const before = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    let beforeDone = false;
+    void before.then(() => { beforeDone = true; });
+    act(() => { fireEvent.click(getByTestId("reset-button")); });
+    await act(async () => { await Promise.resolve(); });
+    expect(beforeDone).toBe(true);
+    act(() => { jest.runAllTimers(); });
+    mockPost.mockClear();
+    const after = ref.current!.saveInteractiveStateBeforeClose();
+    expect(after).not.toBe(before);
+    expect(stateRequests()).toEqual([["getInteractiveState", undefined]]);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "new" }); });
+    await expect(after).resolves.toBeUndefined();
+  });
+
+  it("leaves a later state request alone when an answered one's timeout comes due", async () => {
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    renderWith({ ref });
+    act(() => { jest.runAllTimers(); });
+    const first = ref.current!.saveInteractiveStateBeforeClose();
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "first" }); });
+    await expect(first).resolves.toBeUndefined();
+    act(() => { jest.advanceTimersByTime(19999); });
+    const settled = jest.fn();
+    const second = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    void second.then(settled, settled);
+    act(() => { jest.advanceTimersByTime(1); });
+    await act(async () => { await Promise.resolve(); });
+    expect(error).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "second" }); });
+    await expect(second).resolves.toBeUndefined();
+  });
+
+  it("lets a timed-out request's late answer settle only that request, never the unloading one after it", async () => {
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    renderWith({ ref });
+    act(() => { jest.runAllTimers(); });
+    mockPost.mockClear();
+    const first = ref.current!.saveInteractiveStateBeforeClose();
+    const firstFailed = jest.fn();
+    void first.catch(firstFailed);
+    act(() => { jest.advanceTimersByTime(20000); });
+    await act(async () => { await Promise.resolve(); });
+    expect(firstFailed).toHaveBeenCalled();
+    const unloading = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    expect(mockPost.mock.calls.filter(([type]) => type === "getInteractiveState")).toHaveLength(2);
+    const settled = jest.fn();
+    void unloading.then(settled, settled);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "late answer to the first" }); });
+    await act(async () => { await Promise.resolve(); });
+    expect(settled).not.toHaveBeenCalled();
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "unloading" }); });
+    await expect(unloading).resolves.toBeUndefined();
+    error.mockRestore();
+  });
+
   it("loads an interactive embedded with a scheme-relative url", () => {
     // Older LARA content was authored with "//host/path", which the browser loads using
     // the scheme of the page it is on.
@@ -581,6 +677,30 @@ describe("IframeRuntime component", () => {
       act(() => { afterConnectedCallback(); });
     };
     const postsOf = (type: string) => mockPost.mock.calls.filter(([t]) => t === type).map(([, data]) => data);
+
+    it.each([
+      ["the url changes", (rerender: (ui: React.ReactElement) => void, ref: React.RefObject<IframeRuntimeImperativeAPI>) => {
+        rerender(runtimeWith({ ref, url: "https://concord.org/other" }));
+      }],
+      ["the interactive says hello again", () => helloAgain()],
+    ])("settles a pending state request when %s, and asks the interactive afresh after", async (_case, replace) => {
+      const ref = React.createRef<IframeRuntimeImperativeAPI>();
+      const { rerender } = renderWith({ ref });
+      act(() => { jest.runAllTimers(); });
+      const before = ref.current!.saveInteractiveStateBeforeClose();
+      let beforeDone = false;
+      void before.then(() => { beforeDone = true; });
+      replace(rerender, ref);
+      await act(async () => { await Promise.resolve(); });
+      expect(beforeDone).toBe(true);
+      act(() => { jest.runAllTimers(); });
+      mockPost.mockClear();
+      const after = ref.current!.saveInteractiveStateBeforeClose();
+      expect(after).not.toBe(before);
+      expect(postsOf("getInteractiveState")).toEqual([undefined]);
+      act(() => { dispatchMessageFromChild("interactiveState", { answer: "new" }); });
+      await expect(after).resolves.toBeUndefined();
+    });
 
     it("re-inits with the latest state the interactive sent", () => {
       renderWith({ initialInteractiveState: { run: 0 } });
@@ -807,6 +927,39 @@ describe("IframeRuntime component", () => {
       // registers "focusExit" itself.
       expect(() => renderWith()).not.toThrow();
       expect(mockAddListener).toHaveBeenCalledWith("focusExit", expect.any(Function));
+    });
+  });
+
+  describe("interactive host", () => {
+    it("adds the interactive on hello, forwards its supported features, and removes it on unmount", () => {
+      const add = jest.spyOn(interactiveHost, "addHostedInteractive");
+      const setSupport = jest.spyOn(interactiveHost, "setHostedSupport");
+      const remove = jest.spyOn(interactiveHost, "removeHostedInteractive");
+      const { unmount } = renderWith();
+      expect(add).not.toHaveBeenCalled();
+      act(() => { jest.runAllTimers(); });
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add).toHaveBeenCalledWith("123-Interactive", expect.objectContaining({ post: mockPost }));
+      expect(interactiveHost.isHosted("123-Interactive")).toBe(true);
+
+      const features = { guidance: true, aiConversation: true };
+      act(() => { dispatchMessageFromChild("supportedFeatures", { features }); });
+      expect(setSupport).toHaveBeenCalledWith("123-Interactive", features);
+
+      expect(remove).not.toHaveBeenCalled();
+      unmount();
+      expect(remove).toHaveBeenCalledWith("123-Interactive");
+      expect(interactiveHost.isHosted("123-Interactive")).toBe(false);
+    });
+
+    it("reports the Reset button's reload, which the next hello cannot show", () => {
+      const reloads: string[] = [];
+      interactiveHost.addReloadListener(id => reloads.push(id));
+      const { getByTestId } = renderWith({ showDeleteDataButton: true });
+      act(() => { jest.runAllTimers(); });
+      expect(reloads).toEqual([]);
+      act(() => { fireEvent.click(getByTestId("reset-button")); });
+      expect(reloads).toEqual(["123-Interactive"]);
     });
   });
 });

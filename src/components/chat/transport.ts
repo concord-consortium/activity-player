@@ -3,10 +3,12 @@
 // The `useChat` hook talks only to a `ChatTransport`, so the entire sidebar UI is buildable and
 // reviewable with no report-service and no OpenAI key. The live FirestoreTransport swaps in behind
 // the same interface with no UI changes.
+import { AiTurnDecision, AiTurnRequest } from "@concord-consortium/interactive-api-host";
 import { Activity, Page } from "../../types";
 import { assemblePageContext, renderPageContext, OrientationHints } from "../../utilities/chat-context";
 import { ChatLogPayload, ChatLogSink, registerChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { ChatDelivery, ChatHighlight, RecoveryAction } from "./chat-contract";
+import { IPresentedReply } from "./directive-presenter";
 
 // Authoritative per-conversation status, mirrored from the parent doc in the live path.
 export type ChatStatus = "idle" | "generating" | "error";
@@ -32,6 +34,12 @@ export interface ChatTurn {
   quiet?: boolean;
   // A reply to something before the student's latest message, so it is never announced as its answer.
   answersEarlier?: boolean;
+  // A reply already in the conversation when it loaded, so never counted as a new reply.
+  fromHistory?: true;
+  // A system line that is a new arrival as a reply is: announced, and unread while the panel is closed.
+  arrival?: true;
+  // A student turn an interactive started, which may have no text.
+  fromInteractive?: true;
   // `"debug"` marks a DebugTransport dry-run turn (would-be prompt / would-be forwarded log). The UI
   // renders these as a distinct diagnostic panel rather than a tutor bubble, and excludes them from
   // the "Tutor said:" live-region announcement. Absent on all live-path turns.
@@ -51,6 +59,8 @@ export interface ChatConversationState {
   delivery?: ChatDelivery;
   // the recovery row shows: a delivery is present and its turn is no longer in progress
   recoveryOffered: boolean;
+  // A reply on the current page visit waits for the panel to open before it is reserved and shown.
+  replyWaiting?: boolean;
 }
 
 export const kIdleState: ChatConversationState = { status: "idle", recoveryOffered: false };
@@ -65,10 +75,21 @@ export interface ChatTransport {
   // subscription stays alive while the panel is closed (the launcher's pending dot needs it), while
   // logs are forwarded only when the panel is open or the assistant asks for them while closed.
   setLogForwarding(enabled: boolean): void;
+  // Tells the transport that the current page visit's logs went unforwarded for a while (live path only).
+  noteForwardingGap?(): void;
   // Ask the backend to act on the current delivery; absent on the dry run.
   recover?(action: RecoveryAction): Promise<void>;
   // Tells the transport the panel opened or closed or the page visit changed (live path only).
   presentationChanged?(): void;
+  // Whether each turn first has the page's interactives save their answers (live path only).
+  setSaveBeforeTurn?(on: boolean): void;
+  // Whether each saved question answer is also written to the conversation (live learner path only).
+  setAnswerForwarding?(on: boolean): void;
+  // Writes a turn an interactive started.
+  startInteractiveTurn?(interactiveId: string, request: AiTurnRequest): Promise<AiTurnDecision>;
+  // Calls the listener for each reply shown as a new arrival, whose directives may then be shown; returns an
+  // unsubscribe function.
+  onReplyPresented?(listener: (reply: IPresentedReply) => void): () => void;
 }
 
 export interface DebugTransportOptions {

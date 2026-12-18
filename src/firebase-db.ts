@@ -489,7 +489,10 @@ export const watchActivityLevelFeedback = (callback: (fbs: ActivityFeedback[]) =
 // use same universal timezone (UTC) as Lara uses for writing created
 export const utcString = () => (new Date()).toUTCString().replace("GMT", "UTC");
 
-export async function createOrUpdateAnswer(answer: IExportableAnswerMetadata, interactiveStateHistoryId?: string) {
+// `afterCommitIssued` runs once, synchronously after the batch commit is issued, so a write it issues
+// commits after the answer's.
+export async function createOrUpdateAnswer(answer: IExportableAnswerMetadata, interactiveStateHistoryId?: string,
+    afterCommitIssued?: () => void) {
   // create the new/updated answer document data
   const answerDocData = createAnswerDoc(answer, interactiveStateHistoryId);
   if (!answerDocData) {
@@ -551,6 +554,7 @@ export async function createOrUpdateAnswer(answer: IExportableAnswerMetadata, in
 
   const batchPromise = batch.commit();
   requestTracker.registerRequest(batchPromise);
+  afterCommitIssued?.();
 
   return batchPromise;
 }

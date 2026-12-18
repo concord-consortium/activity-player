@@ -8,6 +8,11 @@ import { LaraDataContext } from "../../lara-data-context";
 import { IAttachmentUrlRequest } from "@concord-consortium/lara-interactive-api";
 import { DynamicTextTester } from "../../../test-utils/dynamic-text";
 import { IConfig } from "../../../firebase-db";
+import * as interactiveHost from "../../interactive-host/interactive-host";
+import { clearAnswerSavesForTests, saveAndSettle } from "../../interactive-host/answer-saves";
+import {
+  ChatAnswerDoc, ChatAnswerSink, registerChatAnswerSink, unregisterChatAnswerSink,
+} from "../../chat/chat-answer-forwarder";
 
 configure({ testIdAttribute: "data-cy" });
 
@@ -118,6 +123,7 @@ jest.mock("@concord-consortium/interactive-api-host", () => {
   }
 
   return {
+    ...jest.requireActual("@concord-consortium/interactive-api-host"),
     handleGetAttachmentUrl: (...args: any) => mockHandleGetAttachmentUrl(...args),
     PubSubManager: MockPubSubManager,
     JobManager: MockJobManager,
@@ -128,7 +134,9 @@ jest.mock("@concord-consortium/interactive-api-host", () => {
 type ErrorCallback = (error: Error) => void;
 const mockWatchAnswer = jest.fn((id: string, callback: (answer: any) => void, onError?: ErrorCallback) => callback({ meta: {} }));
 const mockGetLegacyLinkedInteractiveInfo = jest.fn();
+const mockCreateOrUpdateAnswer = jest.fn();
 jest.mock("../../../firebase-db", () => ({
+  createOrUpdateAnswer: (...args: any[]) => mockCreateOrUpdateAnswer(...args),
   watchAnswer: (id: string, callback: (answer: any) => void, onError?: ErrorCallback) => mockWatchAnswer(id, callback, onError),
   getLegacyLinkedInteractiveInfo: (...args: any[]) => mockGetLegacyLinkedInteractiveInfo(...args),
   getAnswer: () => { return { answerType: "multiple_choice_answer", selectedChoiceIds: []}; },
@@ -158,6 +166,7 @@ jest.mock("iframe-phone", () => ({
     return {
       post: mockPost,
       addListener: mockAddListener,
+      removeListener: jest.fn(),
       disconnect: mockDisconnect
     };
   })
@@ -266,6 +275,13 @@ describe("ManagedInteractive component", () => {
       dispatchMessageFromChild("getAttachmentUrl", writeAttachmentRequest);
     });
     expect(mockHandleGetAttachmentUrl).toHaveBeenCalled();
+
+    const noteActivity = jest.spyOn(interactiveHost, "noteInteractiveActivity");
+    act(() => {
+      dispatchMessageFromChild("log", { action: "run started", data: {} });
+    });
+    expect(noteActivity).toHaveBeenCalledWith("314-ManagedInteractive");
+    noteActivity.mockRestore();
   });
 
   it("renders component with an interactive that is linked to another interactive", async () => {
@@ -602,6 +618,163 @@ describe("ManagedInteractive component", () => {
       expect(onQuestionGateEvent.mock.calls).toEqual([[{ type: "stateUnavailable" }]]);
       expect(screen.getByText("Loading...")).toBeInTheDocument();
       warn.mockRestore();
+    });
+  });
+
+  describe("the save before a turn", () => {
+    const question: IMwInteractive = {
+      type: "MwInteractive",
+      name: "saved question",
+      is_hidden: false,
+      ref_id: "save-test",
+      url: "https://models-resources.concord.org/interactive/index.html",
+      enable_learner_state: true
+    };
+    const renderQuestion = (embeddable: IMwInteractive = question) => {
+      const result = render(
+        <DynamicTextTester>
+          <ManagedInteractive
+            embeddable={embeddable}
+            questionNumber={1}
+            setSupportedFeatures={mockSetSupportedFeatures}
+            setSendCustomMessage={mockSetSendCustomMessage}
+            setNavigation={mockSetNavigation}
+            showQuestionPrefix={true}
+          />
+        </DynamicTextTester>
+      );
+      act(() => { jest.advanceTimersByTime(0); });
+      return result;
+    };
+    const stateRequests = () => mockPost.mock.calls.filter(([type]) => type === "getInteractiveState");
+    const settleUnanswered = async () => {
+      const wait = saveAndSettle(2000);
+      expect(stateRequests()).toHaveLength(0);
+      await wait;
+    };
+
+    beforeEach(() => mockPost.mockClear());
+    afterEach(() => {
+      mockCreateOrUpdateAnswer.mockReset();
+      clearAnswerSavesForTests();
+    });
+
+    it("asks the interactive to save, and waits for the answer write its state starts", async () => {
+      let commit: () => void = () => undefined;
+      mockCreateOrUpdateAnswer.mockReturnValue(new Promise<void>(resolve => { commit = resolve; }));
+      renderQuestion();
+      let done = false;
+      void saveAndSettle(2000).then(() => { done = true; });
+      expect(stateRequests()).toHaveLength(1);
+      act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });
+      expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+      await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+      expect(done).toBe(false);
+      commit();
+      await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+      expect(done).toBe(true);
+    });
+
+    describe("with a conversation taking answers", () => {
+      const written: ChatAnswerDoc[] = [];
+      const sink: ChatAnswerSink = {
+        writeAnswer: async (doc: ChatAnswerDoc) => { written.push(doc); },
+        currentPageId: () => 2000,
+        currentPageVisitId: () => "visit-1",
+      };
+      beforeEach(() => {
+        written.length = 0;
+        registerChatAnswerSink(sink);
+      });
+      afterEach(() => unregisterChatAnswerSink(sink));
+
+      it("passes the answer write a callback that writes the answer doc", () => {
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", { answerType: "open_response_answer", answerText: "light" }); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        const afterCommitIssued = mockCreateOrUpdateAnswer.mock.calls[0][2];
+        expect(written).toHaveLength(0);
+        afterCommitIssued();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "light", cleared: false }]);
+      });
+
+      it.each([
+        ["choice ids that are not an array", { answerType: "multiple_choice_answer", selectedChoiceIds: "c1" }],
+        ["image answer text that is not a string", { answerType: "image_question_answer", answerText: 5 }],
+      ])("still saves an answer with %s", (_case, state) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", state); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        warn.mockRestore();
+      });
+
+      it("writes a cleared answer doc when Clear & start over resets a saved answer", () => {
+        mockWatchAnswer.mockImplementationOnce((id, callback) =>
+          callback({ meta: { type: "open_response_answer", answer: "light" }, interactiveState: { answerText: "light" } }));
+        const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+        renderQuestion({ ...question, show_delete_data_button: true });
+        act(() => { screen.getByTestId("reset-button").click(); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        mockCreateOrUpdateAnswer.mock.calls[0][2]();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", cleared: true }]);
+        confirm.mockRestore();
+      });
+
+      it("writes an open response with a recording and no text as audio", () => {
+        renderQuestion({ ...question, authored_state: JSON.stringify({ questionType: "open_response" }) });
+        act(() => {
+          dispatchMessageFromChild("interactiveState",
+            { answerType: "open_response_answer", answerText: "", audioFile: "audio-1.mp3" });
+        });
+        mockCreateOrUpdateAnswer.mock.calls[0][2]();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "(audio, no text)", cleared: false }]);
+      });
+
+      it("writes a recording saved before the question has any state as audio", async () => {
+        mockWatchAnswer.mockImplementationOnce((id, callback) => callback(undefined));
+        renderQuestion({ ...question, authored_state: JSON.stringify({ questionType: "open_response" }) });
+        await act(async () => {
+          dispatchMessageFromChild("getAttachmentUrl", { requestId: 1, name: "audio-1.mp3", operation: "write" });
+        });
+        const { writeOptions } = mockHandleGetAttachmentUrl.mock.calls[mockHandleGetAttachmentUrl.mock.calls.length - 1][0];
+        writeOptions.onAnswerMetaUpdate({ attachments: { "audio-1.mp3": { publicPath: "p", folder: {}, contentType: "audio/mpeg" } } });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        expect(mockCreateOrUpdateAnswer.mock.calls[0][0]).toMatchObject({ type: "interactive_state", question_type: "open_response" });
+        mockCreateOrUpdateAnswer.mock.calls[0][2]();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "(audio, no text)", cleared: false }]);
+      });
+
+      it("still saves the answer when preparing its answer doc throws", () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        const failing: ChatAnswerSink = { ...sink, currentPageVisitId: () => { throw new Error("no visit"); } };
+        registerChatAnswerSink(failing);
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", { answerType: "open_response_answer", answerText: "x" }); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        expect(mockCreateOrUpdateAnswer.mock.calls[0][2]).toBeUndefined();
+        expect(warn).toHaveBeenCalledWith("[chat] answer doc not prepared:", "no visit");
+        unregisterChatAnswerSink(failing);
+        warn.mockRestore();
+      });
+
+      it("passes no callback for an interactive's own state", () => {
+        renderQuestion();
+        act(() => { dispatchMessageFromChild("interactiveState", { answer: "saved" }); });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        expect(mockCreateOrUpdateAnswer.mock.calls[0][2]).toBeUndefined();
+      });
+    });
+
+    it("asks nothing of an interactive that saves no answers", async () => {
+      renderQuestion({ ...question, enable_learner_state: false });
+      await settleUnanswered();
+    });
+
+    it("asks nothing of an interactive that has unmounted", async () => {
+      const { unmount } = renderQuestion();
+      unmount();
+      await settleUnanswered();
     });
   });
 

@@ -1,11 +1,26 @@
 import {
-  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kReplyTimeoutMs, kVisitEndSettleMs,
+  FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kVisitEndSettleMs,
 } from "./transport-firestore";
+import { kReplyTimeoutMs } from "./receipts";
 import { holdVisitLock } from "./visit-locks";
 import { FakeLockManager, installFakeLocks, removeFakeLocks } from "../../test-utils/fake-lock-manager";
 import { ChatConversationState, ChatStatus, ChatTurn } from "./transport";
-import { ChatPath, DeliveryState, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText } from "./chat-contract";
+import {
+  ChatPath, DeliveryState, ITutorDirective, kHelpNoMessageLine, kRecoveryUnavailable, kSendWhileRecoveryOffered,
+  noticeText
+} from "./chat-contract";
 import { ChatOwnerFields } from "./chat-eligibility";
+import {
+  addHostedInteractive, aiManager, basisOf, kTurnPrepareMs, noteHostedReload, removeHostedInteractive,
+  resetInteractiveHostForTests, setHostedSupport, setTurnHandler, tourRunner
+} from "../interactive-host/interactive-host";
+import { forwardInteractiveLog, kLogCoalesceMs } from "./chat-log-forwarder";
+import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
+import { clearAnswerSavesForTests, registerStateSaver, trackAnswerWrite } from "../interactive-host/answer-saves";
+import { prepareAnswerForward } from "./chat-answer-forwarder";
+import { IExportableAnswerMetadata } from "../../types";
+import { DirectivePresenter } from "./directive-presenter";
+import * as observation from "../interactive-host/observation";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
@@ -14,8 +29,17 @@ const refPaths: ChatPath[] = [];
 // The ids of docs written with `doc(id).set`; a second write to one is refused, as the rules refuse
 // every client update to a message.
 const messageSetIds: string[] = [];
+let autoDocIds = 0;
 // Returns true for a doc whose `add` should reject, as a rules rejection would.
 let rejectAdd: ((doc: any) => boolean) | undefined;
+// The code such a rejection carries.
+let rejectCode = "permission-denied";
+// When it returns a promise, an `add` write lands only once that promise resolves.
+let holdAdd: ((doc: any) => Promise<void> | undefined) | undefined;
+// When it returns a promise, a `doc(id).set` write lands only once that promise resolves.
+let holdSet: ((id: string, doc: any) => Promise<void> | undefined) | undefined;
+// Runs once a `doc(id).set` write has landed, before the write's promise resolves.
+let afterSet: ((id: string, doc: any) => void) | undefined;
 let messagesSnapshotCb: ((snap: any) => void) | undefined;
 let messagesErrorCb: ((err: any) => void) | undefined;
 let parentSnapshotCb: ((doc: any) => void) | undefined;
@@ -26,36 +50,52 @@ let parentAttachCount = 0;
 // Records the where() constraints applied to the messages query, so a test can assert the read is
 // owner-scoped (unconstrained anonymous list reads are denied by the Firestore rules).
 let messagesWhere: Array<[string, string, any]> = [];
+let messagesListenOptions: any;
 
 jest.mock("../../firebase-db", () => {
   // Chainable query stub: orderBy()/where() return the same builder; onSnapshot captures callbacks.
   const query: any = {
     orderBy: () => query,
     where: (field: string, op: string, value: any) => { messagesWhere.push([field, op, value]); return query; },
-    onSnapshot: (cb: (snap: any) => void, err: (e: any) => void) => {
+    onSnapshot: (options: any, cb: (snap: any) => void, err: (e: any) => void) => {
+      messagesListenOptions = options;
       messagesAttachCount++;
       messagesSnapshotCb = cb; messagesErrorCb = err;
-      return () => { messagesSnapshotCb = undefined; messagesErrorCb = undefined; };
+      return () => {
+        if (messagesSnapshotCb !== cb) return;
+        messagesSnapshotCb = undefined; messagesErrorCb = undefined;
+      };
     },
   };
   // No `set`, `update` or `get`: AP never writes or probes the parent, so a call would throw.
   return {
     getChatMessagesRef: (path: ChatPath) => {
       refPaths.push(path);
-      const denied = () => Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" });
+      const denied = (code = "permission-denied") =>
+        Object.assign(new Error("Missing or insufficient permissions."), { code });
       return {
         ...query,
         add: async (doc: any) => {
-          if (rejectAdd?.(doc)) throw denied();
+          const hold = holdAdd?.(doc);
+          if (hold) await hold;
+          if (rejectAdd?.(doc)) throw denied(rejectCode);
           messageAdds.push(doc);
         },
-        doc: (id: string) => ({
-          set: async (doc: any) => {
-            if (rejectAdd?.(doc) || messageSetIds.includes(id)) throw denied();
-            messageSetIds.push(id);
-            messageAdds.push(doc);
-          },
-        }),
+        doc: (given?: string) => {
+          const id = given ?? `auto-${++autoDocIds}`;
+          return {
+            id,
+            set: async (doc: any) => {
+              const hold = holdSet?.(id, doc);
+              if (hold) await hold;
+              if (rejectAdd?.(doc)) throw denied(rejectCode);
+              if (messageSetIds.includes(id)) throw denied();
+              messageSetIds.push(id);
+              messageAdds.push(doc);
+              afterSet?.(id, doc);
+            },
+          };
+        },
       };
     },
     getChatParentRef: (path: ChatPath) => {
@@ -94,8 +134,11 @@ const makeTransport = (path: ChatPath = kAnonymousPath,
 });
 const makeLearnerTransport = () => makeTransport(kLearnerPath, kLearnerOwner);
 
-const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>) => {
+// A snapshot whose docs are unchanged from the previous one, with `metadataOnly`, reports no doc changes.
+const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>, fromCache = false, metadataOnly = false) => {
   messagesSnapshotCb?.({
+    metadata: { fromCache },
+    docChanges: () => (metadataOnly ? [] : docs),
     forEach: (fn: (d: any) => void) =>
       docs.forEach(d => fn({
         id: d.id,
@@ -127,11 +170,20 @@ const emitMessagesError = (err: any) => {
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
+const openResponse = (answer: string): IExportableAnswerMetadata => ({
+  type: "open_response_answer", id: "answer-1", question_id: "managed_interactive_q1", question_type: "open_response",
+  answer, answer_text: answer, submitted: null, report_state: "{}",
+});
+
 describe("FirestoreTransport", () => {
   beforeEach(() => {
     messageAdds.length = 0;
     messageSetIds.length = 0;
     rejectAdd = undefined;
+    holdAdd = undefined;
+    afterSet = undefined;
+    holdSet = undefined;
+    rejectCode = "permission-denied";
     refPaths.length = 0;
     live = { pageId: 2000, pageVisitId: "visit-1", hints: kHints };
     messagesWhere = [];
@@ -222,6 +274,22 @@ describe("FirestoreTransport", () => {
     jest.useRealTimers();
   });
 
+  it("recovers to idle on a re-subscribed listener's first snapshot even when the conversation is still empty", () => {
+    jest.useFakeTimers();
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    emitMessages([]);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    emitMessagesError({ code: "unavailable", message: "network" });
+    expect(statuses[statuses.length - 1]).toBe("error");
+    jest.advanceTimersByTime(kResubscribeBaseMs);
+    emitMessages([], false, true);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    transport.dispose();
+    jest.useRealTimers();
+  });
+
   it("gives up re-subscribing after the bounded number of consecutive failures", () => {
     jest.useFakeTimers();
     const transport = makeTransport();
@@ -252,8 +320,20 @@ describe("FirestoreTransport", () => {
     const last = turns[turns.length - 1];
     expect(last).toEqual([
       { id: "u1", sender: "user", text: "hi", pending: false },
-      { id: "a1", sender: "assistant", text: "hello there" },
+      { id: "a1", sender: "assistant", text: "hello there", fromHistory: true },
     ]);
+    transport.dispose();
+  });
+
+  it("marks only the replies in the first snapshot as history, in every later snapshot too", () => {
+    const transport = makeTransport();
+    const turns: ChatTurn[][] = [];
+    transport.subscribe(t => turns.push(t), () => undefined);
+    const old = [{ id: "u1", data: { kind: "user", text: "hi" } }, { id: "a1", data: { kind: "assistant", userText: "one" } }];
+    emitMessages(old);
+    emitMessages([...old, { id: "a2", data: { kind: "assistant", userText: "two" } }]);
+    const last = turns[turns.length - 1];
+    expect(last.map(t => [t.id, t.fromHistory])).toEqual([["u1", undefined], ["a1", true], ["a2", undefined]]);
     transport.dispose();
   });
 
@@ -676,9 +756,17 @@ describe("FirestoreTransport", () => {
       await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
       emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "failed", code: "X" } });
       await expect(transport.recover("retry")).rejects.toThrow(kRecoveryUnavailable);
-      emitParent({ status: "error", delivery: { id: "d8", messageId: "u1", state: "blocked", code: "X" } });
-      await expect(transport.recover("continue")).rejects.toThrow(kRecoveryUnavailable);
       expect(messageAdds).toHaveLength(0);
+      transport.dispose();
+    });
+
+    it("continues past a blocked delivery", async () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitParent({ status: "error", delivery: { id: "d8", messageId: "u1", state: "blocked", code: "X" } });
+      await transport.recover("continue");
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ kind: "recovery", action: "continue", recoveryId: "d8" });
       transport.dispose();
     });
 
@@ -982,6 +1070,47 @@ describe("FirestoreTransport", () => {
       transport.presentationChanged();
       expect(statuses()).toEqual(["reserved"]);
       transport.dispose();
+    });
+
+    describe("a reply waiting", () => {
+      const waiting = () => states[states.length - 1].replyWaiting;
+
+      it("is reported while a held reply on the current visit is not yet reserved", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user]);
+        expect(waiting()).toBeUndefined();
+        emitMessages([user, reply()]);
+        expect(waiting()).toBe(true);
+        open();
+        transport.presentationChanged();
+        expect(statuses()).toEqual(["reserved"]);
+        emitMessages([user, reply(), receipt("a1-reserved", "reserved")]);
+        expect(waiting()).toBeUndefined();
+        transport.dispose();
+      });
+
+      it("ends when the held reply turns quiet after a page change", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user, reply()]);
+        expect(waiting()).toBe(true);
+        live = { ...live, pageVisitId: "visit-2" };
+        transport.presentationChanged();
+        expect(waiting()).toBeUndefined();
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+        transport.dispose();
+      });
+
+      it("is never reported for a reply that needs no reservation", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        emitMessages([user]);
+        emitMessages([user, reply({ needsReservation: undefined })]);
+        expect(lastTurns().map(t => t.id)).toEqual(["u1", "a1"]);
+        expect(states.some(st => st.replyWaiting)).toBe(false);
+        transport.dispose();
+      });
     });
 
     it("holds a reply to a log-started turn without the typing indicator", () => {
@@ -1520,6 +1649,2146 @@ describe("FirestoreTransport", () => {
       expect(lastStatus()).toBe("idle");
       transport.dispose();
       jest.useRealTimers();
+    });
+
+    describe("presented replies", () => {
+      const kDirective = {
+        label: "Press Start", interactiveId: "wild", targetId: "start", directiveId: "d1",
+        basis: { stateEpoch: "e1", stateCursor: "2" }, order: 0,
+      };
+      const kVisit = { pageVisitId: "visit-1", activityId: 10, pageId: 3000 };
+      let presented: any[];
+      const watch = (transport: FirestoreTransport) => {
+        presented = [];
+        return transport.onReplyPresented(r => presented.push({ ...r, rendered: statuses().includes("rendered") }));
+      };
+
+      it("presents a reply without needsReservation once, when it arrives after the history", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        const arrived = reply({ needsReservation: undefined, highlights: [kDirective] });
+        emitMessages([user, arrived]);
+        emitMessages([user, arrived]);
+        expect(presented).toEqual([{
+          replyId: "a1", visit: kVisit, needsReservation: false, rendered: false,
+          directives: [{ kind: "highlight", highlight: kDirective }],
+        }]);
+        transport.dispose();
+      });
+
+      it("never presents a reply whose source carries no page visit", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        const noVisit = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000 } };
+        emitMessages([noVisit]);
+        emitMessages([noVisit, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("never presents a reply found in the history on load", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        emitMessages([user, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("presents a reserved reply once, after its rendered receipt is written", () => {
+        open();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        emitMessages([user, reply()]);
+        emitMessages([user, reply(), receipt("r1", "reserved")]);
+        expect(presented).toHaveLength(0);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true })]);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+        expect(presented).toEqual([{
+          replyId: "a1", visit: kVisit, needsReservation: true, rendered: true, directives: [],
+        }]);
+        transport.dispose();
+      });
+
+      it("never presents a reply in the history when the panel opens or closes before it loads", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        transport.presentationChanged();
+        emitMessages([user, reply({ needsReservation: undefined, highlights: [kDirective] })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("never presents a rendered reply found on load", () => {
+        open();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user, reply(), receipt("r1", "reserved", { mayPresent: true }), receipt("r2", "rendered")]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it.each([
+        ["refused", [receipt("r1", "reserved", { mayPresent: false })], true],
+        ["granted to another tab's reservation", [receipt("r1", "reserved", { mayPresent: true })], false],
+      ])("never presents a reply that is %s", (_, docs, panelOpen) => {
+        if (panelOpen) open();
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        emitMessages([user, reply()]);
+        emitMessages([user, reply(), ...docs]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("never presents a historyOnly reply", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        watch(transport);
+        emitMessages([user]);
+        emitMessages([user, reply({ needsReservation: undefined, historyOnly: true })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("stops calling a listener once it unsubscribes", () => {
+        const transport = makeLearnerTransport();
+        subscribe(transport);
+        const unsubscribe = watch(transport);
+        unsubscribe();
+        emitMessages([user]);
+        emitMessages([user, reply({ needsReservation: undefined })]);
+        expect(presented).toHaveLength(0);
+        transport.dispose();
+      });
+    });
+  });
+
+  describe("receipts for any component and step", () => {
+    const user = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+    const reply = { id: "a1", data: { kind: "assistant", userText: "Look", sourceMessageId: "u1" } };
+    const target = { replyId: "a1", component: "d/1", stepId: "s1", visit: { pageVisitId: "visit-1", activityId: 10, pageId: 3000 } };
+    const reservedDoc = (extra: any = {}) => ({
+      id: "a1:d%2F1:s1:reserved",
+      data: {
+        kind: "receipt", sourceMessageId: "a1", component: "d/1", stepId: "s1", status: "reserved",
+        pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...extra,
+      },
+    });
+    const statuses = () => messageAdds.filter(d => d.kind === "receipt").map(d => d.status);
+    const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+    let transport: FirestoreTransport;
+    beforeEach(() => {
+      transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitMessages([user, reply]);
+    });
+    afterEach(() => transport.dispose());
+
+    it("reserves at the target's fixed id, holds a report until the grant, and writes one final receipt", async () => {
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      expect(messageAdds.filter(d => d.kind === "receipt")).toEqual([{
+        kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "d/1", stepId: "s1",
+        status: "reserved", pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...kLearnerOwner,
+      }]);
+      transport.report(target, "stale");
+      transport.report(target, "rendered");
+      await settle();
+      expect(granted).toBeUndefined();
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(granted).toBe(true);
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      expect(messageSetIds).toEqual(["a1:d%2F1:s1:reserved", "a1:d%2F1:s1:final"]);
+      transport.report(target, "rendered");
+      expect(statuses()).toEqual(["reserved", "stale"]);
+    });
+
+    it("resolves false on a refusal and drops a report held for it", async () => {
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      transport.report(target, "unavailable");
+      emitMessages([user, reply, reservedDoc({ mayPresent: false })]);
+      await settle();
+      expect(granted).toBe(false);
+      transport.report(target, "unavailable");
+      expect(statuses()).toEqual(["reserved"]);
+    });
+
+    it("resolves false when the reserved write fails for a reason other than the id being taken", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "receipt";
+      rejectCode = "unavailable";
+      expect(await transport.reserve(target)).toBe(false);
+      expect(warn).toHaveBeenCalledWith("[chat] reserved receipt failed:", "Missing or insufficient permissions.");
+      warn.mockRestore();
+    });
+
+    it("follows the doc another tab reserved at the same id", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1:d%2F1:s1:reserved");
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      await settle();
+      emitMessages([user, reply, reservedDoc()]);
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      await settle();
+      expect(granted).toBeUndefined();
+      expect(warn).not.toHaveBeenCalled();
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(granted).toBe(true);
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("resolves false when another tab's reservation never arrives at the taken id", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      messageSetIds.push("a1:d%2F1:s1:reserved");
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      await settle();
+      expect(granted).toBeUndefined();
+      jest.advanceTimersByTime(kVisitEndSettleMs);
+      await settle();
+      expect(granted).toBe(false);
+      expect(warn).toHaveBeenCalledWith("[chat] reserved receipt failed:", "Missing or insufficient permissions.");
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("writes a tour's dismissal once at its fixed final id, with no reservation of its own", async () => {
+      const tour = { ...target, component: "t1", stepId: "" };
+      transport.dismiss(tour);
+      transport.dismiss(tour);
+      await settle();
+      expect(messageAdds.filter(d => d.kind === "receipt")).toEqual([{
+        kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "t1", stepId: "",
+        status: "dismissed", pageVisitId: "visit-1", activityId: 10, pageId: 3000, ...kLearnerOwner,
+      }]);
+      expect(messageSetIds).toEqual(["a1:t1::final"]);
+    });
+
+    it("writes unknown on load for a granted directive reservation with no final receipt", async () => {
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["unknown"]);
+      expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({
+        component: "d/1", stepId: "s1", pageVisitId: "visit-1", activityId: 10, pageId: 3000,
+      });
+      expect(messageSetIds).toEqual(["a1:d%2F1:s1:final"]);
+    });
+
+    it("answers a reservation with no grant within the reply timeout refused, and writes unavailable on a late grant", async () => {
+      jest.useFakeTimers();
+      let granted: boolean | undefined;
+      void transport.reserve(target).then(g => { granted = g; });
+      jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+      await settle();
+      expect(granted).toBeUndefined();
+      jest.advanceTimersByTime(1);
+      await settle();
+      expect(granted).toBe(false);
+      expect(statuses()).toEqual(["reserved"]);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["reserved", "unavailable"]);
+      expect(messageSetIds).toEqual(["a1:d%2F1:s1:reserved", "a1:d%2F1:s1:final"]);
+      jest.useRealTimers();
+    });
+
+    describe("when the reserved write fails after a report is held", () => {
+      beforeEach(() => {
+        jest.spyOn(console, "warn").mockImplementation(() => undefined);
+        rejectAdd = doc => doc.kind === "receipt";
+        rejectCode = "unavailable";
+      });
+      afterEach(() => { (console.warn as jest.Mock).mockRestore(); });
+
+      it("drops the held report, ignores later ones, and closes the listener on dispose", async () => {
+        void transport.reserve(target);
+        transport.report(target, "stale");
+        await settle();
+        transport.report(target, "unavailable");
+        transport.dispose();
+        await flush();
+        expect(messagesSnapshotCb).toBeUndefined();
+        expect(statuses()).toEqual([]);
+      });
+
+      it("drops the held report and closes the listener when the failure lands after dispose", async () => {
+        void transport.reserve(target);
+        transport.report(target, "stale");
+        transport.dispose();
+        expect(messagesSnapshotCb).toBeDefined();
+        await settle();
+        await flush();
+        expect(messagesSnapshotCb).toBeUndefined();
+        expect(statuses()).toEqual([]);
+      });
+    });
+
+    it("writes a report whose grant is known even after dispose has closed the listener", async () => {
+      jest.useFakeTimers();
+      void transport.reserve(target);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      transport.dispose();
+      jest.advanceTimersByTime(0);
+      expect(messagesSnapshotCb).toBeUndefined();
+      transport.report(target, "stale");
+      await settle();
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      jest.useRealTimers();
+    });
+
+    it("keeps a report already held when the reservation times out", async () => {
+      jest.useFakeTimers();
+      void transport.reserve(target);
+      transport.report(target, "stale");
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      emitMessages([user, reply, reservedDoc({ mayPresent: true })]);
+      await settle();
+      expect(statuses()).toEqual(["reserved", "stale"]);
+      jest.useRealTimers();
+    });
+
+    it("writes nothing on load for a directive reservation that has its final receipt or is unanswered", async () => {
+      emitMessages([user, reply, reservedDoc(),
+        { ...reservedDoc({ mayPresent: true, component: "d2" }), id: "a1:d2:s1:reserved" },
+        { id: "a1:d2:s1:final", data: { kind: "receipt", sourceMessageId: "a1", component: "d2", stepId: "s1", status: "rendered" } }]);
+      await settle();
+      expect(statuses()).toEqual([]);
+    });
+  });
+
+  describe("directives on the live channel", () => {
+    const user = { id: "u1", data: { kind: "user", text: "hi", activityId: 10, pageId: 3000, pageVisitId: "visit-1" } };
+    const kVisit = { pageVisitId: "visit-1", activityId: 10, pageId: 3000 };
+    const grant = (component: string, stepId = "") => ({
+      id: `a1:${component}:${stepId}:reserved`,
+      data: {
+        kind: "receipt", sourceMessageId: "a1", component, stepId, status: "reserved", mayPresent: true,
+        pageVisitId: "visit-1", activityId: 10, pageId: 3000,
+      },
+    });
+    const finals = () => messageAdds.filter(d => d.kind === "receipt" && d.status !== "reserved")
+      .map(d => `${d.component}${d.stepId ? `/${d.stepId}` : ""} ${d.status}`);
+    const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+    let transport: FirestoreTransport;
+    let presenter: DirectivePresenter;
+    let phone: MockInteractivePhone;
+    const highlight = (directiveId: string, targetId = "start"): ITutorDirective => ({
+      kind: "highlight",
+      highlight: {
+        label: directiveId, interactiveId: "wild", targetId, directiveId, basis: basisOf("wild")!, order: 0,
+      },
+    });
+    const present = (directives: ITutorDirective[]) =>
+      presenter.present({ replyId: "a1", visit: kVisit, needsReservation: true, directives });
+    const shows = () => phone.postsOf("showGuidanceStep").map(p => p.content.targetId);
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      phone = new MockInteractivePhone();
+      addHostedInteractive("wild", phone);
+      setHostedSupport("wild", { guidance: true });
+      phone.fakeMessage("guidanceTargets", {
+        targets: [{ id: "start", label: "Start", visible: true }, { id: "wind", label: "Wind", visible: true }],
+      });
+      transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      emitMessages([user]);
+      presenter = new DirectivePresenter(transport);
+    });
+    afterEach(() => {
+      presenter.dispose();
+      transport.dispose();
+      resetInteractiveHostForTests();
+      jest.useRealTimers();
+    });
+
+    it("shows the next highlight once a reservation goes unanswered for the reply timeout", async () => {
+      present([highlight("d1"), highlight("d2", "wind")]);
+      await settle();
+      expect(messageSetIds).toEqual(["a1:d1::reserved"]);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      await settle();
+      expect(messageSetIds).toEqual(["a1:d1::reserved", "a1:d2::reserved"]);
+      emitMessages([user, grant("d2")]);
+      await settle();
+      expect(shows()).toEqual(["wind"]);
+      emitMessages([user, grant("d2"), grant("d1")]);
+      await settle();
+      expect(finals()).toEqual(["d1 unavailable"]);
+      expect(shows()).toEqual(["wind"]);
+    });
+
+    it("ends a tour whose step's reservation goes unanswered for the reply timeout", async () => {
+      presenter.present({ replyId: "a1", visit: kVisit, needsReservation: true, directives: [{ kind: "tour", tour: {
+        tourId: "t1", basis: basisOf("wild")!, order: 0,
+        steps: [{ interactiveId: "wild", targetId: "start", text: "Start", advance: "button", receiptStepId: "s0" }],
+      } }] });
+      await settle();
+      expect(messageSetIds).toEqual(["a1:t1:s0:reserved"]);
+      expect(tourRunner.running).toBe(true);
+      jest.advanceTimersByTime(kReplyTimeoutMs);
+      await settle();
+      expect(tourRunner.running).toBe(false);
+      expect(shows()).toEqual([]);
+      emitMessages([user, grant("t1", "s0")]);
+      await settle();
+      expect(finals()).toEqual(["t1/s0 unavailable"]);
+    });
+
+    describe("when the panel unmounts during a highlight's reservation", () => {
+      const unmount = () => {
+        presenter.dispose();
+        transport.dispose();
+      };
+
+      it("writes stale once the grant arrives, and nothing more", async () => {
+        present([highlight("d1")]);
+        await settle();
+        unmount();
+        jest.advanceTimersByTime(0);
+        emitMessages([user, grant("d1")]);
+        await settle();
+        expect(finals()).toEqual(["d1 stale"]);
+        expect(messagesSnapshotCb).toBeUndefined();
+        expect(shows()).toEqual([]);
+      });
+
+      it("writes nothing for a grant that arrives after the reply timeout", async () => {
+        present([highlight("d1")]);
+        await settle();
+        unmount();
+        expect(messagesSnapshotCb).toBeDefined();
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        expect(messagesSnapshotCb).toBeUndefined();
+        emitMessages([user, grant("d1")]);
+        await settle();
+        expect(finals()).toEqual([]);
+      });
+
+      it("writes stale for a canceled tour's step once its grant arrives, though the cancel reports later", async () => {
+        presenter.present({ replyId: "a1", visit: kVisit, needsReservation: true, directives: [{ kind: "tour", tour: {
+          tourId: "t1", basis: basisOf("wild")!, order: 0,
+          steps: [{ interactiveId: "wild", targetId: "start", text: "Start", advance: "button", receiptStepId: "s0" }],
+        } }] });
+        await settle();
+        expect(messageSetIds).toEqual(["a1:t1:s0:reserved"]);
+        unmount();
+        await settle();
+        jest.advanceTimersByTime(0);
+        emitMessages([user, grant("t1", "s0")]);
+        await settle();
+        expect(finals()).toEqual(["t1/s0 stale"]);
+        expect(messagesSnapshotCb).toBeUndefined();
+      });
+
+      it("closes the listener when no report is held", async () => {
+        unmount();
+        jest.advanceTimersByTime(0);
+        expect(messagesSnapshotCb).toBeUndefined();
+      });
+    });
+  });
+
+  describe("interactive turns", () => {
+    const kTurnDocKeys = [
+      "kind", "text", "createdAt", "activityUrl", "activityId", "pageId", "pageVisitId",
+      "sequenceTitle", "activityTitle", "activityIndex", "activityCount",
+      "platform_id", "platform_user_id", "context_id", "resource_link_id",
+    ];
+    const target = (id: string) => ({ id, label: `Label ${id}`, visible: true });
+    let phone: MockInteractivePhone;
+    let warn: jest.SpyInstance;
+
+    // An interactive that has declared a target and pushed a context, so it is the typed turn's interactive.
+    const hostDeclaring = (id = "sim") => {
+      phone = new MockInteractivePhone();
+      addHostedInteractive(id, phone);
+      phone.fakeMessage("guidanceTargets", { targets: [target("start")] });
+      phone.fakeMessage("aiContext", { context: { wind: 3 } });
+    };
+    // A turn sent by the interactive through the AI manager, answered by the transport.
+    const startTurn = async (transport: FirestoreTransport, request: any) => {
+      const clear = setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+      phone.fakeMessage("startAiTurn", { requestId: 1, ...request });
+      await flush();
+      clear();
+      const answers = phone.postsOf("aiTurnStarted");
+      expect(answers).toHaveLength(1);
+      return answers[0].content;
+    };
+
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      resetInteractiveHostForTests();
+      warn.mockRestore();
+    });
+
+    describe("on the anonymous path", () => {
+      it("answers an interactive turn unavailable and writes nothing", async () => {
+        hostDeclaring();
+        const transport = makeTransport();
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat", text: "hi" }))
+          .toEqual({ requestId: 1, error: "unavailable" });
+        expect(messageAdds).toHaveLength(0);
+      });
+
+      it("writes a typed turn with no interactive map, even with a declaring interactive", async () => {
+        hostDeclaring();
+        const transport = makeTransport();
+        await transport.sendUserMessage("hi");
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0]).not.toHaveProperty("interactive");
+      });
+    });
+
+    describe("on a learner path", () => {
+      it("writes an interactive doc with exactly the turn's fields, at the id it answers as the turnId", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        const answer = await startTurn(transport,
+          { targetId: "help", replyTo: "interactive", text: "  why?  ", context: { wind: 4 } });
+        expect(messageAdds).toHaveLength(1);
+        const doc = messageAdds[0];
+        expect(answer).toEqual({ requestId: 1, turnId: messageSetIds[0] });
+        expect(Object.keys(doc).sort()).toEqual([...kTurnDocKeys, "replyTo", "targetId", "interactive"].sort());
+        expect(doc).toMatchObject({
+          kind: "interactive", text: "why?", replyTo: "interactive", targetId: "help", pageVisitId: "visit-1",
+        });
+        expect(Object.keys(doc.interactive).sort()).toEqual(["basis", "contextJson", "interactiveId", "targets"]);
+        expect(doc.interactive).toMatchObject({
+          interactiveId: "sim", targets: [target("start")], contextJson: JSON.stringify({ wind: 4 }),
+        });
+        // The turn's own context advanced the cursor before the basis was read.
+        expect(doc.interactive.basis.stateCursor).toBe("2");
+        expect(typeof doc.interactive.basis.stateEpoch).toBe("string");
+      });
+
+      it("writes a typed turn whose interactive's context cannot be written as JSON, without the context", async () => {
+        hostDeclaring();
+        const cyclic: any = { wind: 3 };
+        cyclic.self = cyclic;
+        phone.fakeMessage("aiContext", { context: cyclic });
+        const transport = makeLearnerTransport();
+        await transport.sendUserMessage("hi");
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive).toMatchObject({ interactiveId: "sim", targets: [target("start")] });
+        expect(messageAdds[0].interactive).not.toHaveProperty("contextJson");
+      });
+
+      it("writes a turn with no text as an empty text", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat" })).toHaveProperty("turnId");
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0]).toMatchObject({ kind: "interactive", text: "" });
+      });
+
+      it("refuses a turn while the recovery row shows, writing nothing", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+        emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat" }))
+          .toEqual({ requestId: 1, error: "refused" });
+        expect(messageAdds).toHaveLength(0);
+        transport.dispose();
+      });
+
+      // A turn whose fresh context is still unanswered when `during` runs.
+      const turnAwaitingContext = async (transport: FirestoreTransport, during: () => void) => {
+        setHostedSupport("sim", { aiConversation: true });
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
+        await flush();
+        const requests = phone.postsOf("getAiContext");
+        expect(requests).toHaveLength(1);
+        during();
+        phone.fakeMessage("aiContext", { context: { wind: 5 }, hostRequestId: requests[0].content.hostRequestId });
+        await flush();
+        const answers = phone.postsOf("aiTurnStarted");
+        expect(answers).toHaveLength(1);
+        return answers[0].content;
+      };
+
+      it("refuses a turn when the recovery row shows while it waits for the context", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+        const answer = await turnAwaitingContext(transport, () =>
+          emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } }));
+        expect(answer).toEqual({ requestId: 1, error: "refused" });
+        expect(messageAdds).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("fails a turn, writing nothing, when the interactive says hello again during the context wait", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        setHostedSupport("sim", { aiConversation: true });
+        const decision = transport.startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+        await flush();
+        expect(phone.postsOf("getAiContext")).toHaveLength(1);
+        addHostedInteractive("sim", phone);
+        setHostedSupport("sim", { aiConversation: true });
+        phone.fakeMessage("aiContext", { context: { wind: 5 } });
+        expect(await decision).toMatchObject({ error: "failed" });
+        expect(messageAdds).toHaveLength(0);
+      });
+
+      it("refuses a typed turn when the recovery row shows while it waits for the context", async () => {
+        hostDeclaring();
+        setHostedSupport("sim", { aiConversation: true });
+        const transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "hi" } }]);
+        const sent = transport.sendUserMessage("again");
+        const requests = phone.postsOf("getAiContext");
+        expect(requests).toHaveLength(1);
+        emitParent({ status: "error", delivery: { id: "d7", messageId: "u1", state: "unknown", code: "X" } });
+        phone.fakeMessage("aiContext", { context: { wind: 5 }, hostRequestId: requests[0].content.hostRequestId });
+        await expect(sent).rejects.toThrow(kSendWhileRecoveryOffered);
+        expect(messageAdds).toHaveLength(0);
+        transport.dispose();
+      });
+
+      it("answers failed, writing nothing, when the interactive is removed while the turn waits for its context",
+        async () => {
+          // Called directly: the AI manager posts no answer to an interactive that is gone.
+          hostDeclaring();
+          setHostedSupport("sim", { aiConversation: true });
+          const transport = makeLearnerTransport();
+          const answer = transport.startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+          expect(phone.postsOf("getAiContext")).toHaveLength(1);
+          removeHostedInteractive("sim");
+          expect(await answer).toEqual({ error: "failed", message: "The interactive is gone" });
+          expect(messageAdds).toHaveLength(0);
+        });
+
+      it("answers failed when the write is refused", async () => {
+        hostDeclaring();
+        rejectAdd = doc => doc.kind === "interactive";
+        const transport = makeLearnerTransport();
+        expect(await startTurn(transport, { targetId: "help", replyTo: "chat" })).toEqual({
+          requestId: 1, error: "failed", message: "Missing or insufficient permissions.",
+        });
+        expect(messageAdds).toHaveLength(0);
+      });
+
+      it("carries the typed turn's interactive on the user doc when there is one", async () => {
+        const transport = makeLearnerTransport();
+        addHostedInteractive("quiet", new MockInteractivePhone());
+        await transport.sendUserMessage("before");
+        hostDeclaring();
+        await transport.sendUserMessage("after");
+        expect(messageAdds).toHaveLength(2);
+        expect(messageAdds[0]).not.toHaveProperty("interactive");
+        expect(messageAdds[1]).toMatchObject({
+          kind: "user", text: "after",
+          interactive: { interactiveId: "sim", targets: [target("start")], contextJson: JSON.stringify({ wind: 3 }) },
+        });
+        expect(Object.keys(messageAdds[1]).sort()).toEqual([...kTurnDocKeys, "interactive"].sort());
+      });
+
+      it("leaves out a context over 16,384 characters, with a warning, and still writes the turn", async () => {
+        hostDeclaring();
+        const transport = makeLearnerTransport();
+        await startTurn(transport, { targetId: "help", replyTo: "chat", context: { text: "x".repeat(20000) } });
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive).not.toHaveProperty("contextJson");
+        expect(messageAdds[0].interactive.interactiveId).toBe("sim");
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("too large"));
+      });
+
+      it("writes the first 64 of 65 declared targets, with a warning", async () => {
+        hostDeclaring();
+        const targets = Array.from({ length: 65 }, (_, i) => target(`t${i}`));
+        phone.fakeMessage("guidanceTargets", { targets });
+        const transport = makeLearnerTransport();
+        await startTurn(transport, { targetId: "help", replyTo: "chat" });
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive.targets).toEqual(targets.slice(0, 64));
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("more than 64"));
+      });
+
+      it("writes a context holding nested arrays as a JSON string", async () => {
+        hostDeclaring();
+        const context = { grid: [[1, 2], [3, 4]], cells: [{ fire: [true, false] }] };
+        const transport = makeLearnerTransport();
+        await startTurn(transport, { targetId: "help", replyTo: "chat", context });
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive.contextJson).toBe(JSON.stringify(context));
+        expect(JSON.parse(messageAdds[0].interactive.contextJson)).toEqual(context);
+      });
+
+      it("writes a typed turn on the page visit it is written on, without the context, when the page changed while it waited",
+        async () => {
+          hostDeclaring();
+          setHostedSupport("sim", { aiConversation: true });
+          const transport = makeLearnerTransport();
+          const sent = transport.sendUserMessage("hi");
+          const requests = phone.postsOf("getAiContext");
+          expect(requests).toHaveLength(1);
+          live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+          phone.fakeMessage("aiContext", { context: { wind: 9 }, hostRequestId: requests[0].content.hostRequestId });
+          await sent;
+          expect(messageAdds).toHaveLength(1);
+          expect(messageAdds[0]).toMatchObject({ kind: "user", text: "hi", pageId: 2001, pageVisitId: "visit-2" });
+          expect(messageAdds[0]).not.toHaveProperty("interactive");
+        });
+
+      it("asks a supporting interactive for a fresh context before a typed turn", async () => {
+        hostDeclaring();
+        setHostedSupport("sim", { aiConversation: true });
+        const transport = makeLearnerTransport();
+        const sent = transport.sendUserMessage("hi");
+        const requests = phone.postsOf("getAiContext");
+        expect(requests).toHaveLength(1);
+        phone.fakeMessage("aiContext", { context: { wind: 9 }, hostRequestId: requests[0].content.hostRequestId });
+        await sent;
+        expect(messageAdds).toHaveLength(1);
+        expect(messageAdds[0].interactive.contextJson).toBe(JSON.stringify({ wind: 9 }));
+      });
+    });
+
+    describe("read back", () => {
+      const interactiveDoc = (data: any = {}) => ({
+        id: "i1", data: { kind: "interactive", text: "", replyTo: "chat", targetId: "help", ...data },
+      });
+
+      it("maps an interactive doc to a student turn marked as the interactive's", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([{ id: "u1", data: { kind: "user", text: "typed" } }, interactiveDoc({ text: "why?" })]);
+        const last = turns[turns.length - 1];
+        expect(last).toHaveLength(2);
+        expect(last[0]).not.toHaveProperty("fromInteractive");
+        expect(last[1]).toMatchObject({ id: "i1", sender: "user", text: "why?", fromInteractive: true });
+        transport.dispose();
+      });
+
+      it("waits for a reply to an interactive turn, and a reply naming it as its source answers it", () => {
+        const transport = makeLearnerTransport();
+        const states: ChatConversationState[] = [];
+        transport.subscribe(() => undefined, s => states.push(s));
+        emitMessages([interactiveDoc()]);
+        expect(states[states.length - 1].status).toBe("generating");
+        emitMessages([interactiveDoc(), { id: "a1", data: { kind: "assistant", userText: "Try it", sourceMessageId: "i1" } }]);
+        expect(states[states.length - 1].status).toBe("idle");
+        transport.dispose();
+      });
+    });
+
+    describe("the Help line", () => {
+      const silent = (sourceMessageId: string, extra: any = {}) =>
+        ({ id: "a1", data: { kind: "assistant", userText: null, sourceMessageId, ...extra } });
+      const help = (replyTo = "chat", text = "") =>
+        ({ id: "i1", data: { kind: "interactive", text, replyTo, targetId: "help", pageId: 2000 } });
+      const read = (docs: Array<{ id: string; data: any }>) => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages(docs);
+        transport.dispose();
+        expect(turns.length).toBeGreaterThan(0);
+        return turns[turns.length - 1];
+      };
+
+      it("follows a silent reply to a textless chat Help as a system turn that is not quiet", () => {
+        const turns = read([help(), silent("i1", { pageId: 2000 })]);
+        expect(turns.map(t => t.id)).toEqual(["i1", "a1-help-line"]);
+        expect(turns[1]).toEqual({ id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, pageId: 2000 });
+      });
+
+      it("treats a Help whose text is only whitespace as textless", () => {
+        expect(read([help("chat", "  "), silent("i1")]).map(t => t.id)).toEqual(["i1", "a1-help-line"]);
+      });
+
+      it("adds nothing after a silent reply to a typed turn", () => {
+        const turns = read([{ id: "u1", data: { kind: "user", text: "" } }, silent("u1")]);
+        expect(turns.map(t => t.id)).toEqual(["u1"]);
+      });
+
+      it("adds nothing after a silent reply to an interactive turn with text", () => {
+        expect(read([help("chat", "why?"), silent("i1")]).map(t => t.id)).toEqual(["i1"]);
+      });
+
+      it("adds nothing after a reply with an error code", () => {
+        expect(read([help(), silent("i1", { errorCode: "TEXT_REQUIRED" })]).map(t => t.id)).toEqual(["i1"]);
+      });
+
+      it("adds nothing after a reply with text", () => {
+        const turns = read([help(), { id: "a1", data: { kind: "assistant", userText: "Try it", sourceMessageId: "i1" } }]);
+        expect(turns.map(t => t.id)).toEqual(["i1", "a1"]);
+      });
+
+      it("marks the line an arrival when its reply arrives after the history, and never in the history", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()]);
+        emitMessages([help(), silent("i1")]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toEqual(
+          { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, arrival: true });
+        expect(read([help(), silent("i1")])[1]).not.toHaveProperty("arrival");
+      });
+
+      it("keeps the line of a historyOnly reply quiet, never an arrival", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()]);
+        emitMessages([help(), silent("i1", { historyOnly: true })]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toEqual(
+          { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, quiet: true });
+      });
+
+      it("reads the history from a server snapshot that only confirms the cache, so a later reply is an arrival", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        expect(messagesListenOptions).toEqual({ includeMetadataChanges: true });
+        emitMessages([help()], true);
+        const emitted = turns.length;
+        emitMessages([help()], false, true);
+        expect(turns).toHaveLength(emitted + 1);
+        emitMessages([help()], false, true);
+        expect(turns).toHaveLength(emitted + 1);
+        emitMessages([help(), silent("i1")]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toMatchObject({ id: "a1-help-line", arrival: true });
+      });
+
+      it("never marks a reply the server's history holds an arrival, after a cached snapshot without it", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()], true);
+        emitMessages([help(), silent("i1")]);
+        expect(turns[turns.length - 1][1]).not.toHaveProperty("arrival");
+        const help2 = { id: "i2", data: { ...help().data } };
+        const silent2 = { ...silent("i2"), id: "a2" };
+        emitMessages([help(), silent("i1"), help2, silent2]);
+        transport.dispose();
+        expect(turns[turns.length - 1][3]).toMatchObject({ id: "a2-help-line", arrival: true });
+      });
+
+      it("marks the line as answering an earlier turn when the student typed after the Help", () => {
+        const typed = { id: "u2", data: { kind: "user", text: "next" } };
+        const turns = read([help(), typed, silent("i1")]);
+        expect(turns.map(t => t.id)).toEqual(["i1", "u2", "a1-help-line"]);
+        expect(turns[2]).toMatchObject({ answersEarlier: true });
+        expect(read([help(), silent("i1")])[1]).not.toHaveProperty("answersEarlier");
+      });
+
+      it("never marks the quiet line of a Help that asked for the interactive an arrival", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help("interactive")]);
+        emitMessages([help("interactive"), silent("i1")]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toEqual(
+          { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, quiet: true });
+      });
+
+      it("shows the line once across snapshots and again, once, on a reload", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()]);
+        emitMessages([help(), silent("i1")]);
+        emitMessages([help(), silent("i1"), { id: "u2", data: { kind: "user", text: "next" } }]);
+        transport.dispose();
+        expect(turns[turns.length - 1].map(t => t.id)).toEqual(["i1", "a1-help-line", "u2"]);
+        expect(read([help(), silent("i1")]).map(t => t.id)).toEqual(["i1", "a1-help-line"]);
+      });
+    });
+
+    describe("replies", () => {
+      let transport: FirestoreTransport;
+      let turnId: string;
+      let turnDoc: { id: string; data: any };
+      let turns: ChatTurn[][];
+      let states: ChatConversationState[];
+      let sendReply: jest.SpyInstance;
+      const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+      const replies = () => phone.postsOf("aiReply").map(p => p.content);
+      const statuses = () => messageAdds.filter(d => d.kind === "receipt").map(d => d.status);
+      const lastTurns = () => turns[turns.length - 1];
+      // A parent error with an earlier message's delivery failure, which holds the queue until recovery.
+      const fenced = (errorCode: string) => ({
+        status: "error", errorCode, delivery: { id: `d-${errorCode}`, messageId: "earlier", state: "retryable", code: errorCode },
+      });
+      const reply = (extra: any = {}) =>
+        ({ id: "a1", data: { kind: "assistant", userText: "Because.", sourceMessageId: turnId, ...extra } });
+      const grant = (mayPresent: boolean) => ({
+        id: "a1-reserved",
+        data: {
+          kind: "receipt", sourceMessageId: "a1", component: "message", stepId: "", status: "reserved", mayPresent,
+          pageVisitId: "visit-1", activityId: 9, pageId: 2000,
+        },
+      });
+      const deliver = async (...docs: Array<{ id: string; data: any }>) => {
+        emitMessages([turnDoc, ...docs]);
+        await settle();
+      };
+      // An interactive turn started through the AI manager, on visit-1, with its reply surface.
+      const begin = async (replyTo = "interactive", text = "why?") => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        turns = [];
+        states = [];
+        transport.subscribe(t => turns.push(t), st => states.push(st));
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo, text, context: { wind: 4 } });
+        await settle();
+        const started = phone.postsOf("aiTurnStarted");
+        expect(started).toHaveLength(1);
+        turnId = started[0].content.turnId;
+        expect(messageAdds).toHaveLength(1);
+        turnDoc = { id: turnId, data: messageAdds[0] };
+        jest.advanceTimersByTime(0);
+        sendReply = jest.spyOn(aiManager, "sendReply");
+      };
+
+      beforeEach(() => { jest.useFakeTimers(); });
+      afterEach(() => {
+        transport.dispose();
+        sendReply?.mockRestore();
+        jest.useRealTimers();
+      });
+
+      it("sends a text reply once, with no receipt, and maps it as a quiet turn", async () => {
+        await begin();
+        await deliver(reply());
+        await deliver(reply());
+        expect(replies()).toEqual([{ turnId, text: "Because." }]);
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1"]);
+        expect(lastTurns()[1]).toMatchObject({ sender: "assistant", text: "Because.", quiet: true });
+        phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        expect(statuses()).toEqual([]);
+      });
+
+      it("maps a held reply that arrives while the panel is closed as a quiet turn, never waiting for the panel", async () => {
+        await begin();
+        expect(live.panelOpen).toBeFalsy();
+        await deliver();
+        await deliver(reply({ needsReservation: true }));
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1"]);
+        expect(lastTurns()[1]).toMatchObject({ sender: "assistant", quiet: true });
+        expect(lastTurns()[1].fromHistory).toBeUndefined();
+        expect(states.length).toBeGreaterThan(0);
+        expect(states.some(st => st.replyWaiting)).toBe(false);
+      });
+
+      it("sends a silent reply once as noReply", async () => {
+        await begin();
+        await deliver(reply({ userText: null }));
+        await deliver(reply({ userText: null }));
+        expect(replies()).toEqual([{ turnId, noReply: true }]);
+        expect(lastTurns().map(t => t.id)).toEqual([turnId]);
+      });
+
+      it("sends a silent reply to a Help as noReply and adds the Help line as a quiet turn", async () => {
+        await begin("interactive", "");
+        await deliver(reply({ userText: null }));
+        await deliver(reply({ userText: null }));
+        expect(replies()).toEqual([{ turnId, noReply: true }]);
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1-help-line"]);
+        expect(lastTurns()[1]).toMatchObject({ sender: "system", text: kHelpNoMessageLine, quiet: true });
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(statuses()).toEqual([]);
+      });
+
+      it("adds the Help line, not quiet, after a silent reply to a Help that asked for the chat", async () => {
+        await begin("chat", "");
+        await deliver(reply({ userText: null, needsReservation: true }));
+        expect(lastTurns().map(t => t.id)).toEqual([turnId, "a1-help-line"]);
+        expect(lastTurns()[1]).not.toHaveProperty("quiet");
+        expect(replies()).toEqual([]);
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(statuses()).toEqual([]);
+      });
+
+      it("sends failed, not noReply, for a reply with an error code, and writes no receipt", async () => {
+        await begin();
+        await deliver(reply({ userText: null, errorCode: "TEXT_REQUIRED", needsReservation: true }));
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "failed" }]);
+        expect(statuses()).toEqual([]);
+      });
+
+      it("sends timeout once when no reply arrives within the reply timeout, and nothing for a later one", async () => {
+        await begin();
+        jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+        await settle();
+        expect(replies()).toEqual([]);
+        jest.advanceTimersByTime(1);
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+        await deliver(reply());
+        expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+      });
+
+      it("sends failed once when the parent's error ends the turn", async () => {
+        await begin();
+        await deliver();
+        emitParent(fenced("X"));
+        emitParent(fenced("X"));
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "failed" }]);
+      });
+
+      it("keeps waiting through a parent error with no delivery, which the backend retries, and sends the reply", async () => {
+        await begin();
+        await deliver();
+        emitParent({ status: "error", errorCode: "X" });
+        await settle();
+        expect(replies()).toEqual([]);
+        emitParent({ status: "generating" });
+        await deliver(reply());
+        expect(replies()).toEqual([{ turnId, text: "Because." }]);
+      });
+
+      it("does not take an earlier turn's parent error as ending a new turn", async () => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        emitParent({ status: "error", errorCode: "X" });
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "again" });
+        await settle();
+        const started = phone.postsOf("aiTurnStarted");
+        expect(started).toHaveLength(1);
+        turnId = started[0].content.turnId;
+        turnDoc = { id: turnId, data: messageAdds[0] };
+        jest.advanceTimersByTime(0);
+        await deliver();
+        emitParent(fenced("X"));
+        await settle();
+        expect(replies()).toEqual([]);
+        emitParent({ status: "generating" });
+        emitParent(fenced("Y"));
+        await settle();
+        expect(replies()).toEqual([{ turnId, error: "failed" }]);
+      });
+
+      it.each([
+        ["", false],
+        [", after an earlier turn's error", true],
+      ])("sends failed for a parent error that lands before the turn's write is acknowledged%s", async (_case, earlier) => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        if (earlier) emitParent({ status: "error", errorCode: "W" });
+        let ack: () => void = () => undefined;
+        let pendingDoc: { id: string; data: any } | undefined;
+        holdSet = (id, doc) => {
+          pendingDoc = { id, data: doc };
+          return new Promise<void>(resolve => { ack = resolve; });
+        };
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+        await settle();
+        expect(pendingDoc).toBeDefined();
+        emitMessages([{ ...pendingDoc!, pending: true }]);
+        emitParent({ status: "generating" });
+        emitParent(fenced("X"));
+        await settle();
+        expect(replies()).toEqual([]);
+        ack();
+        await settle();
+        jest.advanceTimersByTime(0);
+        await settle();
+        expect(phone.postsOf("aiTurnStarted").map(p => p.content)).toEqual([{ requestId: 1, turnId: pendingDoc!.id }]);
+        expect(replies()).toEqual([{ turnId: pendingDoc!.id, error: "failed" }]);
+      });
+
+      it("sends failed for a parent error that lands before the turn's doc is first seen", async () => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        let ack: () => void = () => undefined;
+        let pendingDoc: { id: string; data: any } | undefined;
+        holdSet = (id, doc) => {
+          pendingDoc = { id, data: doc };
+          return new Promise<void>(resolve => { ack = resolve; });
+        };
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+        await settle();
+        emitParent({ status: "generating" });
+        emitParent(fenced("X"));
+        ack();
+        await settle();
+        jest.advanceTimersByTime(0);
+        emitMessages([pendingDoc!]);
+        await settle();
+        expect(replies()).toEqual([{ turnId: pendingDoc!.id, error: "failed" }]);
+      });
+
+      it("sends nothing for an in-flight unknown delivery while generating", async () => {
+        await begin();
+        await deliver();
+        emitParent({ status: "generating", delivery: { id: "d1", messageId: turnId, state: "unknown", code: "X" } });
+        await settle();
+        expect(replies()).toEqual([]);
+      });
+
+      it("shows a reply to a chat turn as an ordinary reply and sends it nowhere", async () => {
+        await begin("chat");
+        await deliver(reply());
+        expect(lastTurns()[1]).toMatchObject({ id: "a1", text: "Because." });
+        expect(lastTurns()[1].quiet).toBeUndefined();
+        jest.advanceTimersByTime(kReplyTimeoutMs);
+        await settle();
+        expect(sendReply).not.toHaveBeenCalled();
+        expect(replies()).toEqual([]);
+      });
+
+      it("presents the highlights of a reply that needs no reservation once the interactive has it", async () => {
+        const presented: any[] = [];
+        await begin();
+        transport.onReplyPresented(r => presented.push(r));
+        const directive = {
+          label: "Press Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+          basis: { stateEpoch: "e1", stateCursor: "1" }, order: 0,
+        };
+        await deliver(reply({ highlights: [directive] }));
+        expect(replies()).toEqual([{ turnId, text: "Because." }]);
+        expect(presented).toEqual([{
+          replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: false,
+          directives: [{ kind: "highlight", highlight: directive }],
+        }]);
+        expect(statuses()).toEqual([]);
+      });
+
+      describe("that need a reservation", () => {
+        const needs = () => reply({ needsReservation: true });
+
+        it("reserves the reply, sends it once granted, and writes rendered when it is shown", async () => {
+          await begin();
+          await deliver(needs());
+          expect(messageAdds.filter(d => d.kind === "receipt")).toEqual([{
+            kind: "receipt", createdAt: "SERVER_TS", sourceMessageId: "a1", component: "message", stepId: "",
+            status: "reserved", pageVisitId: "visit-1", activityId: 9, pageId: 2000, ...kLearnerOwner,
+          }]);
+          expect(messageSetIds).toContain("a1-reserved");
+          await deliver(needs(), { ...grant(true), data: { ...grant(true).data, mayPresent: undefined } });
+          expect(replies()).toEqual([]);
+          await deliver(needs(), grant(true));
+          await deliver(needs(), grant(true));
+          expect(replies()).toEqual([{ turnId, text: "Because." }]);
+          expect(lastTurns()[1]).toMatchObject({ id: "a1", quiet: true });
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          expect(statuses()).toEqual(["reserved", "rendered"]);
+          expect(messageSetIds).toContain("a1-final");
+        });
+
+        it("writes stale, sending failed, when the visit ends while the turn's write is acknowledged", async () => {
+          hostDeclaring();
+          transport = makeLearnerTransport();
+          turns = [];
+          transport.subscribe(t => turns.push(t), () => undefined);
+          let ack: () => void = () => undefined;
+          let pendingDoc: { id: string; data: any } | undefined;
+          holdSet = (id, doc) => {
+            if (doc.kind !== "interactive") return undefined;
+            pendingDoc = { id, data: doc };
+            return new Promise<void>(resolve => { ack = resolve; });
+          };
+          setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+          phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+          await settle();
+          turnId = pendingDoc!.id;
+          turnDoc = { ...pendingDoc!, pending: true } as any;
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          expect(statuses()).toEqual(["reserved"]);
+          live = { ...live, pageVisitId: "visit-2" };
+          ack();
+          await settle();
+          jest.advanceTimersByTime(0);
+          await settle();
+          expect(statuses()).toEqual(["reserved", "stale"]);
+          expect(replies()).toEqual([{ turnId, error: "failed" }]);
+        });
+
+        it("presents the reply once the interactive reports it shown, after its rendered", async () => {
+          const presented: any[] = [];
+          await begin();
+          transport.onReplyPresented(r => presented.push({ ...r, rendered: statuses().includes("rendered") }));
+          const directive = {
+            label: "Press Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+            basis: { stateEpoch: "e1", stateCursor: "1" }, order: 0,
+          };
+          await deliver(reply({ needsReservation: true, highlights: [directive] }), grant(true));
+          expect(replies()).toHaveLength(1);
+          expect(presented).toHaveLength(0);
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          expect(presented).toEqual([{
+            replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: true,
+            rendered: true, directives: [{ kind: "highlight", highlight: directive }],
+          }]);
+        });
+
+        it.each([
+          ["did not show", () => phone.fakeMessage("aiReplyStatus", { turnId, shown: false }), "unavailable"],
+          ["never reported", () => jest.advanceTimersByTime(kReplyTimeoutMs), "unknown"],
+        ])("does not present a reply the interactive %s", async (_, act, final) => {
+          const presented: any[] = [];
+          await begin();
+          transport.onReplyPresented(r => presented.push(r));
+          await deliver(needs(), grant(true));
+          expect(replies()).toHaveLength(1);
+          act();
+          expect(statuses()).toEqual([final]);
+          expect(presented).toHaveLength(0);
+        });
+
+        it("writes unavailable when the interactive reports the reply was not shown", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: false });
+          phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+          expect(statuses()).toEqual(["reserved", "unavailable"]);
+        });
+
+        it("sends failed and writes nothing more when the reservation is refused", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(false));
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          expect(replies()).toEqual([{ turnId, error: "failed" }]);
+          expect(statuses()).toEqual(["reserved"]);
+        });
+
+        it("reserves on the turn's visit, and writes stale and sends failed once granted after the visit changed",
+          async () => {
+            await begin();
+            live = { ...live, pageVisitId: "visit-2" };
+            transport.presentationChanged();
+            await deliver(needs());
+            expect(messageAdds.filter(d => d.kind === "receipt")).toHaveLength(1);
+            expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+            await deliver(needs(), { ...grant(true), data: { ...grant(true).data, mayPresent: undefined } });
+            expect(statuses()).toEqual(["reserved"]);
+            await deliver(needs(), grant(true));
+            expect(statuses()).toEqual(["reserved", "stale"]);
+            expect(replies()).toEqual([{ turnId, error: "failed" }]);
+          });
+
+        it("writes stale and sends failed once granted after the interactive reloaded", async () => {
+          await begin();
+          await deliver(needs());
+          addHostedInteractive("sim", phone);
+          await deliver(needs());
+          expect(statuses()).toEqual(["reserved"]);
+          await deliver(needs(), grant(true));
+          expect(statuses()).toEqual(["reserved", "stale"]);
+          expect(sendReply.mock.calls).toEqual([[turnId, { error: "failed" }]]);
+        });
+
+        it("sends timeout for a reservation unanswered at the reply timeout, and writes unavailable once granted",
+          async () => {
+            await begin();
+            await deliver(needs());
+            jest.advanceTimersByTime(kReplyTimeoutMs);
+            await settle();
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+            expect(statuses()).toEqual(["reserved"]);
+            await deliver(needs(), grant(true));
+            expect(statuses()).toEqual(["reserved", "unavailable"]);
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+          });
+
+        it("reserves a reply that arrives after the turn timed out, writes stale once granted, and sends nothing",
+          async () => {
+            await begin();
+            jest.advanceTimersByTime(kReplyTimeoutMs);
+            await settle();
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+            await deliver(needs());
+            expect(statuses()).toEqual(["reserved"]);
+            expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+            await deliver(needs(), grant(true));
+            await deliver(needs(), grant(true), { id: "a1-final", data: { ...grant(true).data, status: "stale" } });
+            expect(statuses()).toEqual(["reserved", "stale"]);
+            expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+          });
+
+        it("follows another tab's reservation when its own is refused at the same id", async () => {
+          await begin();
+          messageSetIds.push("a1-reserved");
+          await deliver(needs());
+          expect(statuses()).toEqual([]);
+          expect(replies()).toEqual([]);
+          await deliver(needs(), grant(true));
+          expect(replies()).toEqual([{ turnId, text: "Because." }]);
+          jest.advanceTimersByTime(kVisitEndSettleMs);
+          expect(warn).not.toHaveBeenCalled();
+        });
+
+        it("writes unavailable when the interactive no longer takes the reply", async () => {
+          await begin();
+          sendReply.mockReturnValue(false);
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          expect(sendReply).toHaveBeenCalledTimes(1);
+          expect(statuses()).toEqual(["reserved", "unavailable"]);
+        });
+
+        it("writes unknown when no status arrives within the reply timeout, and nothing for a later status",
+          async () => {
+            await begin();
+            await deliver(needs());
+            await deliver(needs(), grant(true));
+            jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+            expect(statuses()).toEqual(["reserved"]);
+            jest.advanceTimersByTime(1);
+            expect(statuses()).toEqual(["reserved", "unknown"]);
+            phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
+            expect(statuses()).toEqual(["reserved", "unknown"]);
+          });
+
+        it("writes unknown when the page visit changes before the status, but not when the panel opens or closes",
+          async () => {
+            await begin();
+            await deliver(needs());
+            await deliver(needs(), grant(true));
+            live = { ...live, panelOpen: true };
+            transport.presentationChanged();
+            live = { ...live, panelOpen: false };
+            transport.presentationChanged();
+            expect(statuses()).toEqual(["reserved"]);
+            live = { ...live, pageVisitId: "visit-2" };
+            transport.presentationChanged();
+            expect(statuses()).toEqual(["reserved", "unknown"]);
+          });
+
+        it("writes unknown when the interactive reloads before the status", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          addHostedInteractive("sim", phone);
+          expect(statuses()).toEqual(["reserved", "unknown"]);
+        });
+
+        it("writes unknown on unsubscribe while the status is awaited", async () => {
+          await begin();
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          transport.dispose();
+          expect(statuses()).toEqual(["reserved", "unknown"]);
+        });
+
+        it("sends a reply kept only for the history as noReply, with no reservation, receipt or directives", async () => {
+          await begin();
+          const presented: unknown[] = [];
+          transport.onReplyPresented(r => presented.push(r));
+          await deliver(reply({ needsReservation: true, historyOnly: true, highlights: [{
+            label: "Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+            basis: { stateEpoch: "e1", stateCursor: "0" }, order: 0,
+          }] }));
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          expect(statuses()).toEqual([]);
+          expect(presented).toEqual([]);
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+        });
+
+        it("reserves nothing for a reply kept only for the history that arrives after the turn timed out", async () => {
+          await begin();
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          await deliver(reply({ needsReservation: true, historyOnly: true }));
+          expect(statuses()).toEqual([]);
+          expect(replies()).toEqual([{ turnId, error: "timeout" }]);
+        });
+
+        it("sends a silent reply as noReply with no reservation, receipt or timer", async () => {
+          await begin();
+          await deliver(reply({ userText: null, needsReservation: true }));
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+          jest.advanceTimersByTime(kReplyTimeoutMs);
+          await settle();
+          expect(statuses()).toEqual([]);
+          expect(replies()).toEqual([{ turnId, noReply: true }]);
+        });
+
+        describe("to a turn this tab did not start", () => {
+          beforeEach(() => { installFakeLocks(); });
+          afterEach(() => { removeFakeLocks(); });
+
+          it("leaves it to the tab holding the turn's visit, then reserves it there, writes stale and sends nothing",
+            async () => {
+              await begin();
+              const releaseOther = holdVisitLock("visit-1");
+              await settle();
+              transport.dispose();
+              live = { ...live, pageVisitId: "visit-2" };
+              const other = makeLearnerTransport();
+              const otherTurns: ChatTurn[][] = [];
+              other.subscribe(t => otherTurns.push(t), () => undefined);
+              await deliver(needs());
+              expect(statuses()).toEqual([]);
+              expect(otherTurns[otherTurns.length - 1][1]).toMatchObject({ id: "a1", quiet: true });
+              releaseOther();
+              await settle();
+              jest.advanceTimersByTime(kVisitEndSettleMs);
+              await settle();
+              expect(statuses()).toEqual(["reserved"]);
+              expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+              await deliver(needs(), grant(true));
+              await settle();
+              expect(statuses()).toEqual(["reserved", "stale"]);
+              expect(sendReply).not.toHaveBeenCalled();
+              other.dispose();
+            });
+
+          it("writes unknown for a granted reservation with no final receipt once the turn's visit ends", async () => {
+            const releaseOther = holdVisitLock("visit-1");
+            await settle();
+            live = { ...live, pageVisitId: "visit-2" };
+            hostDeclaring();
+            transport = makeLearnerTransport();
+            transport.subscribe(() => undefined, () => undefined);
+            turnId = "t1";
+            turnDoc = {
+              id: "t1",
+              data: {
+                kind: "interactive", text: "why?", replyTo: "interactive", targetId: "help",
+                pageVisitId: "visit-1", activityId: 9, pageId: 2000,
+              },
+            };
+            await deliver(needs(), grant(true));
+            expect(statuses()).toEqual([]);
+            releaseOther();
+            await settle();
+            jest.advanceTimersByTime(kVisitEndSettleMs);
+            await settle();
+            expect(statuses()).toEqual(["unknown"]);
+            expect(messageAdds.filter(d => d.kind === "receipt")[0]).toMatchObject({ pageVisitId: "visit-1" });
+            expect(messageSetIds).toEqual(["a1-final"]);
+          });
+        });
+      });
+
+      // With the real AI manager, a reply that arrives with the turn's own write still reaches the
+      // interactive after the manager has acknowledged the turn.
+      it("posts a reply delivered with the turn's write after aiTurnStarted", async () => {
+        hostDeclaring();
+        transport = makeLearnerTransport();
+        transport.subscribe(() => undefined, () => undefined);
+        afterSet = (id, doc) => emitMessages([
+          { id, data: doc }, { id: "a1", data: { kind: "assistant", userText: "Right away.", sourceMessageId: id } },
+        ]);
+        setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+        await settle();
+        jest.advanceTimersByTime(0);
+        await settle();
+        const posted = phone.posts.filter(p => p.message === "aiTurnStarted" || p.message === "aiReply");
+        expect(posted.map(p => p.message)).toEqual(["aiTurnStarted", "aiReply"]);
+        expect(posted[1].content).toEqual({ turnId: posted[0].content.turnId, text: "Right away." });
+      });
+    });
+  });
+
+  describe("event observation on logs", () => {
+    let phone: MockInteractivePhone;
+    let warn: jest.SpyInstance;
+    const pushRun = (run: any, context: any = { wind: 1 }) => phone.fakeMessage("aiContext", { context, run });
+    const kRunning = { state: "running", runId: "r1" };
+    const kCompleted = { state: "ended", runId: "r1", endReason: "completed" };
+    const quiet = {
+      current: true, runActive: true, completedRun: false, learnerRequestActive: false, typing: false,
+      guidanceActive: false,
+    };
+    const clean = { collectionActive: true, unknownPeriods: false, dropped: 0 };
+    const log = async (transport: FirestoreTransport, extra: any = {}) => {
+      const before = messageAdds.length;
+      transport.forwardLog({ interactive_id: "sim", interactive_url: "u", action: "changed", ...extra });
+      await flush();
+      expect(messageAdds).toHaveLength(before + 1);
+      return messageAdds[before];
+    };
+    const learner = () => {
+      const transport = makeLearnerTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      return transport;
+    };
+
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      phone = new MockInteractivePhone();
+      addHostedInteractive("sim", phone);
+      setHostedSupport("sim", { aiConversation: true, guidance: true });
+    });
+    afterEach(() => {
+      resetInteractiveHostForTests();
+      warn.mockRestore();
+      jest.useRealTimers();
+    });
+
+    it("writes the observation, run id and completeness on a learner's log from an interactive with a run", async () => {
+      pushRun(kRunning);
+      const transport = learner();
+      const doc = await log(transport);
+      expect(doc).toMatchObject({ kind: "log", interactive_id: "sim", action: "changed" });
+      expect(doc.observation).toEqual(quiet);
+      expect(doc.runId).toBe("r1");
+      expect(doc.completeness).toEqual(clean);
+      expect(doc).not.toHaveProperty("interactive");
+      transport.dispose();
+    });
+
+    it("writes no run id for an idle run", async () => {
+      pushRun({ state: "idle" });
+      const transport = learner();
+      const doc = await log(transport);
+      expect(doc.observation).toMatchObject({ runActive: false, completedRun: false });
+      expect(doc).not.toHaveProperty("runId");
+      expect(doc.completeness).toEqual(clean);
+      transport.dispose();
+    });
+
+    it("writes a log from an interactive with no run, or a run id the rules would refuse, with none of it", async () => {
+      const transport = learner();
+      const plain = await log(transport);
+      pushRun({ state: "running", runId: "r".repeat(129) });
+      const tooLong = await log(transport);
+      [plain, tooLong].forEach(doc => {
+        expect(doc).toMatchObject({ kind: "log", interactive_id: "sim" });
+        ["observation", "runId", "completeness", "interactive"].forEach(key => expect(doc).not.toHaveProperty(key));
+      });
+      expect(warn).toHaveBeenCalledWith("run id from sim is too long to send");
+      transport.dispose();
+    });
+
+    it("writes none of it on the anonymous path, even after a completed run", async () => {
+      pushRun(kCompleted);
+      const transport = makeTransport();
+      transport.subscribe(() => undefined, () => undefined);
+      const doc = await log(transport);
+      expect(doc).toMatchObject({ kind: "log", interactive_id: "sim", run_key: "run-key-123456" });
+      ["observation", "runId", "completeness", "interactive"].forEach(key => expect(doc).not.toHaveProperty(key));
+      transport.dispose();
+    });
+
+    it("reads typing from the live context when the log is written", async () => {
+      pushRun(kRunning);
+      const transport = learner();
+      live = { ...live, typing: true };
+      expect((await log(transport)).observation).toEqual({ ...quiet, typing: true });
+      live = { ...live, typing: false };
+      expect((await log(transport)).observation).toEqual(quiet);
+      transport.dispose();
+    });
+
+    it("follows a running tour", async () => {
+      pushRun(kRunning);
+      const transport = learner();
+      void tourRunner.start({
+        tourId: "t1", steps: [{ interactiveId: "sim", targetId: "start", text: "Press Start", advance: "button" }],
+      });
+      expect((await log(transport)).observation.guidanceActive).toBe(true);
+      tourRunner.cancel();
+      expect((await log(transport)).observation.guidanceActive).toBe(false);
+      transport.dispose();
+    });
+
+    it("carries the interactive's map, from its latest context and without asking for one, after a completed run", async () => {
+      phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+      pushRun(kCompleted, { burned: 40 });
+      const transport = learner();
+      const doc = await log(transport);
+      expect(doc.observation).toMatchObject({ runActive: false, completedRun: true });
+      expect(doc.interactive).toEqual({
+        interactiveId: "sim", basis: { stateEpoch: expect.any(String), stateCursor: "1" },
+        targets: [{ id: "start", label: "Start", visible: true }], contextJson: JSON.stringify({ burned: 40 }),
+      });
+      expect(phone.postsOf("getAiContext")).toHaveLength(0);
+      pushRun({ state: "ended", runId: "r1", endReason: "reset" });
+      expect(await log(transport)).not.toHaveProperty("interactive");
+      transport.dispose();
+    });
+
+    it("reads the run when a coalesced log is written, not when the interactive sent it", async () => {
+      jest.useFakeTimers();
+      pushRun(kRunning);
+      const transport = learner();
+      transport.setLogForwarding(true);
+      forwardInteractiveLog({ logData: { action: "SimulationEnded" }, interactiveId: "sim", interactiveUrl: "u" });
+      pushRun(kCompleted);
+      expect(messageAdds).toHaveLength(0);
+      jest.advanceTimersByTime(kLogCoalesceMs);
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ action: "SimulationEnded", runId: "r1" });
+      expect(messageAdds[0].observation).toMatchObject({ runActive: false, completedRun: true });
+      expect(messageAdds[0]).toHaveProperty("interactive");
+      transport.dispose();
+    });
+
+    describe("a log still queued when its interactive goes", () => {
+      const queue = (action = "SimulationEnded") =>
+        forwardInteractiveLog({ logData: { action }, interactiveId: "sim", interactiveUrl: "u" });
+      const logs = () => messageAdds.filter(d => d.kind === "log");
+      let transport: FirestoreTransport;
+      beforeEach(() => {
+        jest.useFakeTimers();
+        pushRun(kCompleted);
+        transport = learner();
+        transport.setLogForwarding(true);
+      });
+      afterEach(() => transport.dispose());
+
+      it("is written at once, with its observation and map, when the interactive is removed", () => {
+        queue();
+        removeHostedInteractive("sim");
+        expect(logs()).toHaveLength(1);
+        expect(logs()[0]).toMatchObject({ action: "SimulationEnded", runId: "r1" });
+        expect(logs()[0].observation).toMatchObject({ completedRun: true });
+        expect(logs()[0].interactive).toMatchObject({ interactiveId: "sim" });
+        jest.advanceTimersByTime(kLogCoalesceMs);
+        expect(logs()).toHaveLength(1);
+      });
+
+      it("is written at once, with its observation and no gap, when the interactive reloads its own page", () => {
+        queue();
+        addHostedInteractive("sim", new MockInteractivePhone());
+        expect(logs()).toHaveLength(1);
+        expect(logs()[0].observation).toMatchObject({ completedRun: true });
+        expect(logs()[0].completeness).toEqual(clean);
+      });
+
+      it("leaves a new log with the same key to its own window after a reload", () => {
+        queue();
+        jest.advanceTimersByTime(1000);
+        addHostedInteractive("sim", phone);
+        pushRun(kCompleted);
+        expect(logs()).toHaveLength(1);
+        jest.advanceTimersByTime(1000);
+        queue();
+        jest.advanceTimersByTime(kLogCoalesceMs - 1);
+        expect(logs()).toHaveLength(1);
+        jest.advanceTimersByTime(1);
+        expect(logs()).toHaveLength(2);
+      });
+
+      it("writes only the removed interactive's log, leaving another's to its window", () => {
+        addHostedInteractive("other", new MockInteractivePhone());
+        queue();
+        forwardInteractiveLog({ logData: { action: "SimulationEnded" }, interactiveId: "other", interactiveUrl: "u" });
+        removeHostedInteractive("sim");
+        expect(logs().map(d => d.interactive_id)).toEqual(["sim"]);
+        jest.advanceTimersByTime(kLogCoalesceMs);
+        expect(logs().map(d => d.interactive_id)).toEqual(["sim", "other"]);
+      });
+
+      it("writes nothing when a transport that is not the registered sink is disposed", () => {
+        const other = learner();
+        queue();
+        other.dispose();
+        expect(logs()).toHaveLength(0);
+        jest.advanceTimersByTime(kLogCoalesceMs);
+        expect(logs()).toHaveLength(1);
+      });
+
+      it("is written, with its observation, when the transport is disposed first", () => {
+        queue();
+        transport.dispose();
+        expect(logs()).toHaveLength(1);
+        expect(logs()[0].observation).toMatchObject({ completedRun: true });
+        expect(logs()[0].interactive).toMatchObject({ interactiveId: "sim" });
+      });
+    });
+
+    describe("completeness", () => {
+      beforeEach(() => pushRun(kRunning));
+
+      it("marks a forwarding gap on its own page visit only, and starts the next visit clean", async () => {
+        const transport = learner();
+        transport.noteForwardingGap();
+        expect((await log(transport)).completeness).toEqual({ ...clean, unknownPeriods: true });
+        expect((await log(transport, { pageVisitId: "visit-0" })).completeness).toEqual(clean);
+        live = { ...live, pageVisitId: "visit-2" };
+        expect((await log(transport)).completeness).toEqual(clean);
+        transport.dispose();
+      });
+
+      it("marks a second hello for a hosted interactive as a gap, and not a first hello", async () => {
+        const transport = learner();
+        addHostedInteractive("other", new MockInteractivePhone());
+        expect((await log(transport)).completeness).toEqual(clean);
+        phone = new MockInteractivePhone();
+        addHostedInteractive("sim", phone);
+        pushRun(kRunning);
+        expect((await log(transport)).completeness).toEqual({ ...clean, unknownPeriods: true });
+        live = { ...live, pageVisitId: "visit-2" };
+        expect((await log(transport)).completeness).toEqual(clean);
+        transport.dispose();
+      });
+
+      it("marks the Reset button's reload as a gap", async () => {
+        const transport = learner();
+        noteHostedReload("sim");
+        expect((await log(transport)).completeness).toEqual({ ...clean, unknownPeriods: true });
+        transport.dispose();
+      });
+
+      it("stops listening for reloads once disposed", async () => {
+        const transport = learner();
+        transport.dispose();
+        noteHostedReload("sim");
+        expect((await log(transport)).completeness).toEqual(clean);
+      });
+
+      it("never throws to its caller when the doc cannot be built, and counts the log as dropped", async () => {
+        const transport = learner();
+        const observe = jest.spyOn(observation, "observe").mockImplementationOnce(() => { throw new Error("bad run"); });
+        expect(() => transport.forwardLog({ interactive_id: "sim", interactive_url: "u", action: "bad" })).not.toThrow();
+        await flush();
+        expect(messageAdds).toHaveLength(0);
+        expect(warn).toHaveBeenCalledWith("[chat] log forward failed:", "bad run");
+        expect((await log(transport)).completeness).toEqual({ ...clean, dropped: 1 });
+        observe.mockRestore();
+        transport.dispose();
+      });
+
+      it("counts the visit's log writes that failed", async () => {
+        const transport = learner();
+        rejectAdd = doc => doc.kind === "log" && doc.action === "refused";
+        transport.forwardLog({ interactive_id: "sim", interactive_url: "u", action: "refused" });
+        await flush();
+        expect(messageAdds).toHaveLength(0);
+        expect((await log(transport)).completeness).toEqual({ ...clean, dropped: 1 });
+        live = { ...live, pageVisitId: "visit-2" };
+        expect((await log(transport)).completeness).toEqual(clean);
+        transport.dispose();
+      });
+    });
+
+    describe("learnerRequestActive", () => {
+      const sent = async (transport: FirestoreTransport) => {
+        await transport.sendUserMessage("why?");
+        expect(messageSetIds).toHaveLength(1);
+        const id = messageSetIds[0];
+        emitMessages([{ id, data: { kind: "user", text: "why?", pageVisitId: "visit-1" } }]);
+        return id;
+      };
+
+      // An interactive without AI support answers no request for a fresh context, so a typed turn never waits.
+      beforeEach(() => {
+        setHostedSupport("sim", { aiConversation: false });
+        pushRun(kRunning);
+      });
+
+      it("is active from a typed turn's write until its reply, and is written on the log", async () => {
+        const transport = learner();
+        expect(transport.learnerRequestActive()).toBe(false);
+        const id = await sent(transport);
+        expect(transport.learnerRequestActive()).toBe(true);
+        expect((await log(transport)).observation.learnerRequestActive).toBe(true);
+        emitMessages([
+          { id, data: { kind: "user", text: "why?", pageVisitId: "visit-1" } },
+          { id: "a1", data: { kind: "assistant", userText: "Look again.", sourceMessageId: id } },
+        ]);
+        expect(transport.learnerRequestActive()).toBe(false);
+        expect((await log(transport)).observation.learnerRequestActive).toBe(false);
+        transport.dispose();
+      });
+
+      it("ends with a reply that answers a later doc, since one reply may answer several", async () => {
+        const transport = learner();
+        const id = await sent(transport);
+        emitMessages([
+          { id, data: { kind: "user", text: "why?", pageVisitId: "visit-1" } },
+          { id: "l1", data: { kind: "log", action: "changed", pageVisitId: "visit-1" } },
+        ]);
+        expect(transport.learnerRequestActive()).toBe(true);
+        emitMessages([
+          { id, data: { kind: "user", text: "why?", pageVisitId: "visit-1" } },
+          { id: "l1", data: { kind: "log", action: "changed", pageVisitId: "visit-1" } },
+          { id: "a1", data: { kind: "assistant", userText: "Look again.", sourceMessageId: "l1" } },
+        ]);
+        expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+
+      it("is active from the moment the write starts", async () => {
+        const transport = learner();
+        let during: boolean | undefined;
+        afterSet = () => { during = transport.learnerRequestActive(); };
+        await transport.sendUserMessage("why?");
+        expect(during).toBe(true);
+        transport.dispose();
+      });
+
+      it("is not active for a turn whose write failed", async () => {
+        const transport = learner();
+        rejectAdd = doc => doc.kind === "user";
+        await expect(transport.sendUserMessage("why?")).rejects.toThrow();
+        expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+
+      it("ends with a parent error that carries a delivery, but not with one that was already there", async () => {
+        const fenced = {
+          status: "error", errorCode: "HTTP_429",
+          delivery: { id: "d1", messageId: "earlier", state: "retryable", code: "HTTP_429" },
+        };
+        const transport = learner();
+        emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+        await sent(transport);
+        emitParent(fenced);
+        expect(transport.learnerRequestActive()).toBe(true);
+        emitParent({ status: "generating" });
+        expect(transport.learnerRequestActive()).toBe(true);
+        emitParent(fenced);
+        expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+
+      it("stays active through a parent error with no delivery, which the backend retries with the next doc", async () => {
+        const transport = learner();
+        await sent(transport);
+        emitParent({ status: "generating" });
+        emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+        expect(transport.learnerRequestActive()).toBe(true);
+        expect((await log(transport)).observation.learnerRequestActive).toBe(true);
+        transport.dispose();
+      });
+
+      it("ends with the latest delivery for it that the recovery row offers, not an in-flight unknown", async () => {
+        const transport = learner();
+        const id = await sent(transport);
+        emitParent({ status: "generating", delivery: { id: "d1", messageId: id, state: "unknown", code: "REQUEST_PENDING" } });
+        expect(transport.learnerRequestActive()).toBe(true);
+        emitParent({ status: "idle", delivery: { id: "d2", messageId: "other", state: "failed", code: "X" } });
+        expect(transport.learnerRequestActive()).toBe(true);
+        emitParent({ status: "idle", delivery: { id: "d3", messageId: id, state: "retryable", code: "HTTP_429" } });
+        expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+
+      it("ends when the reply timeout passes", async () => {
+        jest.useFakeTimers();
+        const transport = learner();
+        await sent(transport);
+        jest.advanceTimersByTime(kReplyTimeoutMs - 1);
+        expect(transport.learnerRequestActive()).toBe(true);
+        jest.advanceTimersByTime(1);
+        expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+
+      it("is active for an interactive's turn until its reply", async () => {
+        setHostedSupport("sim", { aiConversation: true });
+        const transport = learner();
+        const clear = setTurnHandler((interactiveId, req) => transport.startInteractiveTurn(interactiveId, req));
+        phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat", text: "", context: {} });
+        await flush();
+        clear();
+        expect(messageSetIds).toHaveLength(1);
+        const id = messageSetIds[0];
+        expect(transport.learnerRequestActive()).toBe(true);
+        emitMessages([
+          { id, data: { kind: "interactive", text: "", replyTo: "chat", pageVisitId: "visit-1" } },
+          { id: "a1", data: { kind: "assistant", userText: "Try the wind.", sourceMessageId: id } },
+        ]);
+        expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+    });
+  });
+
+  describe("the save before a turn", () => {
+    // What happened, in order: each save request, each answer write's commit and each turn doc's write.
+    let events: string[];
+    // An interactive whose save starts an answer write that commits when `commit` is called.
+    const savingInteractive = (refId: string) => {
+      const answer = { commit: () => undefined as void };
+      registerStateSaver(refId, () => {
+        events.push(`save ${refId}`);
+        trackAnswerWrite(new Promise<void>(resolve => {
+          answer.commit = () => { events.push(`commit ${refId}`); resolve(); };
+        }));
+        return Promise.resolve();
+      });
+      return answer;
+    };
+    const learnerSaving = (on = true) => {
+      const transport = makeLearnerTransport();
+      transport.setSaveBeforeTurn(on);
+      return transport;
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      events = [];
+      afterSet = (id, doc) => events.push(`write ${doc.kind}`);
+      addHostedInteractive("sim", new MockInteractivePhone());
+    });
+    afterEach(() => {
+      clearAnswerSavesForTests();
+      resetInteractiveHostForTests();
+      jest.useRealTimers();
+    });
+
+    it.each([
+      ["the interactive reloads", () => addHostedInteractive("sim", new MockInteractivePhone())],
+      ["the page visit changes", () => { live = { ...live, pageVisitId: "visit-2" }; }],
+    ])("fails an interactive turn, writing nothing, when %s during the save wait", async (_case, during) => {
+      savingInteractive("q1");
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat", context: {} });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(["save q1"]);
+      during();
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs);
+      expect(await decision).toMatchObject({ error: "failed" });
+      expect(messageAdds).toHaveLength(0);
+    });
+
+    it("writes a typed turn only after every interactive saved and its answer write committed", async () => {
+      const first = savingInteractive("q1");
+      const second = savingInteractive("q2");
+      const sent = learnerSaving().sendUserMessage("hi");
+      await jest.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(["save q1", "save q2"]);
+      first.commit();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(messageAdds).toHaveLength(0);
+      second.commit();
+      await sent;
+      expect(events).toEqual(["save q1", "save q2", "commit q1", "commit q2", "write user"]);
+    });
+
+    it("writes an interactive turn only after the answer write committed", async () => {
+      const answer = savingInteractive("q1");
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(messageAdds).toHaveLength(0);
+      answer.commit();
+      expect(await decision).toHaveProperty("turnId");
+      expect(events).toEqual(["save q1", "commit q1", "write interactive"]);
+    });
+
+    it("writes the turn at 2 s when a save never answers", async () => {
+      registerStateSaver("q1", () => new Promise<void>(() => undefined));
+      const sent = learnerSaving().sendUserMessage("hi");
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      await sent;
+      expect(events).toEqual(["write user"]);
+    });
+
+    it("writes the turn at 2 s when an answer write never commits", async () => {
+      savingInteractive("q1");
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await decision).toHaveProperty("turnId");
+      expect(events).toEqual(["save q1", "write interactive"]);
+    });
+
+    // The turn's interactive supports fresh contexts and never answers one, while a save never answers either.
+    const contextAndSaveUnanswered = () => {
+      const phone = new MockInteractivePhone();
+      addHostedInteractive("sim", phone);
+      phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+      phone.fakeMessage("aiContext", { context: { wind: 3 } });
+      setHostedSupport("sim", { aiConversation: true });
+      registerStateSaver("q1", () => new Promise<void>(() => undefined));
+      return phone;
+    };
+
+    it("waits for a typed turn's context and the saves together, 2 s in all", async () => {
+      const phone = contextAndSaveUnanswered();
+      const sent = learnerSaving().sendUserMessage("hi");
+      expect(phone.postsOf("getAiContext")).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      await sent;
+      expect(events).toEqual(["write user"]);
+    });
+
+    it("writes a typed turn without the context when its interactive reloads while the saves run", async () => {
+      const phone = contextAndSaveUnanswered();
+      const sent = learnerSaving().sendUserMessage("hi");
+      const requests = phone.postsOf("getAiContext");
+      expect(requests).toHaveLength(1);
+      phone.fakeMessage("aiContext", { context: { wind: 9 }, hostRequestId: requests[0].content.hostRequestId });
+      await jest.advanceTimersByTimeAsync(0);
+      addHostedInteractive("sim", new MockInteractivePhone());
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs);
+      await sent;
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ kind: "user", text: "hi", pageVisitId: "visit-1" });
+      expect(messageAdds[0]).not.toHaveProperty("interactive");
+    });
+
+    it("waits for an interactive turn's context and the saves together, 2 s in all", async () => {
+      const phone = contextAndSaveUnanswered();
+      const decision = learnerSaving().startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" });
+      expect(phone.postsOf("getAiContext")).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs - 1);
+      expect(messageAdds).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await decision).toHaveProperty("turnId");
+      expect(events).toEqual(["write interactive"]);
+    });
+
+    it("writes the turn at once when a save or an answer write fails", async () => {
+      registerStateSaver("q1", () => Promise.reject(new Error("Some items on this page did not save")));
+      registerStateSaver("q2", () => {
+        trackAnswerWrite(Promise.reject(new Error("permission-denied")));
+        return Promise.resolve();
+      });
+      await learnerSaving().sendUserMessage("hi");
+      expect(events).toEqual(["write user"]);
+    });
+
+    it("asks for no save, and writes at once, when it is off", async () => {
+      savingInteractive("q1");
+      await learnerSaving(false).sendUserMessage("hi");
+      expect(await learnerSaving(false).startInteractiveTurn("sim", { targetId: "help", replyTo: "chat" }))
+        .toHaveProperty("turnId");
+      expect(events).toEqual(["write user", "write interactive"]);
+    });
+
+    it("writes a typed turn only after the answer doc a save starts has been written", async () => {
+      const transport = learnerSaving();
+      transport.setAnswerForwarding(true);
+      let land: () => void = () => undefined;
+      holdAdd = doc => doc.kind === "answer"
+        ? new Promise<void>(resolve => { land = () => { events.push("write answer"); resolve(); }; })
+        : undefined;
+      registerStateSaver("q1", () => {
+        events.push("save q1");
+        prepareAnswerForward(openResponse("hi"), {}, "q1")?.();
+        return Promise.resolve();
+      });
+      const sent = transport.sendUserMessage("hi");
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(events).toEqual(["save q1"]);
+      land();
+      await sent;
+      expect(events).toEqual(["save q1", "write answer", "write user"]);
+      transport.dispose();
+    });
+
+    it("asks for no save, and writes at once, on the anonymous path", async () => {
+      savingInteractive("q1");
+      const transport = makeTransport();
+      transport.setSaveBeforeTurn(true);
+      await transport.sendUserMessage("hi");
+      expect(events).toEqual(["write user"]);
+    });
+  });
+
+  describe("answer docs", () => {
+    let transports: FirestoreTransport[];
+    const learner = () => {
+      const transport = makeLearnerTransport();
+      transports.push(transport);
+      return transport;
+    };
+    const authoredChoices = { choices: [{ id: 1, content: "A", correct: true }, { id: 2, content: "B", correct: false }] };
+    const multipleChoice: IExportableAnswerMetadata = {
+      type: "multiple_choice_answer", id: "answer-1", question_id: "managed_interactive_q1", question_type: "multiple_choice",
+      answer: { choice_ids: ["1", "2"] }, answer_text: "(correct) A, B", submitted: null,
+      report_state: "{\"interactiveState\":\"{}\"}",
+    };
+
+    beforeEach(() => { transports = []; });
+    afterEach(() => {
+      transports.forEach(transport => transport.dispose());
+      clearAnswerSavesForTests();
+    });
+
+    it("writes B10's fields, with the chosen choices' text and nothing else of the saved answer", async () => {
+      learner().setAnswerForwarding(true);
+      prepareAnswerForward(multipleChoice, authoredChoices, "q1")?.();
+      await flush();
+      expect(messageAdds).toEqual([{
+        kind: "answer", createdAt: "SERVER_TS", activityId: 9, pageId: 2000, pageVisitId: "visit-1", ...kLearnerOwner,
+        activityUrl: kActivityUrl, refId: "q1", answerText: "A, B", cleared: false,
+      }]);
+      expect(JSON.stringify(messageAdds)).not.toContain("correct");
+    });
+
+    it("writes an emptied answer as cleared, with no answerText", async () => {
+      await learner().writeAnswer({ refId: "q1", pageId: 2000, pageVisitId: "visit-1", cleared: true });
+      expect(messageAdds).toEqual([{
+        kind: "answer", createdAt: "SERVER_TS", activityId: 9, pageId: 2000, pageVisitId: "visit-1", ...kLearnerOwner,
+        activityUrl: kActivityUrl, refId: "q1", cleared: true,
+      }]);
+    });
+
+    it("is the answer sink only while it is on, and only on a learner path", () => {
+      const forwards = () => prepareAnswerForward(openResponse("hi"), {}, "q1") !== undefined;
+      const transport = learner();
+      expect(forwards()).toBe(false);
+      transport.setAnswerForwarding(true);
+      expect(forwards()).toBe(true);
+      transport.setAnswerForwarding(false);
+      expect(forwards()).toBe(false);
+      transport.setAnswerForwarding(true);
+      transport.dispose();
+      expect(forwards()).toBe(false);
+      const anonymous = makeTransport();
+      transports.push(anonymous);
+      anonymous.setAnswerForwarding(true);
+      expect(forwards()).toBe(false);
+    });
+
+    it("logs a refused answer write and changes nothing else", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      rejectAdd = doc => doc.kind === "answer";
+      learner().setAnswerForwarding(true);
+      prepareAnswerForward(openResponse("hi"), {}, "q1")?.();
+      await flush();
+      expect(messageAdds).toHaveLength(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("answer doc not written"), expect.any(String));
+      warn.mockRestore();
     });
   });
 });

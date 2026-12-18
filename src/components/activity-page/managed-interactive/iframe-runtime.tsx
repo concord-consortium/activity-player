@@ -37,11 +37,22 @@ import { useInert } from "../../../utilities/use-inert";
 import { applyOverrides } from "../../../utilities/url-overrides/state";
 import { GateEvent } from "../../../utilities/disabled-questions";
 import { QuestionGateReporter } from "./question-gate-reporter";
+import {
+  addHostedInteractive, noteHostedReload, removeHostedInteractive, setHostedSupport
+} from "../../interactive-host/interactive-host";
+import { registerStateSaver } from "../../interactive-host/answer-saves";
 
 import "./iframe-runtime.scss";
 
 const kDefaultHeight = 300;
 const kInteractiveStateRequestTimeout = 20000; // ms
+
+interface IStateRequest {
+  promise: Promise<void>;
+  unloading: boolean;
+  settle: () => void;
+  timedOut?: boolean;
+}
 
 const getListenerTypes = (textDecorationHandlerInfo: ITextDecorationHandlerInfo): Array<{type: string}> => {
   const { eventListeners } = textDecorationHandlerInfo;
@@ -110,6 +121,8 @@ interface IProps {
   disabled?: boolean;
   /** Set for a gating item: receives its gate events. */
   onQuestionGateEvent?: (event: GateEvent) => void;
+  /** Asks the interactive to save before each turn; set for interactives that save answers. */
+  saveBeforeTurn?: boolean;
 }
 
 // these are managed outside of the component to persist across component unmount/mount cycles
@@ -130,10 +143,10 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     setSendCustomMessage, setNavigation, iframeTitle, portalData, answerMetadata, interactiveInfo,
     showDeleteDataButton, setAspectRatio, setHeightFromInteractive, feedback, log,
     iframeRef: externalIframeRef, beforeSentinelRef, afterSentinelRef, onFocusTransportReady, disabled = false,
-    onQuestionGateEvent } = props;
+    onQuestionGateEvent, saveBeforeTurn } = props;
 
   const [reloadCount, setReloadCount] = useState<number>(0);
-  const iframePhoneTimeout = useRef<number|undefined>(undefined);
+  const unregisterStateSaver = useRef<() => void>();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   // Stable composed ref so the iframe isn't detached/reattached every render
   // (which would churn focus-trap wiring); see useCompositeRef.
@@ -148,10 +161,11 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
   const setInteractiveStateRef = useRef<((state: any) => void)>(setInteractiveState);
   setInteractiveStateRef.current = setInteractiveState;
   const linkedInteractivesRef = useRef(linkedInteractives?.length ? { linkedInteractives } : { linkedInteractives: [] });
-  const interactiveStateRequest = {
-    promise: useRef<Promise<void>>(),
-    resolveAndCleanup: useRef<() => void>(),
-  };
+  // Posted getInteractiveState requests not yet answered, oldest first. The interactive answers them in order,
+  // so a request that timed out stays until its late answer arrives, which then cannot settle a later one. An
+  // answer carries no request id, so if the interactive never answers a request, each later answer settles the
+  // request before it, until the interactive sends its state on its own (on each change) or reloads.
+  const stateRequests = useRef<IStateRequest[]>([]);
   // The latest interactive state, sent by every initInteractive. The interactiveState listener updates it,
   // Clear & start over clears it, and a url change takes the parent's, which includes saves made elsewhere.
   const currentInteractiveState = useRef<any>(withoutLegacyNoChange(initialInteractiveState));
@@ -179,6 +193,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
       // Every "hello" comes from a client waiting for initInteractive, even on an existing connection.
       startedPhoneRef.current = undefined;
+      settleStateRequests();
 
       // An anonymous run has no portal data in context: use what initializeAnonymousDB stored, else
       // work it out from the URL.
@@ -187,6 +202,9 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
       pubSubManager.addInteractive(id, phone);
       jobManager.addInteractive(id, phone, buildJobContext(id, runPortalData));
+      addHostedInteractive(id, phone);
+      unregisterStateSaver.current?.();
+      unregisterStateSaver.current = saveBeforeTurn ? registerStateSaver(id, () => saveStateRef.current()) : undefined;
 
       // Just to add some type checking to phone post (ServerMessage).
       const post = (type: ServerMessage, data: any) => phone.post(type, data);
@@ -208,9 +226,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
           // save the current interactive state with a new timestamp
           setInteractiveStateRef.current(currentInteractiveState.current);
         }
-        if (interactiveStateRequest.promise.current) {
-          interactiveStateRequest.resolveAndCleanup.current?.();
-        }
+        stateRequests.current[0]?.settle();
       });
       addListener("height", (newHeight: number) => {
         setHeightFromInteractive(newHeight);
@@ -228,9 +244,10 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
           phoneRef.current.post("decorateContent", textDecorationInfo);
         }
         // iframe-phone allows a single listener per message, and iframe-runtime
-        // owns "supportedFeatures". Forward the focus-protocol capability to the
-        // FocusManager from here instead of letting it add a competing listener.
+        // owns "supportedFeatures". Forward the capabilities the FocusManager and the
+        // guidance and AI managers need from here instead of letting them add competing listeners.
         focusManagerRef.current?.notifyCapability(!!features.focusProtocol);
+        setHostedSupport(id, features);
         gateReporter?.supportedFeatures(features, currentInteractiveState.current != null);
       });
       addListener("navigation", (options: INavigationOptions) => {
@@ -412,6 +429,12 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
           questionGating: {
             version: "1.0.0"
           },
+          aiConversation: {
+            version: "1.0.0"
+          },
+          guidance: {
+            version: "1.0.0"
+          },
           domain: window.location.hostname
         },
         authoredState,
@@ -522,6 +545,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     // Cleanup.
     return () => {
       disposed = true;
+      settleStateRequests();
       // Unregister all components that were proxied through this iframe handler so
       // we don't leave dangling registered components and so the current component is
       // silenced if it is being read when the iframe unloads
@@ -533,6 +557,9 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
 
       pubSubManager.removeInteractive(id);
       jobManager.removeInteractive(id);
+      removeHostedInteractive(id);
+      unregisterStateSaver.current?.();
+      unregisterStateSaver.current = undefined;
       firebaseJobExecutor.removeInteractive(id);
 
       if (focusManagerRef.current) {
@@ -557,48 +584,53 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     });
   }, []);
 
+  const saveInteractiveStateBeforeClose = (options?: IGetInteractiveState) => {
+    // An iframe that never loaded an interactive has no state to request, and nothing
+    // would arrive to resolve the request, so it would time out and report a save failure.
+    const phone = phoneRef.current;
+    if (!phone || startedPhoneRef.current !== phone) return Promise.resolve();
+    const pending = stateRequests.current.filter(r => !r.timedOut);
+    const last = pending[pending.length - 1];
+    // A request already pending answers this one, unless this one is the first to tell the interactive it is
+    // unloading: that is answered only by the response after the pending ones.
+    if (last && (!options?.unloading || pending.some(r => r.unloading))) return last.promise;
+    phone.post("getInteractiveState", options);
+    let settle: () => void = () => undefined;
+    const promise = new Promise<void>((resolve, reject) => {
+      const remove = () => {
+        window.clearTimeout(timer);
+        stateRequests.current = stateRequests.current.filter(r => r !== entry);
+      };
+      const timer = window.setTimeout(() => {
+        const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
+        console.error(msg);
+        entry.timedOut = true;
+        reject(msg);
+      }, kInteractiveStateRequestTimeout);
+      settle = () => { remove(); resolve(); };
+    });
+    const entry: IStateRequest = { promise, unloading: !!options?.unloading, settle };
+    stateRequests.current = [...stateRequests.current, entry];
+    return promise;
+  };
+  // Nothing will answer the requests a replaced or reloaded interactive was asked, so they are settled.
+  const settleStateRequests = () => {
+    [...stateRequests.current].forEach(r => r.settle());
+  };
+  const saveStateRef = useRef(saveInteractiveStateBeforeClose);
+  saveStateRef.current = saveInteractiveStateBeforeClose;
+
   useImperativeHandle(ref, () => ({
-    saveInteractiveStateBeforeClose: (options?: IGetInteractiveState) => {
-      // An iframe that never loaded an interactive has no state to request, and nothing
-      // would arrive to resolve the request, so it would time out and report a save failure.
-      const phone = phoneRef.current;
-      if (!phone || startedPhoneRef.current !== phone) return Promise.resolve();
-      if (!interactiveStateRequest.promise.current) {
-        phone.post("getInteractiveState", options);
-        interactiveStateRequest.promise.current = new Promise<void>((resolve, reject) => {
-          const cleanup = () => {
-            interactiveStateRequest.promise.current = undefined;
-            interactiveStateRequest.resolveAndCleanup.current = undefined;
-          };
-          interactiveStateRequest.resolveAndCleanup.current = () => {
-            resolve();
-            cleanup();
-          };
-          iframePhoneTimeout.current = window.setTimeout(() => {
-              if (interactiveStateRequest.promise.current) {
-                const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
-                console.error(msg);
-                reject(msg);
-                cleanup();
-              }
-            }, kInteractiveStateRequestTimeout);
-          });
-      }
-      return interactiveStateRequest.promise.current;
-    },
+    saveInteractiveStateBeforeClose,
     getIframeElement: () => iframeRef.current,
   }));
 
   const handleResetButtonClick = (event: any) => {
     if (accessibilityClick(event) && confirm("Are you sure you want to clear your work and start over on this item?")) {
-      if (iframePhoneTimeout.current) {
-        clearTimeout(iframePhoneTimeout.current);
-        iframePhoneTimeout.current = undefined;
-      }
       phoneRef.current?.disconnect();
       setInteractiveStateRef.current(null);
-      setInteractiveState(null);
       currentInteractiveState.current = undefined;
+      noteHostedReload(id);
       // incrementing reloadCount modifies the iframe's key, causing the iframe to reload.
       setReloadCount(reloadCount + 1);
     }

@@ -43,6 +43,20 @@ $page-sidebar-parked-right: -500px;
     border-radius: 50%;
     background: $cc-orange;
   }
+
+  // Larger and white with an orange ring, so it never reads as the typing dot.
+  .chat-launcher-reply {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: white;
+    box-shadow: 0 0 0 2px $cc-orange;
+  }
+}
+
+.chat-launcher-status {
+  @include visually-hidden;
 }
 
 // ---- Panel (shown when open) -------------------------------------------------------------------

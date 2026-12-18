@@ -31,6 +31,9 @@ class Chat {
   getDebugBody() {
     return cy.get("[data-cy=chat-debug-body]");
   }
+  getDebugRows() {
+    return cy.get("[data-cy=chat-row-debug]");
+  }
   getUserRows() {
     return cy.get("[data-cy=chat-row-user]");
   }
