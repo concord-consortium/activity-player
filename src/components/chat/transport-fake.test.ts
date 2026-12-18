@@ -333,7 +333,7 @@ describe("FakeAssistantTransport", () => {
 
     it.each([
       ["before its reply is composed", 0, []],
-      ["while its reservation is pending", 1, kReplyRows],
+      ["while its reservation is pending", 1, [...kReplyRows, "Receipt: message none unknown"]],
     ])("fails a turn when the transport is unsubscribed %s", async (_when, ticks, rows) => {
       phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
       await flush();

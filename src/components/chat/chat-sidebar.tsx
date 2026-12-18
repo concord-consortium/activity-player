@@ -20,9 +20,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Activity, Page } from "../../types";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatDebugMode, resolveChatDebugMode } from "../../utilities/chat-flag";
-import { Chat, ChatDividerLabel, kUnlistedPageLabel } from "./chat";
+import { Chat, ChatDividerLabel, kUnlistedPageLabel, visibleChatTurns } from "./chat";
 import { useChat } from "./use-chat";
-import { ChatTransport, DebugTransport } from "./transport";
+import { ChatTransport, ChatTurn, DebugTransport } from "./transport";
 import { FakeAssistantTransport } from "./transport-fake";
 import { holdVisitLock } from "./visit-locks";
 import { FirestoreTransport } from "./transport-firestore";
@@ -72,6 +72,10 @@ export const outlineDividerLabel = (outline: ChatOutlineActivity[]): ChatDivider
   const pageLabel = `${pageIndex + 1}${pageName ? `: ${pageName}` : ""}`;
   return withActivity ? `Activity ${activityIndex + 1}: ${activity.name}, page ${pageLabel}` : `Page ${pageLabel}`;
 };
+
+// A turn the launcher's dot counts as a reply until the panel is opened.
+const isUnreadable = (turn: ChatTurn) =>
+  (turn.sender === "assistant" || !!turn.arrival) && turn.variant !== "debug" && !turn.quiet && !turn.fromHistory;
 
 export const ChatSidebar: React.FC<IProps> = (props) => {
   const debugMode = resolveChatDebugMode();
@@ -177,26 +181,30 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
   const header = "Ask the Tutor";
   const chat = useChat({ transport, header });
 
-  // A reply that arrives while the panel is closed stays unread until the panel opens. A held reply is
-  // unread only while it waits, so one that turns quiet first clears the dot.
-  const lastReplyId = useMemo(() => {
-    for (let i = chat.turns.length - 1; i >= 0; i--) {
-      const turn = chat.turns[i];
-      if ((turn.sender === "assistant" || turn.arrival) && turn.variant !== "debug" && !turn.quiet && !turn.fromHistory) {
-        return turn.id;
-      }
-    }
-    return undefined;
-  }, [chat.turns]);
-  const seenReplyId = useRef(lastReplyId);
+  const multiActivity = outline.length > 1;
+  const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
+  const [view, setView] = useState<ChatView>(initialView);
+  const views = match?.studentCanChooseView ? chatViews(multiActivity) : [initialView];
+  const dividerLabel = useMemo(() => outlineDividerLabel(outline), [outline]);
+  const current = useMemo(
+    () => (typeof activityId === "number" ? { activityId, pageId: page.id } : undefined), [activityId, page.id]);
+
+  // A reply that arrives while the panel is closed stays unread until the panel opens, when the panel's
+  // view shows it. A held reply is unread only while it waits, so one that turns quiet first clears the dot.
+  const shownTurns = useMemo(
+    () => visibleChatTurns(chat.turns, offeringConversation ? view : undefined, current),
+    [chat.turns, offeringConversation, view, current]);
+  const seenReplies = useRef<Set<string>>();
+  if (!seenReplies.current) seenReplies.current = new Set(chat.turns.filter(isUnreadable).map(t => t.id));
   const [replyUnread, setReplyUnread] = useState(false);
   useEffect(() => { setReplyUnread(false); }, [transport]);
   useEffect(() => {
-    const arrived = lastReplyId !== seenReplyId.current;
-    seenReplyId.current = lastReplyId;
+    const seen = seenReplies.current ?? new Set<string>();
+    const arrived = shownTurns.some(t => isUnreadable(t) && !seen.has(t.id));
+    chat.turns.forEach(t => { if (isUnreadable(t)) seen.add(t.id); });
     if (open) setReplyUnread(false);
-    else if (arrived && lastReplyId) setReplyUnread(true);
-  }, [lastReplyId, open]);
+    else if (arrived) setReplyUnread(true);
+  }, [chat.turns, shownTurns, open]);
   const unread = !open && (replyUnread || !!chat.state.replyWaiting);
 
   // Interactive logs are forwarded while the panel is open, and for the life of the transport when
@@ -222,13 +230,6 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     return () => transport.setAnswerForwarding?.(false);
   }, [transport, uploadInteractiveState]);
 
-  const multiActivity = outline.length > 1;
-  const initialView = shownView(match?.view ?? kChatDefaultView, multiActivity);
-  const [view, setView] = useState<ChatView>(initialView);
-  const views = match?.studentCanChooseView ? chatViews(multiActivity) : [initialView];
-  const dividerLabel = useMemo(() => outlineDividerLabel(outline), [outline]);
-  const current = useMemo(
-    () => (typeof activityId === "number" ? { activityId, pageId: page.id } : undefined), [activityId, page.id]);
   const viewProps = offeringConversation
     ? { view, views, onViewChange: setView, current, dividerLabel }
     : {};

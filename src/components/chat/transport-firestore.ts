@@ -363,7 +363,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         this.messagesAttempts = 0;
         this.messagesReadError = false;
         this.update();
-        this.historyRead = true;
+        // A snapshot from the cache may hold only part of the history, so the history is read once the server's is.
+        if (!snapshot.metadata.fromCache) this.historyRead = true;
       },
       err => this.onMessagesError(err)
     );
@@ -1071,13 +1072,18 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
 
   async sendUserMessage(text: string): Promise<void> {
     if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
-    const base = this.turnDocBase("user");
+    const { pageVisitId } = this.opts.getLive();
     // The anonymous path's rules deny the `interactive` map.
     const interactiveId = this.opts.path.kind === "learner" ? turnInteractive() : undefined;
-    const [interactive] = await Promise.all([
+    const [built] = await Promise.all([
       interactiveId ? buildTurnInteractive(interactiveId) : undefined, this.prepareTurn(),
     ]);
     if (this.recoveryOffered) throw new Error(kSendWhileRecoveryOffered);
+    // The turn is written on the page visit current now; the interactive's context goes with it only if it
+    // was built on that visit and on the interactive's current basis.
+    const base = this.turnDocBase("user");
+    const interactive = built && interactiveId && base.pageVisitId === pageVisitId
+      && basisOf(interactiveId)?.stateEpoch === built.basis.stateEpoch ? built : undefined;
     const ref = this.messagesRef().doc();
     this.addLearnerRequest(ref.id);
     try {

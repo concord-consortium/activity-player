@@ -142,6 +142,18 @@ describe("interactive host", () => {
       noteInteractiveActivity("b");
       expect(turnInteractive()).toBe("b");
     });
+
+    it("is the one active last when both were active in the same millisecond", () => {
+      const a = new MockPhone();
+      const b = new MockPhone();
+      addHostedInteractive("a", a);
+      addHostedInteractive("b", b);
+      a.fakeMessage("aiContext", { context: { wind: 1 } });
+      b.fakeMessage("aiContext", { context: { wind: 2 } });
+      expect(turnInteractive()).toBe("b");
+      a.fakeMessage("aiContext", { context: { wind: 3 } });
+      expect(turnInteractive()).toBe("a");
+    });
   });
 
   it("forwards each supported feature to its own manager", async () => {

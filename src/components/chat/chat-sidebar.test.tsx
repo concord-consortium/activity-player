@@ -2,6 +2,7 @@ import React from "react";
 import { act, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ChatOutlineActivity, ChatSidebar, outlineDividerLabel } from "./chat-sidebar";
 import { ChatIdentity } from "./chat-eligibility";
+import { ChatView } from "./chat-contract";
 import { getChatLogSink, unregisterChatLogSink } from "./chat-log-forwarder";
 import { AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
 import { FirestoreTransport, FirestoreTransportOptions } from "./transport-firestore";
@@ -747,8 +748,9 @@ describe("ChatSidebar on the live path", () => {
     const kOpenName = "Open activity tutor chat";
     const kUnreadName = "Open activity tutor chat, new reply";
     const kAnnouncement = "New reply from the tutor";
-    const question: ChatTurn = { id: "u1", sender: "user", text: "Why?" };
-    const answer: ChatTurn = { id: "a1", sender: "assistant", text: "Because." };
+    const here = { activityId: 9, pageId: page1.id };
+    const question: ChatTurn = { id: "u1", sender: "user", text: "Why?", ...here };
+    const answer: ChatTurn = { id: "a1", sender: "assistant", text: "Because.", ...here };
     const send = (turns: ChatTurn[]) => act(() => { emitTurns(turns); });
     const waiting = (replyWaiting: boolean) =>
       act(() => { emitState({ status: "idle", recoveryOffered: false, replyWaiting }); });
@@ -766,8 +768,8 @@ describe("ChatSidebar on the live path", () => {
       expect(launcher()).toHaveAttribute("aria-label", kUnreadName);
     };
     const close = () => act(() => { fireEvent.click(screen.getByTestId("chat-close")); });
-    const mount = async (props: ILiveProps = {}) => {
-      mockMatch.mockResolvedValue(match({ view: "activity" }));
+    const mount = async (props: ILiveProps = {}, view: ChatView = "activity") => {
+      mockMatch.mockResolvedValue(match({ view }));
       const result = render(liveSidebar(props));
       await settle();
       return result;
@@ -805,11 +807,23 @@ describe("ChatSidebar on the live path", () => {
     });
 
     it("sets the dot for a system line that arrives as a reply does, and not for other system lines", async () => {
-      const line: ChatTurn = { id: "a1-help-line", sender: "system", text: "Nothing new to add yet." };
+      const line: ChatTurn = { id: "a1-help-line", sender: "system", text: "Nothing new to add yet.", ...here };
       await mount();
       send([question, line, { ...line, id: "n1", arrival: true, quiet: true }]);
       expectRead();
       send([question, line, { ...line, id: "n1", arrival: true, quiet: true }, { ...line, id: "n2", arrival: true }]);
+      expectUnread();
+    });
+
+    it("sets no dot for a reply the panel's page view hides, and none for a page change that shows it", async () => {
+      const { rerender } = await mount({}, "page");
+      const there = { ...answer, id: "a2", pageId: page2.id };
+      send([question, there]);
+      expectRead();
+      rerender(liveSidebar({ p: page2 }));
+      await settle();
+      expectRead();
+      send([question, there, { ...answer, id: "a3", pageId: page2.id }]);
       expectUnread();
     });
 

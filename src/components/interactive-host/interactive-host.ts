@@ -15,7 +15,7 @@ export interface IHostedInteractive {
   id: string;                 // ref_id
   epoch: string;
   cursor: number;
-  lastActiveAt: number;       // last context or log, for picking a chat turn's interactive
+  lastActiveAt: number;       // order of the last context or log, for picking a chat turn's interactive
   guidance: boolean;          // supportedFeatures.guidance since its last hello
 }
 
@@ -36,7 +36,8 @@ let turnHandler: AiTurnHandler | undefined;
 let tourStepGate: GuidanceTourStepCheck | undefined;
 
 const changed = () => listeners.forEach(l => l());
-const touch = (id: string) => { const e = interactives.get(id); if (e) e.lastActiveAt = Date.now(); };
+let activityCount = 0;
+const touch = (id: string) => { const e = interactives.get(id); if (e) e.lastActiveAt = ++activityCount; };
 
 export const guidanceManager = new GuidanceManager({
   onTargetsChange: changed,

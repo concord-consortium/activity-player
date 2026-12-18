@@ -72,6 +72,7 @@ const deliver = async () => {
   const docs = [...written, ...backend];
   act(() => {
     messagesCb?.({
+      metadata: { fromCache: false },
       forEach: (fn: (d: any) => void) =>
         docs.forEach(d => fn({ id: d.id, data: () => d.data, metadata: { hasPendingWrites: false } })),
     });

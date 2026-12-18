@@ -184,7 +184,10 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     const replyId = this.push({ sender: "assistant", text: replyText, quiet: true });
     const target: IReceiptTarget = { replyId, component: "message", stepId: "", visit };
     await this.reserve(target);
-    if (this.disposed) return void aiManager.sendReply(turnId, { error: "failed" });
+    if (this.disposed) {
+      this.report(target, "unknown");
+      return void aiManager.sendReply(turnId, { error: "failed" });
+    }
     if (visit.pageVisitId !== this.currentPageVisitId() || basisOf(interactiveId)?.stateEpoch !== epoch) {
       this.report(target, "stale");
       return void aiManager.sendReply(turnId, { error: "failed" });

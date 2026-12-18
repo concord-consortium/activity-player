@@ -131,8 +131,9 @@ const makeTransport = (path: ChatPath = kAnonymousPath,
 });
 const makeLearnerTransport = () => makeTransport(kLearnerPath, kLearnerOwner);
 
-const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>) => {
+const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>, fromCache = false) => {
   messagesSnapshotCb?.({
+    metadata: { fromCache },
     forEach: (fn: (d: any) => void) =>
       docs.forEach(d => fn({
         id: d.id,
@@ -2321,6 +2322,22 @@ describe("FirestoreTransport", () => {
         expect(JSON.parse(messageAdds[0].interactive.contextJson)).toEqual(context);
       });
 
+      it("writes a typed turn on the page visit it is written on, without the context, when the page changed while it waited",
+        async () => {
+          hostDeclaring();
+          setHostedSupport("sim", { aiConversation: true });
+          const transport = makeLearnerTransport();
+          const sent = transport.sendUserMessage("hi");
+          const requests = phone.postsOf("getAiContext");
+          expect(requests).toHaveLength(1);
+          live = { pageId: 2001, pageVisitId: "visit-2", hints: kHints };
+          phone.fakeMessage("aiContext", { context: { wind: 9 }, hostRequestId: requests[0].content.hostRequestId });
+          await sent;
+          expect(messageAdds).toHaveLength(1);
+          expect(messageAdds[0]).toMatchObject({ kind: "user", text: "hi", pageId: 2001, pageVisitId: "visit-2" });
+          expect(messageAdds[0]).not.toHaveProperty("interactive");
+        });
+
       it("asks a supporting interactive for a fresh context before a typed turn", async () => {
         hostDeclaring();
         setHostedSupport("sim", { aiConversation: true });
@@ -2428,6 +2445,20 @@ describe("FirestoreTransport", () => {
         transport.dispose();
         expect(turns[turns.length - 1][1]).toEqual(
           { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, quiet: true });
+      });
+
+      it("never marks a reply the server's history holds an arrival, after a cached snapshot without it", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        emitMessages([help()], true);
+        emitMessages([help(), silent("i1")]);
+        expect(turns[turns.length - 1][1]).not.toHaveProperty("arrival");
+        const help2 = { id: "i2", data: { ...help().data } };
+        const silent2 = { ...silent("i2"), id: "a2" };
+        emitMessages([help(), silent("i1"), help2, silent2]);
+        transport.dispose();
+        expect(turns[turns.length - 1][3]).toMatchObject({ id: "a2-help-line", arrival: true });
       });
 
       it("marks the line as answering an earlier turn when the student typed after the Help", () => {
@@ -3493,6 +3524,21 @@ describe("FirestoreTransport", () => {
       await jest.advanceTimersByTimeAsync(1);
       await sent;
       expect(events).toEqual(["write user"]);
+    });
+
+    it("writes a typed turn without the context when its interactive reloads while the saves run", async () => {
+      const phone = contextAndSaveUnanswered();
+      const sent = learnerSaving().sendUserMessage("hi");
+      const requests = phone.postsOf("getAiContext");
+      expect(requests).toHaveLength(1);
+      phone.fakeMessage("aiContext", { context: { wind: 9 }, hostRequestId: requests[0].content.hostRequestId });
+      await jest.advanceTimersByTimeAsync(0);
+      addHostedInteractive("sim", new MockInteractivePhone());
+      await jest.advanceTimersByTimeAsync(kTurnPrepareMs);
+      await sent;
+      expect(messageAdds).toHaveLength(1);
+      expect(messageAdds[0]).toMatchObject({ kind: "user", text: "hi", pageVisitId: "visit-1" });
+      expect(messageAdds[0]).not.toHaveProperty("interactive");
     });
 
     it("waits for an interactive turn's context and the saves together, 2 s in all", async () => {
