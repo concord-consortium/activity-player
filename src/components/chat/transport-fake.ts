@@ -7,8 +7,8 @@ import {
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
 import {
-  ChatDelivery, ChatHighlight, DeliveryState, ITutorDirective, kRecoveryUnavailable, kSendWhileRecoveryOffered,
-  noticeText, recoveryAction, RecoveryAction
+  ChatDelivery, ChatHighlight, DeliveryState, ITutorDirective, kMessageComponent, kRecoveryUnavailable,
+  kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
 import { FinalReceipt, IReceiptTarget, IReplyVisit, kReplyTimeoutMs, receiptKey, ReceiptStatus } from "./receipts";
@@ -182,7 +182,7 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     if (text.toLowerCase() === "/noreply") return void aiManager.sendReply(turnId, { noReply: true });
     const { text: replyText, directives } = this.compose(text);
     const replyId = this.push({ sender: "assistant", text: replyText, quiet: true });
-    const target: IReceiptTarget = { replyId, component: "message", stepId: "", visit };
+    const target: IReceiptTarget = { replyId, component: kMessageComponent, stepId: "", visit };
     await this.reserve(target);
     if (this.disposed) {
       this.report(target, "unknown");

@@ -32,7 +32,7 @@ jest.mock("../../firebase-db", () => {
   const query: any = {
     orderBy: () => query,
     where: () => query,
-    onSnapshot: (cb: (snap: any) => void) => {
+    onSnapshot: (_options: any, cb: (snap: any) => void) => {
       messagesCb = cb;
       return () => { if (messagesCb === cb) messagesCb = undefined; };
     },
@@ -73,6 +73,7 @@ const deliver = async () => {
   act(() => {
     messagesCb?.({
       metadata: { fromCache: false },
+      docChanges: () => docs,
       forEach: (fn: (d: any) => void) =>
         docs.forEach(d => fn({ id: d.id, data: () => d.data, metadata: { hasPendingWrites: false } })),
     });

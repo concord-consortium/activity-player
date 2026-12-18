@@ -49,7 +49,7 @@ import {
 } from "./receipts";
 import {
   ChatDelivery, ChatPath, RecoveryAction, kClientReadFailedCode, kClientTimeoutCode, kHelpNoMessageLine,
-  kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, readChatDelivery, readDirectives, readErrorCode,
+  kMessageComponent, kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, readChatDelivery, readDirectives, readErrorCode,
   readHighlights, recoveryAction
 } from "./chat-contract";
 
@@ -207,11 +207,12 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   private unsubHost?: () => void;
   private watchAbort = new AbortController();
   private presentedListeners = new Set<(reply: IPresentedReply) => void>();
-  // Replies seen in a snapshot, and whether the first messages snapshot (the history) has been read, so only a
-  // reply that arrives in a later snapshot is a new arrival.
+  // Replies seen in a snapshot, and whether the history (everything up to the first snapshot from the server)
+  // has been read, so only a reply that arrives in a later snapshot is a new arrival.
   private seenReplies = new Set<string>();
   private historyReplies = new Set<string>();
   private historyRead = false;
+  private messagesRead = false;
   private learnerRequests = new Map<string, LearnerRequest>();
   private saveBeforeTurn = false;
   private completeness = new VisitCompleteness();
@@ -352,8 +353,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.unsubMessages?.();
     // Estimate pending serverTimestamps so a just-sent doc orders correctly before the server
     // resolves it (otherwise it can momentarily sort to the top as null).
-    this.unsubMessages = this.messagesQuery().onSnapshot(
+    // Metadata changes are heard so the server's confirmation arrives even when it matches the cache; every other
+    // snapshot that changes only metadata is skipped.
+    this.unsubMessages = this.messagesQuery().onSnapshot({ includeMetadataChanges: true },
       snapshot => {
+        const fromCache = snapshot.metadata.fromCache;
+        const metadataOnly = snapshot.docChanges().length === 0;
+        if (metadataOnly && this.messagesRead && (this.historyRead || fromCache)) return;
+        this.messagesRead = true;
         const docs: MessageDoc[] = [];
         snapshot.forEach(doc => {
           docs.push({ id: doc.id, data: doc.data({ serverTimestamps: "estimate" }), pending: doc.metadata.hasPendingWrites });
@@ -364,7 +371,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         this.messagesReadError = false;
         this.update();
         // A snapshot from the cache may hold only part of the history, so the history is read once the server's is.
-        if (!snapshot.metadata.fromCache) this.historyRead = true;
+        if (!fromCache) this.historyRead = true;
       },
       err => this.onMessagesError(err)
     );
@@ -409,7 +416,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         const prevAnsweredIdx = lastAnsweredIdx;
         const sourceIdx = indexById.get(d.sourceMessageId) ?? idx;
         answered(sourceIdx);
-        const key = receiptKey({ replyId: doc.id, component: "message", stepId: "" });
+        const key = receiptKey({ replyId: doc.id, component: kMessageComponent, stepId: "" });
         decided.add(key);
         const highlights = readHighlights(d.highlights);
         const turn: ChatTurn | undefined = d.userText == null ? undefined : {
@@ -579,7 +586,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (receipts?.final) return "quiet";
     if (receipts?.mayPresent === false) return "quiet";
     const target = this.messageTarget(reply, byId);
-    const key = receiptKey({ replyId: reply.id, component: "message", stepId: "" });
+    const key = receiptKey({ replyId: reply.id, component: kMessageComponent, stepId: "" });
     if (this.reserveFailed.has(key)) return "quiet";
     const queue = (status: ReceiptStatus, otherVisit = false) => { if (target) toWrite.push([target, status, otherVisit]); };
     // A final receipt waits for the reservation's answer: the backend relays each receipt on its own, so
@@ -631,7 +638,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     const d = reply.data;
     if (d.needsReservation !== true || d.userText == null || d.errorCode != null || d.historyOnly === true) return;
     const target = this.messageTarget(reply, byId);
-    const key = receiptKey(target ?? { replyId: reply.id, component: "message", stepId: "" });
+    const key = receiptKey(target ?? { replyId: reply.id, component: kMessageComponent, stepId: "" });
     if (!target || receipts?.final || receipts?.mayPresent === false || this.reserveFailed.has(key)) return;
     if (receipts?.mayPresent === true) {
       const mine = this.reservedHere.has(key) || this.endedBeforeAnswer.has(key);
@@ -651,7 +658,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (typeof pageVisitId !== "string" || !pageVisitId) return undefined;
     const { activityId, pageId } = placeFields(source);
     return {
-      replyId: reply.id, component: "message", stepId: "",
+      replyId: reply.id, component: kMessageComponent, stepId: "",
       visit: { pageVisitId, activityId: activityId ?? this.opts.activityId, pageId: pageId ?? this.opts.getLive().pageId },
     };
   }
@@ -829,8 +836,16 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
       return void this.sendToInteractive(turnId, turn, { noReply: true });
     }
     const content = { text: String(d.userText) };
-    if (d.needsReservation !== true) return void this.sendToInteractive(turnId, turn, content);
-    const target: IReceiptTarget = { replyId: reply.id, component: "message", stepId: "", visit: turn.visit };
+    if (d.needsReservation !== true) {
+      // With no receipt to wait for, its highlights and tours follow once the interactive has the reply.
+      if (await this.sendToInteractive(turnId, turn, content)) {
+        const directives = readDirectives(d);
+        const presented = { replyId: reply.id, visit: turn.visit, needsReservation: false, directives };
+        if (directives.length) this.presentedListeners.forEach(l => l(presented));
+      }
+      return;
+    }
+    const target: IReceiptTarget = { replyId: reply.id, component: kMessageComponent, stepId: "", visit: turn.visit };
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -843,6 +858,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
       return;
     }
     if (!granted) return void this.sendToInteractive(turnId, turn, { error: "failed" });
+    // Checked once the interactive can take the reply, since the visit may end while its turn is acknowledged.
+    await turn.ready;
     if (this.opts.getLive().pageVisitId !== turn.visit.pageVisitId
         || basisOf(turn.interactiveId)?.stateEpoch !== turn.epoch) {
       this.report(target, "stale");
@@ -974,6 +991,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.seenReplies.clear();
     this.historyReplies.clear();
     this.historyRead = false;
+    this.messagesRead = false;
     this.unsubHost?.();
     if (this.lingerTimer) clearTimeout(this.lingerTimer);
     this.lingerTimer = undefined;
@@ -1187,30 +1205,33 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
 
   // Forward an interactive log as a `kind:"log"` doc. The payload is already MC-enriched,
   // spam-filtered and debounced by the forwarder, and stamped with the page it came from.
+  // Never throws: its callers include an interactive's removal and timer flushes. The doc is built before the
+  // first await, so the observation is read when the log is forwarded.
   forwardLog(payload: ChatLogPayload): void {
-    const live = this.opts.getLive();
-    const pageVisitId = payload.pageVisitId ?? live.pageVisitId;
-    const doc = {
-      kind: "log",
-      createdAt: chatServerTimestamp(),
-      activityUrl: this.opts.activityUrl,
-      activityId: this.opts.activityId,
-      pageId: payload.pageId ?? live.pageId,
-      pageVisitId,
-      interactive_id: payload.interactive_id,
-      interactive_url: payload.interactive_url,
-      action: payload.action,
-      value: payload.value,
-      data: payload.data,
-      ...this.opts.ownerFields,
-      ...this.observationFields(payload, pageVisitId, live),
-    };
     void (async () => {
+      let pageVisitId = payload.pageVisitId;
       try {
+        const live = this.opts.getLive();
+        const visit = pageVisitId = pageVisitId ?? live.pageVisitId;
+        const doc = {
+          kind: "log",
+          createdAt: chatServerTimestamp(),
+          activityUrl: this.opts.activityUrl,
+          activityId: this.opts.activityId,
+          pageId: payload.pageId ?? live.pageId,
+          pageVisitId: visit,
+          interactive_id: payload.interactive_id,
+          interactive_url: payload.interactive_url,
+          action: payload.action,
+          value: payload.value,
+          data: payload.data,
+          ...this.opts.ownerFields,
+          ...this.observationFields(payload, visit, live),
+        };
         await this.messagesRef().add(doc);
         this.reviveParent();
       } catch (e) {
-        this.completeness.noteDropped(pageVisitId);
+        if (pageVisitId) this.completeness.noteDropped(pageVisitId);
         // Log forwarding is best-effort; never surface it on the student-facing error line.
         console.warn("[chat] log forward failed:", (e as Error)?.message);
       }

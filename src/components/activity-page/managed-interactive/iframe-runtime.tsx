@@ -51,6 +51,7 @@ interface IStateRequest {
   promise: Promise<void>;
   unloading: boolean;
   settle: () => void;
+  timedOut?: boolean;
 }
 
 const getListenerTypes = (textDecorationHandlerInfo: ITextDecorationHandlerInfo): Array<{type: string}> => {
@@ -160,7 +161,8 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
   const setInteractiveStateRef = useRef<((state: any) => void)>(setInteractiveState);
   setInteractiveStateRef.current = setInteractiveState;
   const linkedInteractivesRef = useRef(linkedInteractives?.length ? { linkedInteractives } : { linkedInteractives: [] });
-  // Posted getInteractiveState requests not yet answered, oldest first. The interactive answers them in order.
+  // Posted getInteractiveState requests not yet answered, oldest first. The interactive answers them in order,
+  // so a request that timed out stays until its late answer arrives, which then cannot settle a later one.
   const stateRequests = useRef<IStateRequest[]>([]);
   // The latest interactive state, sent by every initInteractive. The interactiveState listener updates it,
   // Clear & start over clears it, and a url change takes the parent's, which includes saves made elsewhere.
@@ -585,7 +587,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
     // would arrive to resolve the request, so it would time out and report a save failure.
     const phone = phoneRef.current;
     if (!phone || startedPhoneRef.current !== phone) return Promise.resolve();
-    const pending = stateRequests.current;
+    const pending = stateRequests.current.filter(r => !r.timedOut);
     const last = pending[pending.length - 1];
     // A request already pending answers this one, unless this one is the first to tell the interactive it is
     // unloading: that is answered only by the response after the pending ones.
@@ -600,7 +602,7 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
       const timer = window.setTimeout(() => {
         const msg = `Sorry. Some items on this page did not save (${iframeTitle}).`;
         console.error(msg);
-        remove();
+        entry.timedOut = true;
         reject(msg);
       }, kInteractiveStateRequestTimeout);
       settle = () => { remove(); resolve(); };

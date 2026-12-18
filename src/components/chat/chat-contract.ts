@@ -148,6 +148,8 @@ export type ITutorDirective = { kind: "highlight"; highlight: ITargetedHighlight
 
 const kMaxStepText = 512;
 export const kMaxIdLength = 128;
+// The receipt `component` of a reply's own message, so never a directive's id.
+export const kMessageComponent = "message";
 
 const isId = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= kMaxIdLength;
@@ -162,7 +164,7 @@ const readBasis = (value: any): IDirectiveBasis | undefined =>
 function readTargetedHighlight(h: any): ITargetedHighlight | undefined {
   const basis = h && readBasis(h.basis);
   if (!basis || !isText(h.label, kMaxHighlightLabel) || !isId(h.interactiveId) || !isId(h.targetId)
-      || !isId(h.directiveId) || !isOrder(h.order)) {
+      || !isId(h.directiveId) || h.directiveId === kMessageComponent || !isOrder(h.order)) {
     return undefined;
   }
   const { label, op, interactiveId, targetId, directiveId, order } = h;
@@ -184,7 +186,8 @@ function readTourStep(s: any): ITutorTourStep | undefined {
 
 function readTour(t: any): ITutorTour | undefined {
   const basis = t && readBasis(t.basis);
-  if (!basis || !isId(t.tourId) || !isOrder(t.order) || !Array.isArray(t.steps) || t.steps.length === 0) {
+  if (!basis || !isId(t.tourId) || t.tourId === kMessageComponent || !isOrder(t.order) || !Array.isArray(t.steps)
+      || t.steps.length === 0) {
     return undefined;
   }
   const steps = t.steps.map(readTourStep);

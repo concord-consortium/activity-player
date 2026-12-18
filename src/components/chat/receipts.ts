@@ -1,4 +1,4 @@
-import { kMaxIdLength } from "./chat-contract";
+import { kMaxIdLength, kMessageComponent } from "./chat-contract";
 
 // Delivery receipts for one reply's message, directives and tour steps.
 export type ReceiptStatus = "reserved" | "rendered" | "stale" | "unavailable" | "unknown" | "dismissed";
@@ -41,7 +41,7 @@ export const receiptKey = (t: ReceiptId) => `${t.replyId}\u0000${t.component}\u0
 // `{replyId}-reserved` and `-final` ids; the rest join their URI-encoded parts with `:`, which encoding
 // always escapes inside a part, so no two targets share an id.
 export const receiptDocId = (t: ReceiptId, phase: "reserved" | "final") =>
-  t.component === "message" && t.stepId === "" ? `${t.replyId}-${phase}`
+  t.component === kMessageComponent && t.stepId === "" ? `${t.replyId}-${phase}`
     : [t.replyId, t.component, t.stepId, phase].map(encodeURIComponent).join(":");
 
 // The rules' receipt limits; a target over them cannot be reserved.

@@ -30,7 +30,7 @@ import { applyOverridesToAuthoredState } from "../../../utilities/url-overrides/
 import { forwardInteractiveLog } from "../../chat/chat-log-forwarder";
 import { noteInteractiveActivity } from "../../interactive-host/interactive-host";
 import { trackAnswerWrite } from "../../interactive-host/answer-saves";
-import { prepareAnswerForward } from "../../chat/chat-answer-forwarder";
+import { hasAudioAttachment, prepareAnswerForward } from "../../chat/chat-answer-forwarder";
 import { GateEvent } from "../../../utilities/disabled-questions";
 
 import "./managed-interactive.scss";
@@ -207,8 +207,9 @@ export const ManagedInteractive: React.ForwardRefExoticComponent<IProps> = forwa
     const exportableAnswer = shouldWatchAnswer && getAnswerWithMetadata(state, props.embeddable as IManagedInteractive, answerMeta.current);
     if (exportableAnswer && !isOfferingLocked(portalData)) {
       const interactiveStateHistoryId = saveInteractiveStateHistory ? interactiveStateHistoryIdRef.current : undefined;
-      const resetFrom = state === null ? answerMeta.current : undefined;
-      const forwardAnswer = prepareAnswerForward(exportableAnswer, authoredState, embeddableRefId, resetFrom);
+      const forwardAnswer = prepareAnswerForward(exportableAnswer, authoredState, embeddableRefId, {
+        resetFrom: state === null ? answerMeta.current : undefined, audio: !!state?.audioFile,
+      });
       trackAnswerWrite(createOrUpdateAnswer(exportableAnswer, interactiveStateHistoryId, forwardAnswer));
       if (interactiveStateHistoryId) {
         interactiveStateHistoryIdRef.current = nanoid();
@@ -347,7 +348,11 @@ export const ManagedInteractive: React.ForwardRefExoticComponent<IProps> = forwa
           }
 
           // note: we only pass an interactiveStateHistoryId when creating a new answer document
-          createOrUpdateAnswer({...answerMeta.current, ...newMeta}, interactiveStateHistoryId);
+          const answer = {...answerMeta.current, ...newMeta};
+          const forwardAnswer = prepareAnswerForward(answer, authoredState, embeddableRefId, {
+            audio: hasAudioAttachment(answer),
+          });
+          trackAnswerWrite(createOrUpdateAnswer(answer, interactiveStateHistoryId, forwardAnswer));
         }
       }
     });

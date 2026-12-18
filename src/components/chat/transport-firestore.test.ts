@@ -20,6 +20,7 @@ import { clearAnswerSavesForTests, registerStateSaver, trackAnswerWrite } from "
 import { prepareAnswerForward } from "./chat-answer-forwarder";
 import { IExportableAnswerMetadata } from "../../types";
 import { DirectivePresenter } from "./directive-presenter";
+import * as observation from "../interactive-host/observation";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
 const messageAdds: any[] = [];
@@ -49,13 +50,15 @@ let parentAttachCount = 0;
 // Records the where() constraints applied to the messages query, so a test can assert the read is
 // owner-scoped (unconstrained anonymous list reads are denied by the Firestore rules).
 let messagesWhere: Array<[string, string, any]> = [];
+let messagesListenOptions: any;
 
 jest.mock("../../firebase-db", () => {
   // Chainable query stub: orderBy()/where() return the same builder; onSnapshot captures callbacks.
   const query: any = {
     orderBy: () => query,
     where: (field: string, op: string, value: any) => { messagesWhere.push([field, op, value]); return query; },
-    onSnapshot: (cb: (snap: any) => void, err: (e: any) => void) => {
+    onSnapshot: (options: any, cb: (snap: any) => void, err: (e: any) => void) => {
+      messagesListenOptions = options;
       messagesAttachCount++;
       messagesSnapshotCb = cb; messagesErrorCb = err;
       return () => {
@@ -131,9 +134,11 @@ const makeTransport = (path: ChatPath = kAnonymousPath,
 });
 const makeLearnerTransport = () => makeTransport(kLearnerPath, kLearnerOwner);
 
-const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>, fromCache = false) => {
+// A snapshot whose docs are unchanged from the previous one, with `metadataOnly`, reports no doc changes.
+const emitMessages = (docs: Array<{ id: string; data: any; pending?: boolean }>, fromCache = false, metadataOnly = false) => {
   messagesSnapshotCb?.({
     metadata: { fromCache },
+    docChanges: () => (metadataOnly ? [] : docs),
     forEach: (fn: (d: any) => void) =>
       docs.forEach(d => fn({
         id: d.id,
@@ -2447,6 +2452,22 @@ describe("FirestoreTransport", () => {
           { id: "a1-help-line", sender: "system", text: kHelpNoMessageLine, quiet: true });
       });
 
+      it("reads the history from a server snapshot that only confirms the cache, so a later reply is an arrival", () => {
+        const transport = makeLearnerTransport();
+        const turns: ChatTurn[][] = [];
+        transport.subscribe(t => turns.push(t), () => undefined);
+        expect(messagesListenOptions).toEqual({ includeMetadataChanges: true });
+        emitMessages([help()], true);
+        const emitted = turns.length;
+        emitMessages([help()], false, true);
+        expect(turns).toHaveLength(emitted + 1);
+        emitMessages([help()], false, true);
+        expect(turns).toHaveLength(emitted + 1);
+        emitMessages([help(), silent("i1")]);
+        transport.dispose();
+        expect(turns[turns.length - 1][1]).toMatchObject({ id: "a1-help-line", arrival: true });
+      });
+
       it("never marks a reply the server's history holds an arrival, after a cached snapshot without it", () => {
         const transport = makeLearnerTransport();
         const turns: ChatTurn[][] = [];
@@ -2724,6 +2745,23 @@ describe("FirestoreTransport", () => {
         expect(replies()).toEqual([]);
       });
 
+      it("presents the highlights of a reply that needs no reservation once the interactive has it", async () => {
+        const presented: any[] = [];
+        await begin();
+        transport.onReplyPresented(r => presented.push(r));
+        const directive = {
+          label: "Press Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+          basis: { stateEpoch: "e1", stateCursor: "1" }, order: 0,
+        };
+        await deliver(reply({ highlights: [directive] }));
+        expect(replies()).toEqual([{ turnId, text: "Because." }]);
+        expect(presented).toEqual([{
+          replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: false,
+          directives: [{ kind: "highlight", highlight: directive }],
+        }]);
+        expect(statuses()).toEqual([]);
+      });
+
       describe("that need a reservation", () => {
         const needs = () => reply({ needsReservation: true });
 
@@ -2744,6 +2782,35 @@ describe("FirestoreTransport", () => {
           phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
           expect(statuses()).toEqual(["reserved", "rendered"]);
           expect(messageSetIds).toContain("a1-final");
+        });
+
+        it("writes stale, sending failed, when the visit ends while the turn's write is acknowledged", async () => {
+          hostDeclaring();
+          transport = makeLearnerTransport();
+          turns = [];
+          transport.subscribe(t => turns.push(t), () => undefined);
+          let ack: () => void = () => undefined;
+          let pendingDoc: { id: string; data: any } | undefined;
+          holdSet = (id, doc) => {
+            if (doc.kind !== "interactive") return undefined;
+            pendingDoc = { id, data: doc };
+            return new Promise<void>(resolve => { ack = resolve; });
+          };
+          setTurnHandler((id, req) => transport.startInteractiveTurn(id, req));
+          phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "interactive", text: "why?" });
+          await settle();
+          turnId = pendingDoc!.id;
+          turnDoc = { ...pendingDoc!, pending: true } as any;
+          await deliver(needs());
+          await deliver(needs(), grant(true));
+          expect(statuses()).toEqual(["reserved"]);
+          live = { ...live, pageVisitId: "visit-2" };
+          ack();
+          await settle();
+          jest.advanceTimersByTime(0);
+          await settle();
+          expect(statuses()).toEqual(["reserved", "stale"]);
+          expect(replies()).toEqual([{ turnId, error: "failed" }]);
         });
 
         it("presents the reply once the interactive reports it shown, after its rendered", async () => {
@@ -3278,6 +3345,18 @@ describe("FirestoreTransport", () => {
         transport.dispose();
         noteHostedReload("sim");
         expect((await log(transport)).completeness).toEqual(clean);
+      });
+
+      it("never throws to its caller when the doc cannot be built, and counts the log as dropped", async () => {
+        const transport = learner();
+        const observe = jest.spyOn(observation, "observe").mockImplementationOnce(() => { throw new Error("bad run"); });
+        expect(() => transport.forwardLog({ interactive_id: "sim", interactive_url: "u", action: "bad" })).not.toThrow();
+        await flush();
+        expect(messageAdds).toHaveLength(0);
+        expect(warn).toHaveBeenCalledWith("[chat] log forward failed:", "bad run");
+        expect((await log(transport)).completeness).toEqual({ ...clean, dropped: 1 });
+        observe.mockRestore();
+        transport.dispose();
       });
 
       it("counts the visit's log writes that failed", async () => {

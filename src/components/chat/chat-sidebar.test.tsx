@@ -827,6 +827,18 @@ describe("ChatSidebar on the live path", () => {
       expectUnread();
     });
 
+    it("hides the dot on a page whose view hides the unread reply, and shows it again back on its page", async () => {
+      const { rerender } = await mount({}, "page");
+      send([question, answer]);
+      expectUnread();
+      rerender(liveSidebar({ p: page2 }));
+      await settle();
+      expectRead();
+      rerender(liveSidebar({ p: page1 }));
+      await settle();
+      expectUnread();
+    });
+
     it("sets the dot for a reply waiting for the panel, and clears it when the reply stops waiting first", async () => {
       await mount();
       waiting(true);

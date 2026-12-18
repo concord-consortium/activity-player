@@ -721,6 +721,30 @@ describe("ManagedInteractive component", () => {
         confirm.mockRestore();
       });
 
+      it("writes an open response with a recording and no text as audio", () => {
+        renderQuestion({ ...question, authored_state: JSON.stringify({ questionType: "open_response" }) });
+        act(() => {
+          dispatchMessageFromChild("interactiveState",
+            { answerType: "open_response_answer", answerText: "", audioFile: "audio-1.mp3" });
+        });
+        mockCreateOrUpdateAnswer.mock.calls[0][2]();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "(audio, no text)", cleared: false }]);
+      });
+
+      it("writes a recording saved before the question has any state as audio", async () => {
+        mockWatchAnswer.mockImplementationOnce((id, callback) => callback(undefined));
+        renderQuestion({ ...question, authored_state: JSON.stringify({ questionType: "open_response" }) });
+        await act(async () => {
+          dispatchMessageFromChild("getAttachmentUrl", { requestId: 1, name: "audio-1.mp3", operation: "write" });
+        });
+        const { writeOptions } = mockHandleGetAttachmentUrl.mock.calls[mockHandleGetAttachmentUrl.mock.calls.length - 1][0];
+        writeOptions.onAnswerMetaUpdate({ attachments: { "audio-1.mp3": { publicPath: "p", folder: {}, contentType: "audio/mpeg" } } });
+        expect(mockCreateOrUpdateAnswer).toHaveBeenCalledTimes(1);
+        expect(mockCreateOrUpdateAnswer.mock.calls[0][0]).toMatchObject({ type: "interactive_state", question_type: "open_response" });
+        mockCreateOrUpdateAnswer.mock.calls[0][2]();
+        expect(written).toEqual([{ refId: "save-test", pageId: 2000, pageVisitId: "visit-1", answerText: "(audio, no text)", cleared: false }]);
+      });
+
       it("still saves the answer when preparing its answer doc throws", () => {
         const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
         const failing: ChatAnswerSink = { ...sink, currentPageVisitId: () => { throw new Error("no visit"); } };

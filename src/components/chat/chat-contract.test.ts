@@ -1,6 +1,6 @@
 import {
   DeliveryState, deliveryMessage, kChatDefaultView, noticeText, readChatDelivery, readChatView, readErrorCode,
-  readDirectives, readHighlights, recoveryAction, recoveryButtonLabel, showsDeliveryCode
+  kMessageComponent, readDirectives, readHighlights, recoveryAction, recoveryButtonLabel, showsDeliveryCode
 } from "./chat-contract";
 
 describe("chat contract", () => {
@@ -162,6 +162,14 @@ describe("chat contract", () => {
       const read = readDirectives({ highlights: [highlight(2)], tours: [tour(0)] });
       expect(read.map(orderOf)).toEqual([0, 2]);
       expect(read.map(d => d.kind)).toEqual(["tour", "highlight"]);
+    });
+
+    it("skips a highlight or tour whose id is the message's own receipt component", () => {
+      const read = readDirectives({
+        highlights: [highlight(0, { directiveId: kMessageComponent }), highlight(1)],
+        tours: [tour(2, { tourId: kMessageComponent }), tour(3)],
+      });
+      expect(read.map(orderOf)).toEqual([1, 3]);
     });
 
     it("reads nothing from a reply with no directives", () => {

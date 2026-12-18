@@ -196,15 +196,18 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     [chat.turns, offeringConversation, view, current]);
   const seenReplies = useRef<Set<string>>();
   if (!seenReplies.current) seenReplies.current = new Set(chat.turns.filter(isUnreadable).map(t => t.id));
-  const [replyUnread, setReplyUnread] = useState(false);
-  useEffect(() => { setReplyUnread(false); }, [transport]);
+  const [unreadIds, setUnreadIds] = useState<string[]>([]);
+  useEffect(() => { setUnreadIds([]); }, [transport]);
   useEffect(() => {
     const seen = seenReplies.current ?? new Set<string>();
-    const arrived = shownTurns.some(t => isUnreadable(t) && !seen.has(t.id));
+    const arrived = shownTurns.filter(t => isUnreadable(t) && !seen.has(t.id)).map(t => t.id);
     chat.turns.forEach(t => { if (isUnreadable(t)) seen.add(t.id); });
-    if (open) setReplyUnread(false);
-    else if (arrived) setReplyUnread(true);
+    if (open) setUnreadIds(ids => (ids.length ? [] : ids));
+    else if (arrived.length) setUnreadIds(ids => [...ids, ...arrived]);
   }, [chat.turns, shownTurns, open]);
+  // Only while one of them is in the panel's current view.
+  const replyUnread = useMemo(
+    () => unreadIds.some(id => shownTurns.some(t => t.id === id)), [unreadIds, shownTurns]);
   const unread = !open && (replyUnread || !!chat.state.replyWaiting);
 
   // Interactive logs are forwarded while the panel is open, and for the life of the transport when

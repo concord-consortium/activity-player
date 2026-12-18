@@ -635,6 +635,30 @@ describe("IframeRuntime component", () => {
     await expect(second).resolves.toBeUndefined();
   });
 
+  it("lets a timed-out request's late answer settle only that request, never the unloading one after it", async () => {
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const ref = React.createRef<IframeRuntimeImperativeAPI>();
+    renderWith({ ref });
+    act(() => { jest.runAllTimers(); });
+    mockPost.mockClear();
+    const first = ref.current!.saveInteractiveStateBeforeClose();
+    const firstFailed = jest.fn();
+    void first.catch(firstFailed);
+    act(() => { jest.advanceTimersByTime(20000); });
+    await act(async () => { await Promise.resolve(); });
+    expect(firstFailed).toHaveBeenCalled();
+    const unloading = ref.current!.saveInteractiveStateBeforeClose({ unloading: true });
+    expect(mockPost.mock.calls.filter(([type]) => type === "getInteractiveState")).toHaveLength(2);
+    const settled = jest.fn();
+    void unloading.then(settled, settled);
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "late answer to the first" }); });
+    await act(async () => { await Promise.resolve(); });
+    expect(settled).not.toHaveBeenCalled();
+    act(() => { dispatchMessageFromChild("interactiveState", { answer: "unloading" }); });
+    await expect(unloading).resolves.toBeUndefined();
+    error.mockRestore();
+  });
+
   it("loads an interactive embedded with a scheme-relative url", () => {
     // Older LARA content was authored with "//host/path", which the browser loads using
     // the scheme of the page it is on.

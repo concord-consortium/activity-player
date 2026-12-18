@@ -1,5 +1,6 @@
 import {
-  answerFieldsOf, ChatAnswerDoc, ChatAnswerSink, kAnswerTextMax, kDrawingNoText, prepareAnswerForward,
+  answerFieldsOf, ChatAnswerDoc, ChatAnswerSink, hasAudioAttachment, kAnswerTextMax, kAudioNoText, kDrawingNoText,
+  prepareAnswerForward,
   registerChatAnswerSink, unregisterChatAnswerSink,
 } from "./chat-answer-forwarder";
 import { clearAnswerSavesForTests, saveAndSettle } from "../interactive-host/answer-saves";
@@ -70,8 +71,28 @@ describe("answerFieldsOf", () => {
     expect(fields).toEqual({ answerText: "x".repeat(16384), cleared: false });
   });
 
+  it("writes an open response with a recording and no text as audio, and its text when it has some", () => {
+    expect(answerFieldsOf(openResponse(""), {}, true)).toEqual({ answerText: kAudioNoText, cleared: false });
+    expect(answerFieldsOf(openResponse("Spoken and typed"), {}, true)).toEqual({ answerText: "Spoken and typed", cleared: false });
+  });
+
+  it("writes a recording on an open response that has saved no state as audio, and nothing without one", () => {
+    const recorded = { ...interactiveState, question_type: "open_response" };
+    expect(answerFieldsOf(recorded, {}, true)).toEqual({ answerText: kAudioNoText, cleared: false });
+    expect(answerFieldsOf(recorded, {}, false)).toBeUndefined();
+    expect(answerFieldsOf(interactiveState, {}, true)).toBeUndefined();
+  });
+
   it("writes nothing for an interactive's state", () => {
     expect(answerFieldsOf(interactiveState, {})).toBeUndefined();
+  });
+});
+
+describe("hasAudioAttachment", () => {
+  it("is true only for an attachment with an audio content type", () => {
+    expect(hasAudioAttachment({})).toBe(false);
+    expect(hasAudioAttachment({ attachments: { a: { contentType: "image/png" } } })).toBe(false);
+    expect(hasAudioAttachment({ attachments: { a: { contentType: "image/png" }, b: { contentType: "audio/webm" } } })).toBe(true);
   });
 });
 
@@ -116,13 +137,13 @@ describe("prepareAnswerForward", () => {
 
   it("forwards a reset of a saved question answer as cleared, with no text", () => {
     registerChatAnswerSink(sink);
-    prepareAnswerForward(interactiveState, {}, "q1", openResponse("hi"))?.();
+    prepareAnswerForward(interactiveState, {}, "q1", { resetFrom: openResponse("hi") })?.();
     expect(written).toEqual([{ refId: "q1", pageId: 2000, pageVisitId: "visit-1", cleared: true }]);
   });
 
   it("forwards nothing for a reset of an interactive's state", () => {
     registerChatAnswerSink(sink);
-    expect(prepareAnswerForward(interactiveState, {}, "q1", interactiveState)).toBeUndefined();
+    expect(prepareAnswerForward(interactiveState, {}, "q1", { resetFrom: interactiveState })).toBeUndefined();
   });
 
   it("forwards nothing once its sink is unregistered", () => {
