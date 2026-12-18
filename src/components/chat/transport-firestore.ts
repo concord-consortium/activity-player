@@ -247,11 +247,14 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     this.settleLearnerRequests();
   }
 
-  // A parent error settles every turn written before it; an offered delivery settles the turn it names.
+  // A delivery failure settles every turn written before it, since none is answered until the student recovers;
+  // an offered delivery settles the turn it names. An error with no delivery is retried with the next doc, so
+  // its turns stay outstanding until a reply or the reply timeout.
   private settleLearnerRequests() {
     const offeredId = this.recoveryOffered ? this.delivery?.messageId : undefined;
+    const fenced = this.parentStatus === "error" && !!this.delivery;
     this.learnerRequests.forEach((request, id) => {
-      if (id === offeredId || (this.parentStatus === "error" && request.parentCleared)) {
+      if (id === offeredId || (fenced && request.parentCleared)) {
         this.learnerRequests.delete(id);
       } else if (this.parentStatus !== "error") {
         request.parentCleared = true;

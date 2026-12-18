@@ -3451,16 +3451,30 @@ describe("FirestoreTransport", () => {
         transport.dispose();
       });
 
-      it("ends with a parent error, but not with one that was already there when the turn was written", async () => {
+      it("ends with a parent error that carries a delivery, but not with one that was already there", async () => {
+        const fenced = {
+          status: "error", errorCode: "HTTP_429",
+          delivery: { id: "d1", messageId: "earlier", state: "retryable", code: "HTTP_429" },
+        };
         const transport = learner();
         emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
         await sent(transport);
-        emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+        emitParent(fenced);
         expect(transport.learnerRequestActive()).toBe(true);
         emitParent({ status: "generating" });
         expect(transport.learnerRequestActive()).toBe(true);
-        emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+        emitParent(fenced);
         expect(transport.learnerRequestActive()).toBe(false);
+        transport.dispose();
+      });
+
+      it("stays active through a parent error with no delivery, which the backend retries with the next doc", async () => {
+        const transport = learner();
+        await sent(transport);
+        emitParent({ status: "generating" });
+        emitParent({ status: "error", errorCode: "PROVIDER_ERROR" });
+        expect(transport.learnerRequestActive()).toBe(true);
+        expect((await log(transport)).observation.learnerRequestActive).toBe(true);
         transport.dispose();
       });
 
