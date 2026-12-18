@@ -141,6 +141,16 @@ describe("prepareAnswerForward", () => {
     expect(written).toEqual([{ refId: "q1", pageId: 2000, pageVisitId: "visit-1", cleared: true }]);
   });
 
+  it("forwards a reset of a recording saved before the question had any state as cleared", () => {
+    registerChatAnswerSink(sink);
+    const recorded = {
+      ...interactiveState, question_type: "open_response",
+      attachments: { "audio-1.mp3": { publicPath: "p", folder: { id: "f", ownerId: "o" }, contentType: "audio/mpeg" } },
+    } as IExportableAnswerMetadata;
+    prepareAnswerForward(interactiveState, {}, "q1", { resetFrom: recorded })?.();
+    expect(written).toEqual([{ refId: "q1", pageId: 2000, pageVisitId: "visit-1", cleared: true }]);
+  });
+
   it("forwards nothing for a reset of an interactive's state", () => {
     registerChatAnswerSink(sink);
     expect(prepareAnswerForward(interactiveState, {}, "q1", { resetFrom: interactiveState })).toBeUndefined();

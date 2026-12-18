@@ -49,7 +49,12 @@ interface AwaitingStatus {
   timer: ReturnType<typeof setTimeout>;
 }
 
+// Each fake conversation numbers its turns apart from the others, as Firestore's ids never repeat, so a turn id
+// seen in one page's conversation is never reused by the next.
+let fakeConversations = 0;
+
 export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
+  private readonly idPrefix = `fake-${++fakeConversations}`;
   private turns: ChatTurn[] = [];
   private state: ChatConversationState = kIdleState;
   private seq = 0;
@@ -339,7 +344,7 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
   }
 
   private push(turn: Omit<ChatTurn, "id">): string {
-    const id = `fake-${this.seq++}`;
+    const id = `${this.idPrefix}-${this.seq++}`;
     this.turns.push({ id, ...turn });
     this.emit();
     return id;

@@ -274,6 +274,22 @@ describe("FirestoreTransport", () => {
     jest.useRealTimers();
   });
 
+  it("recovers to idle on a re-subscribed listener's first snapshot even when the conversation is still empty", () => {
+    jest.useFakeTimers();
+    const transport = makeTransport();
+    const statuses: ChatStatus[] = [];
+    transport.subscribe(() => undefined, s => statuses.push(s.status));
+    emitMessages([]);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    emitMessagesError({ code: "unavailable", message: "network" });
+    expect(statuses[statuses.length - 1]).toBe("error");
+    jest.advanceTimersByTime(kResubscribeBaseMs);
+    emitMessages([], false, true);
+    expect(statuses[statuses.length - 1]).toBe("idle");
+    transport.dispose();
+    jest.useRealTimers();
+  });
+
   it("gives up re-subscribing after the bounded number of consecutive failures", () => {
     jest.useFakeTimers();
     const transport = makeTransport();

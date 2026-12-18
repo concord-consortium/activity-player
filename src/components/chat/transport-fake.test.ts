@@ -51,6 +51,20 @@ describe("FakeAssistantTransport", () => {
   };
   const texts = () => turns.map(t => `${t.sender}: ${t.text}`);
 
+  it("never reuses a turn id from another fake conversation", async () => {
+    await send("hello");
+    let other: ChatTurn[] = [];
+    const next = new FakeAssistantTransport({ getLive: () => ({ pageId: 2001, pageVisitId: "visit-2" }), activityId: 9 });
+    const unsubscribeNext = next.subscribe(t => { other = t; }, () => undefined);
+    const sent = next.sendUserMessage("hello");
+    jest.runAllTimers();
+    await sent;
+    expect(turns).toHaveLength(2);
+    expect(other).toHaveLength(2);
+    expect(other.map(t => t.id).filter(id => turns.some(t => t.id === id))).toEqual([]);
+    unsubscribeNext();
+  });
+
   it("starts idle with no turns", () => {
     expect(turns).toEqual([]);
     expect(state).toEqual({ status: "idle", recoveryOffered: false });

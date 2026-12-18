@@ -354,6 +354,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
   private attachMessages() {
     if (this.disposed) return;
     this.unsubMessages?.();
+    // Each listener's first snapshot is read even when it holds no change, since it is what clears a read error.
+    this.messagesRead = false;
     // Estimate pending serverTimestamps so a just-sent doc orders correctly before the server
     // resolves it (otherwise it can momentarily sort to the top as null).
     // Metadata changes are heard so the server's confirmation arrives even when it matches the cache; every other

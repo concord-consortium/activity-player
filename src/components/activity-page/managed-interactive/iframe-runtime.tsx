@@ -162,7 +162,9 @@ export const IframeRuntime: React.ForwardRefExoticComponent<IProps> = forwardRef
   setInteractiveStateRef.current = setInteractiveState;
   const linkedInteractivesRef = useRef(linkedInteractives?.length ? { linkedInteractives } : { linkedInteractives: [] });
   // Posted getInteractiveState requests not yet answered, oldest first. The interactive answers them in order,
-  // so a request that timed out stays until its late answer arrives, which then cannot settle a later one.
+  // so a request that timed out stays until its late answer arrives, which then cannot settle a later one. An
+  // answer carries no request id, so if the interactive never answers a request, each later answer settles the
+  // request before it, until the interactive sends its state on its own (on each change) or reloads.
   const stateRequests = useRef<IStateRequest[]>([]);
   // The latest interactive state, sent by every initInteractive. The interactiveState listener updates it,
   // Clear & start over clears it, and a url change takes the parent's, which includes saves made elsewhere.

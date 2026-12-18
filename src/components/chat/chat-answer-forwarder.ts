@@ -67,7 +67,8 @@ export const prepareAnswerForward = (
   try {
     const sink = answerSink;
     const fields = sink && (answerFieldsOf(answer, authoredState, audio)
-      ?? (resetFrom && answerFieldsOf(resetFrom, authoredState) ? { cleared: true as const } : undefined));
+      ?? (resetFrom && answerFieldsOf(resetFrom, authoredState, hasAudioAttachment(resetFrom))
+        ? { cleared: true as const } : undefined));
     if (!sink || !fields) return undefined;
     const place = { refId, pageId: sink.currentPageId(), pageVisitId: sink.currentPageVisitId() };
     return () => trackAnswerWrite(sink.writeAnswer({ ...place, ...fields })
