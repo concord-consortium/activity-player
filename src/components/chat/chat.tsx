@@ -388,16 +388,17 @@ export const Chat: React.FC<IProps> = (props) => {
   // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
   // Only a reply after the student's last message that answers it is announced, so one that ends a
   // wait quietly never brings back another reply.
-  const lastAssistantText = useMemo(() => {
+  // Keyed by turn, so a reply with the same text as the one before it is a new node and announced again.
+  const lastAnnounced = useMemo(() => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
       const turn = allTurns[i];
-      if (turn.sender === "user") return "";
+      if (turn.sender === "user") return undefined;
       if ((turn.sender === "assistant" || turn.arrival) && turn.variant !== "debug" && !turn.quiet
           && !turn.answersEarlier) {
-        return announcement(turn);
+        return { id: turn.id, text: announcement(turn) };
       }
     }
-    return "";
+    return undefined;
   }, [allTurns]);
 
   const onSubmit = async (e: FormEvent) => {
@@ -488,7 +489,7 @@ export const Chat: React.FC<IProps> = (props) => {
 
       {/* single polite live region announcing the completed assistant reply */}
       <div className="visually-hidden" aria-live="polite" data-cy="chat-live">
-        {!pending ? lastAssistantText : ""}
+        {!pending && lastAnnounced && <span key={lastAnnounced.id}>{lastAnnounced.text}</span>}
       </div>
 
       {error &&

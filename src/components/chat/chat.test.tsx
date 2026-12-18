@@ -476,6 +476,19 @@ describe("Chat replies, notices and intro", () => {
     expect(screen.getByTestId("chat-live").textContent).toBe("");
   });
 
+  it("announces each of two identical Help lines in a row afresh", () => {
+    const help: ChatTurn = { id: "i1", sender: "user", text: "", fromInteractive: true };
+    const line = (id: string): ChatTurn => ({ id, sender: "system", text: "Nothing new to add yet.", arrival: true });
+    const { rerender } = render(<Chat chat={makeChat({ turns: [help, line("h1")] })} />);
+    const live = screen.getByTestId("chat-live");
+    const first = live.firstChild;
+    expect(live.textContent).toBe("Tutor notice: Nothing new to add yet.");
+    rerender(<Chat chat={makeChat({ turns: [help, line("h1"), line("h2")] })} />);
+    expect(live.textContent).toBe("Tutor notice: Nothing new to add yet.");
+    expect(live.firstChild).not.toBe(first);
+    expect(first?.isConnected).toBe(false);
+  });
+
   it("shows the intro in place of the empty state, without announcing or copying it", async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
