@@ -19,6 +19,34 @@ const makeChat = (overrides: Partial<UseChatResult> = {}): UseChatResult => ({
 });
 
 describe("Chat component", () => {
+  it("reports a draft only while the composer has focus and holds unsent text, and none once unmounted", async () => {
+    const onDraftChange = jest.fn();
+    const { unmount } = render(<Chat chat={makeChat()} onDraftChange={onDraftChange} />);
+    const input = screen.getByTestId("chat-input") as HTMLInputElement;
+    const typing = () => onDraftChange.mock.calls[onDraftChange.mock.calls.length - 1][0];
+    act(() => { input.focus(); });
+    expect(onDraftChange).toHaveBeenCalled();
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "   " } });
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "why" } });
+    expect(typing()).toBe(true);
+    act(() => { input.blur(); });
+    expect(typing()).toBe(false);
+    act(() => { input.focus(); });
+    expect(typing()).toBe(true);
+    fireEvent.change(input, { target: { value: "" } });
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "why" } });
+    await act(async () => { fireEvent.submit(screen.getByTestId("chat-composer")); });
+    expect(input.value).toBe("");
+    expect(typing()).toBe(false);
+    fireEvent.change(input, { target: { value: "and then?" } });
+    expect(typing()).toBe(true);
+    unmount();
+    expect(typing()).toBe(false);
+  });
+
   it("renders the page-scope header and empty state", () => {
     render(<Chat chat={makeChat()} />);
     expect(screen.getByTestId("chat-header")).toHaveTextContent("Chat about: Page 2 — Photosynthesis");
@@ -36,6 +64,24 @@ describe("Chat component", () => {
     expect(screen.getByTestId("chat-row-user")).toHaveTextContent("What is this?");
     expect(screen.getByTestId("chat-row-assistant")).toHaveTextContent("Tutor said:");
     expect(screen.getByTestId("chat-row-assistant")).toHaveTextContent("Let's think about it.");
+  });
+
+  it("shows an interactive's turn with no text as asking for help, and one with text as its text", () => {
+    const turns: ChatTurn[] = [
+      { id: "i1", sender: "user", text: "", fromInteractive: true },
+      { id: "i2", sender: "user", text: "Why did it stop?", fromInteractive: true },
+      { id: "u1", sender: "user", text: "" },
+    ];
+    render(<Chat chat={makeChat({ turns })} />);
+    const rows = screen.getAllByTestId("chat-row-user");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent("You, from the interactive:Asked for help");
+    expect(rows[1]).toHaveTextContent("You, from the interactive:Why did it stop?");
+    expect(rows[0]).not.toHaveTextContent("You said:");
+    expect(rows[1]).not.toHaveTextContent("You said:");
+    expect(rows[2]).toHaveTextContent("You said:");
+    expect(rows[1]).not.toHaveTextContent("Asked for help");
+    expect(rows[2]).not.toHaveTextContent("Asked for help");
   });
 
   it("renders a debug turn as a diagnostic panel (collapsed by default) toggleable open, and excludes it from the live region", () => {
@@ -198,6 +244,14 @@ describe("buildChatTranscript", () => {
       "### Tutor chat — Wildfire, Page 3: Zones\n\n" +
       "**You:** How do I read the graph?\n\n" +
       "**Tutor:** Each line is one zone.");
+  });
+
+  it("copies an interactive's turn with no text as asking for help", () => {
+    const turns: ChatTurn[] = [
+      { id: "i1", sender: "user", text: "", fromInteractive: true },
+      { id: "a1", sender: "assistant", text: "Try the wind slider." },
+    ];
+    expect(buildChatTranscript(turns)).toBe("**You (from the interactive):** Asked for help\n\n**Tutor:** Try the wind slider.");
   });
 
   it("omits the heading when no title is given", () => {
@@ -410,6 +464,31 @@ describe("Chat replies, notices and intro", () => {
     expect(buildChatTranscript(turns)).toBe("**Tutor:** Earlier reply\n\n**Tutor notice:** This conversation is closed.");
   });
 
+  it("announces a system line that arrives as a reply does, and not one that is quiet or answers an earlier turn", () => {
+    const help: ChatTurn = { id: "i1", sender: "user", text: "", fromInteractive: true };
+    const line: ChatTurn = { id: "a1-help-line", sender: "system", text: "Nothing new to add yet.", arrival: true };
+    const { rerender } = render(<Chat chat={makeChat({ turns: [help, line] })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("Tutor notice: Nothing new to add yet.");
+    rerender(<Chat chat={makeChat({ turns: [help, { ...line, quiet: true }] })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("");
+    const typed: ChatTurn = { id: "u2", sender: "user", text: "next" };
+    rerender(<Chat chat={makeChat({ turns: [help, typed, { ...line, answersEarlier: true }] })} />);
+    expect(screen.getByTestId("chat-live").textContent).toBe("");
+  });
+
+  it("announces each of two identical Help lines in a row afresh", () => {
+    const help: ChatTurn = { id: "i1", sender: "user", text: "", fromInteractive: true };
+    const line = (id: string): ChatTurn => ({ id, sender: "system", text: "Nothing new to add yet.", arrival: true });
+    const { rerender } = render(<Chat chat={makeChat({ turns: [help, line("h1")] })} />);
+    const live = screen.getByTestId("chat-live");
+    const first = live.firstChild;
+    expect(live.textContent).toBe("Tutor notice: Nothing new to add yet.");
+    rerender(<Chat chat={makeChat({ turns: [help, line("h1"), line("h2")] })} />);
+    expect(live.textContent).toBe("Tutor notice: Nothing new to add yet.");
+    expect(live.firstChild).not.toBe(first);
+    expect(first?.isConnected).toBe(false);
+  });
+
   it("shows the intro in place of the empty state, without announcing or copying it", async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -433,6 +512,7 @@ describe("Chat recovery row", () => {
     ["retryable", "Try again", "retry"],
     ["unknown", "Check for a reply", "retry"],
     ["failed", "Keep going", "continue"],
+    ["blocked", "Keep going", "continue"],
     ["closed", "Start a new chat", "new_session"],
   ] as [DeliveryState, string, string][])("offers the %s action", async (state, buttonLabel, action) => {
     let settle: (accepted: boolean) => void = () => undefined;
@@ -508,10 +588,10 @@ describe("Chat recovery row", () => {
     expect(screen.getByTestId("chat-recovery-place")).toHaveTextContent(/^Your message is on an earlier page\.$/);
   });
 
-  it("offers no button for a blocked delivery", () => {
+  it("tells the student to tell their teacher for a blocked delivery, and still lets them keep going", () => {
     render(<Chat chat={makeChat({ state: offered("blocked"), recover: jest.fn() })} />);
     expect(screen.getByTestId("chat-recovery")).toHaveTextContent("Tell your teacher.");
-    expect(screen.queryByTestId("chat-recovery-action")).not.toBeInTheDocument();
+    expect(screen.getByTestId("chat-recovery-action")).toHaveTextContent("Keep going");
   });
 
   it("shows no row unless recovery is offered, inside a status region mounted before it", () => {

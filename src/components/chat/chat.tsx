@@ -32,6 +32,8 @@ interface IProps {
   onViewChange?: (view: ChatView) => void;
   current?: ChatLocation;
   dividerLabel?: ChatDividerLabel;
+  // Whether the composer has focus and holds unsent text; false once the chat unmounts.
+  onDraftChange?: (typing: boolean) => void;
 }
 
 export interface ChatLocation {
@@ -113,6 +115,15 @@ const kSenderLabels: Record<ChatTurn["sender"], string> = {
   system: "Tutor notice",
 };
 
+export const kAskedForHelp = "Asked for help";
+
+const kFromInteractiveLabel = "You (from the interactive)";
+const kFromInteractiveAttribution = "You, from the interactive:";
+const transcriptLabel = (turn: ChatTurn) => (turn.fromInteractive ? kFromInteractiveLabel : kSenderLabels[turn.sender]);
+
+// A turn an interactive started with no text still shows, so the reply after it never reads as unprompted.
+const shownText = (turn: ChatTurn) => (turn.fromInteractive && !turn.text.trim() ? kAskedForHelp : turn.text);
+
 // Build a plain-markdown transcript of the visible conversation for copy-to-clipboard: an optional
 // scope heading (which page/activity this conversation is about) followed by each real turn labeled
 // by speaker, with a `####` heading at each page or activity divider in the activity and sequence
@@ -125,11 +136,11 @@ export const buildChatTranscript = (
 ): string => {
   const lines: string[] = [];
   if (title) lines.push(`### Tutor chat — ${title}`, "");
-  const copied = turns.filter(turn => turn.variant !== "debug" && turn.text.trim());
+  const copied = turns.filter(turn => turn.variant !== "debug" && shownText(turn).trim());
   const dividers = chatTurnDividers(copied, view, dividerLabel);
   copied.forEach((turn, i) => {
     if (dividers[i]) lines.push(`#### ${dividers[i]}`, "");
-    lines.push(`**${kSenderLabels[turn.sender]}:** ${turn.text.trim()}`, "");
+    lines.push(`**${transcriptLabel(turn)}:** ${shownText(turn).trim()}`, "");
   });
   return lines.join("\n").trimEnd();
 };
@@ -205,6 +216,7 @@ const kPointsTo = "Tutor points to:";
 
 // A reply as the live region reads it, with the labels it points to.
 const announcement = (turn: ChatTurn) => {
+  if (turn.sender === "system") return `${kSenderLabels.system}: ${turn.text}`;
   const text = textBoldSegments(turn.text).map(seg => seg.text).join("");
   return turn.highlights
     ? `Tutor said: ${text} ${kPointsTo} ${turn.highlights.map(h => h.label).join(", ")}`
@@ -212,7 +224,8 @@ const announcement = (turn: ChatTurn) => {
 };
 
 const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
-  const attribution = turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;
+  const attribution = turn.fromInteractive ? kFromInteractiveAttribution
+    : turn.sender === "system" ? `${kSenderLabels.system}:` : `${kSenderLabels[turn.sender]} said:`;
   return (
     <>
       <div className={`chat-row ${turn.sender}`} data-cy={`chat-row-${turn.sender}`}>
@@ -220,7 +233,7 @@ const ChatTurnRow: React.FC<{ turn: ChatTurn }> = ({ turn }) => {
         <div className={`chat-bubble ${turn.pending ? "pending" : ""}`}>
           {turn.sender === "assistant"
             ? textBoldSegments(turn.text).map((seg, i) => seg.bold ? <strong key={i}>{seg.text}</strong> : seg.text)
-            : turn.text}
+            : shownText(turn)}
         </div>
       </div>
       {turn.sender === "assistant" && turn.highlights &&
@@ -245,7 +258,6 @@ interface IRecoveryRowProps {
 
 // Never moves focus when it appears, so a student typing in the composer keeps their place.
 const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recovering, onRecover }) => {
-  const label = recoveryButtonLabel(state);
   return (
     <div className="chat-recovery" data-cy="chat-recovery">
       <p>
@@ -253,21 +265,25 @@ const RecoveryRow: React.FC<IRecoveryRowProps> = ({ state, code, place, recoveri
         {showsDeliveryCode(code) && <> <span className="chat-recovery-code">(Code: {code})</span></>}
       </p>
       {place && <p className="chat-recovery-place" data-cy="chat-recovery-place">Your message is on {place}.</p>}
-      {label && onRecover &&
+      {onRecover &&
         <button type="button" disabled={recovering} onClick={onRecover} data-cy="chat-recovery-action">
-          {label}
+          {recoveryButtonLabel(state)}
         </button>}
     </div>
   );
 };
 
 export const Chat: React.FC<IProps> = (props) => {
-  const { chat, onClose, closeLabel, transcriptTitle, intro, view, views, onViewChange, current, dividerLabel } = props;
+  const {
+    chat, onClose, closeLabel, transcriptTitle, intro, view, views, onViewChange, current, dividerLabel, onDraftChange
+  } = props;
   const { turns: allTurns, error, errorCode, pending, sendMessage, header, state, recover } = chat;
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const typing = inputFocused && input.trim() !== "";
   const turns = useMemo(() => visibleChatTurns(allTurns, view, current), [allTurns, view, current]);
   const dividers = useMemo(() => chatTurnDividers(turns, view, dividerLabel), [turns, view, dividerLabel]);
   const recoveryOffered = state.recoveryOffered && !!state.delivery;
@@ -286,9 +302,14 @@ export const Chat: React.FC<IProps> = (props) => {
   // Unique id so a <label htmlFor> stays valid even if two chat instances ever coexist.
   const inputId = useMemo(() => `chat-input-${uuidv4()}`, []);
 
+  useEffect(() => {
+    onDraftChange?.(typing);
+    return () => onDraftChange?.(false);
+  }, [typing, onDraftChange]);
+
   // Copy-to-clipboard: only offer it when there's real conversation to copy (skip debug/empty turns).
   const hasCopyableTurns = useMemo(
-    () => turns.some(t => t.variant !== "debug" && t.text.trim()), [turns]);
+    () => turns.some(t => t.variant !== "debug" && shownText(t).trim()), [turns]);
 
   // Briefly confirm a successful copy, then revert to the icon.
   useEffect(() => {
@@ -362,20 +383,22 @@ export const Chat: React.FC<IProps> = (props) => {
     }
   };
 
-  // Latest completed assistant reply, for the polite live-region announcement. Debug dry-run turns
-  // are diagnostics, not tutor speech, so they're excluded from the "Tutor said:" announcement.
+  // Latest completed assistant reply, or system line that arrives as one, for the polite live-region
+  // announcement. Debug dry-run turns are diagnostics, not tutor speech, so they're excluded.
   // Read from every turn, not the visible ones, so switching the view never re-announces a reply.
   // Only a reply after the student's last message that answers it is announced, so one that ends a
   // wait quietly never brings back another reply.
-  const lastAssistantText = useMemo(() => {
+  // Keyed by turn, so a reply with the same text as the one before it is a new node and announced again.
+  const lastAnnounced = useMemo(() => {
     for (let i = allTurns.length - 1; i >= 0; i--) {
       const turn = allTurns[i];
-      if (turn.sender === "user") return "";
-      if (turn.sender === "assistant" && turn.variant !== "debug" && !turn.quiet && !turn.answersEarlier) {
-        return announcement(turn);
+      if (turn.sender === "user") return undefined;
+      if ((turn.sender === "assistant" || turn.arrival) && turn.variant !== "debug" && !turn.quiet
+          && !turn.answersEarlier) {
+        return { id: turn.id, text: announcement(turn) };
       }
     }
-    return "";
+    return undefined;
   }, [allTurns]);
 
   const onSubmit = async (e: FormEvent) => {
@@ -466,7 +489,7 @@ export const Chat: React.FC<IProps> = (props) => {
 
       {/* single polite live region announcing the completed assistant reply */}
       <div className="visually-hidden" aria-live="polite" data-cy="chat-live">
-        {!pending ? lastAssistantText : ""}
+        {!pending && lastAnnounced && <span key={lastAnnounced.id}>{lastAnnounced.text}</span>}
       </div>
 
       {error &&
@@ -489,6 +512,8 @@ export const Chat: React.FC<IProps> = (props) => {
           className="chat-input"
           value={input}
           onChange={e => setInput(e.target.value)}
+          onFocus={() => setInputFocused(true)}
+          onBlur={() => setInputFocused(false)}
           maxLength={kMaxMessageLength}
           placeholder="Message the tutor…"
           disabled={sending}

@@ -121,9 +121,18 @@ context("Chat tutor sidebar gate", () => {
       chat.getAssistantRows().should("contain", 'You said: "what is wind?". What do you notice?');
     });
 
-    it("shows the labels the tutor points to", () => {
+    it("shows the labels the tutor points to, with no receipts when no interactive declares targets", () => {
       chat.getInput().type("/highlight{enter}");
       chat.getHighlights().should("contain", "Wind speed").and("contain", "Terrain map");
+      chat.getDebugRows().should("not.exist");
+    });
+
+    it("refuses an action no interactive on the page declares", () => {
+      // `{{}` types a literal brace.
+      chat.getInput().type("/action setWind {{}}{enter}");
+      chat.getDebugRows().should("have.length", 1);
+      chat.getDebugToggle().click();
+      chat.getDebugBody().should("contain", "Action setWind: refused (undeclared)");
     });
 
     it("offers to continue after a failed message, then returns focus to the composer", () => {
@@ -135,10 +144,11 @@ context("Chat tutor sidebar gate", () => {
       chat.getInput().should("not.have.attr", "aria-disabled", "true").and("have.focus");
     });
 
-    it("tells the student to tell their teacher for a blocked message, with no action", () => {
+    it("tells the student to tell their teacher for a blocked message, then lets them keep going", () => {
       chat.getInput().type("/blocked{enter}");
       chat.getRecovery().should("contain", "Tell your teacher.");
-      chat.getRecoveryAction().should("not.exist");
+      chat.getRecoveryAction().should("have.text", "Keep going").click();
+      chat.getRecovery().should("not.exist");
     });
 
     it("words a policy refusal by its code, without showing the code", () => {
