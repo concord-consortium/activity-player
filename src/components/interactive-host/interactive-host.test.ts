@@ -1,8 +1,9 @@
+import { defaultAiTurnTimeout } from "@concord-consortium/lara-interactive-api";
 import {
   addHostedInteractive, addReloadListener, addReplyStatusListener, addStepStatusListener, aiManager, basisOf,
-  guidanceManager, isHosted, noteHostedReload, noteInteractiveActivity, onHostChange, removeHostedInteractive,
-  resetInteractiveHostForTests, runOf, setHostedSupport, setTourStepGate, setTurnHandler, supportsGuidance, targetsOf,
-  tourRunner, turnInteractive
+  declineTurns, guidanceManager, isHosted, kInteractiveTurnAckMs, kTurnHandlerWaitMs, kTurnPrepareMs,
+  noteHostedReload, noteInteractiveActivity, onHostChange, removeHostedInteractive, resetInteractiveHostForTests,
+  runOf, setHostedSupport, setTourStepGate, setTurnHandler, supportsGuidance, targetsOf, tourRunner, turnInteractive
 } from "./interactive-host";
 import { MockInteractivePhone as MockPhone } from "../../test-utils/mock-interactive-phone";
 
@@ -206,36 +207,205 @@ describe("interactive host", () => {
   describe("slots", () => {
     const turnAnswers = (phone: MockPhone) => phone.postsOf("aiTurnStarted").map(p => p.content);
 
-    it("answers every turn unavailable until a turn handler is set, and again after a reset", async () => {
+    const askFrom = (phone: MockPhone, requestId: number, targetId = "help", text?: string) =>
+      phone.fakeMessage("startAiTurn", { requestId, targetId, replyTo: "chat", ...(text ? { text } : {}) });
+    const silenceWarnings = () => jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    afterEach(() => jest.restoreAllMocks());
+
+    it("keeps the wait under the interactive's acknowledgment limit", () => {
+      expect(kInteractiveTurnAckMs).toBe(defaultAiTurnTimeout);
+      expect(kTurnHandlerWaitMs + kTurnPrepareMs).toBeLessThan(defaultAiTurnTimeout);
+    });
+
+    it("delivers a turn held before the handler is set", async () => {
       const phone = new MockPhone();
       addHostedInteractive("a", phone);
-      phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
+      askFrom(phone, 1);
       await flush();
+      jest.advanceTimersByTime(kTurnHandlerWaitMs - 1);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([]);
       setTurnHandler(() => ({ turnId: "t1" }));
-      phone.fakeMessage("startAiTurn", { requestId: 2, targetId: "help", replyTo: "chat" });
       await flush();
-      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }, { requestId: 2, turnId: "t1" }]);
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "t1" }]);
+      jest.advanceTimersByTime(kTurnHandlerWaitMs);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "t1" }]);
+    });
 
-      resetInteractiveHostForTests();
-      const next = new MockPhone();
-      addHostedInteractive("a", next);
-      next.fakeMessage("startAiTurn", { requestId: 3, targetId: "help", replyTo: "chat" });
+    it("answers a held turn unavailable when the wait runs out", async () => {
+      const warn = silenceWarnings();
+      const phone = new MockPhone();
+      addHostedInteractive("sim-1", phone);
+      askFrom(phone, 1);
       await flush();
-      expect(turnAnswers(next)).toEqual([{ requestId: 3, error: "unavailable" }]);
+      jest.advanceTimersByTime(kTurnHandlerWaitMs - 1);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain("[chat]");
+      expect(warn.mock.calls[0][0]).toContain("sim-1");
+    });
+
+    it("times each held turn from its own arrival", async () => {
+      silenceWarnings();
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1, "help");
+      await flush();
+      jest.advanceTimersByTime(3000);
+      askFrom(phone, 2, "other");
+      await flush();
+      jest.advanceTimersByTime(kTurnHandlerWaitMs - 3000);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }]);
+      jest.advanceTimersByTime(2999);
+      await flush();
+      expect(turnAnswers(phone)).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }, { requestId: 2, error: "unavailable" }]);
+    });
+
+    it("clears a leftover handler and decline on a reset", async () => {
+      const old = jest.fn(() => ({ turnId: "old" }));
+      setTurnHandler(old);
+      declineTurns();
+      resetInteractiveHostForTests();
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([]);
+      setTurnHandler(() => ({ turnId: "new" }));
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "new" }]);
+      expect(old).not.toHaveBeenCalled();
     });
 
     it("clears the turn handler on its cleanup only while it still holds that handler", async () => {
+      silenceWarnings();
       const phone = new MockPhone();
       addHostedInteractive("a", phone);
       const clearFirst = setTurnHandler(() => ({ turnId: "first" }));
       const clearSecond = setTurnHandler(() => ({ turnId: "second" }));
       clearFirst();
-      phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
+      askFrom(phone, 1);
       await flush();
       clearSecond();
-      phone.fakeMessage("startAiTurn", { requestId: 2, targetId: "help", replyTo: "chat" });
+      askFrom(phone, 2);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "second" }]);
+      jest.advanceTimersByTime(kTurnHandlerWaitMs);
       await flush();
       expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "second" }, { requestId: 2, error: "unavailable" }]);
+    });
+
+    it("passes held turns to the handler in arrival order", async () => {
+      const a = new MockPhone();
+      const b = new MockPhone();
+      addHostedInteractive("a", a);
+      addHostedInteractive("b", b);
+      askFrom(b, 1);
+      await flush();
+      askFrom(a, 1);
+      await flush();
+      const seen: string[] = [];
+      setTurnHandler(id => { seen.push(id); return { turnId: `t-${id}` }; });
+      await flush();
+      expect(seen).toEqual(["b", "a"]);
+      expect(turnAnswers(a)).toEqual([{ requestId: 1, turnId: "t-a" }]);
+      expect(turnAnswers(b)).toEqual([{ requestId: 1, turnId: "t-b" }]);
+    });
+
+    it("replaces a held help press repeated from the same control", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1);
+      await flush();
+      askFrom(phone, 2);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }]);
+      const handler = jest.fn(() => ({ turnId: "t2" }));
+      setTurnHandler(handler);
+      await flush();
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }, { requestId: 2, turnId: "t2" }]);
+    });
+
+    it("keeps held turns from different controls and held typed questions", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1, "help");
+      await flush();
+      askFrom(phone, 2, "other");
+      await flush();
+      askFrom(phone, 3, "typed", "why?");
+      await flush();
+      askFrom(phone, 4, "typed");
+      await flush();
+      expect(turnAnswers(phone)).toEqual([]);
+      let turn = 0;
+      setTurnHandler(() => ({ turnId: `t${++turn}` }));
+      await flush();
+      expect(turnAnswers(phone).map(a => a.requestId).sort()).toEqual([1, 2, 3, 4]);
+      expect(turnAnswers(phone).every(a => a.turnId)).toBe(true);
+    });
+
+    it("drops a held turn whose interactive reloads or is removed", async () => {
+      const a = new MockPhone();
+      const b = new MockPhone();
+      addHostedInteractive("a", a);
+      addHostedInteractive("b", b);
+      askFrom(a, 1);
+      askFrom(b, 1);
+      await flush();
+      const reloaded = new MockPhone();
+      addHostedInteractive("a", reloaded);
+      removeHostedInteractive("b");
+      const handler = jest.fn(() => ({ turnId: "t" }));
+      setTurnHandler(handler);
+      await flush();
+      jest.advanceTimersByTime(kTurnHandlerWaitMs);
+      await flush();
+      expect(handler).not.toHaveBeenCalled();
+      expect(turnAnswers(a)).toEqual([]);
+      expect(turnAnswers(b)).toEqual([]);
+      expect(turnAnswers(reloaded)).toEqual([]);
+    });
+
+    it("fails a held turn whose handler throws", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1);
+      await flush();
+      setTurnHandler(() => { throw new Error("boom"); });
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "failed", message: "boom" }]);
+    });
+
+    it("answers turns at once while turns are declined", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1);
+      await flush();
+      const release = declineTurns();
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }]);
+      askFrom(phone, 2);
+      await flush();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }, { requestId: 2, error: "unavailable" }]);
+      release();
+      askFrom(phone, 3);
+      await flush();
+      expect(turnAnswers(phone)).toHaveLength(2);
+      setTurnHandler(() => ({ turnId: "t3" }));
+      await flush();
+      expect(turnAnswers(phone)[2]).toEqual({ requestId: 3, turnId: "t3" });
     });
 
     it("passes reply statuses to their listeners until they unsubscribe", async () => {

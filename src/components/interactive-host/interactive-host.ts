@@ -3,7 +3,8 @@
 // interactive: its state basis and when it was last active. The AI manager keeps each interactive's latest run.
 import { v4 as uuidv4 } from "uuid";
 import {
-  AiActionReport, AiManager, AiTurnHandler, GuidanceManager, GuidanceTourRunner, GuidanceTourStepCheck, IInteractivePhone
+  AiActionReport, AiManager, AiTurnDecision, AiTurnHandler, AiTurnRequest, GuidanceManager, GuidanceTourRunner,
+  GuidanceTourStepCheck, IInteractivePhone
 } from "@concord-consortium/interactive-api-host";
 import {
   IAiReplyStatusMessage, IGuidanceStepStatusMessage, IGuidanceTarget, JsonObject
@@ -45,6 +46,44 @@ export const guidanceManager = new GuidanceManager({
 });
 // How long a turn waits for its interactive's fresh context, and for the page's saves.
 export const kTurnPrepareMs = 2000;
+// The interactive's own wait for aiTurnStarted: lara-interactive-api's defaultAiTurnTimeout, copied because
+// importing a value from that package bundles its whole client into the page.
+export const kInteractiveTurnAckMs = 10000;
+// Room left, once a held turn reaches its handler, for the turn doc's write and the answer's way back.
+export const kTurnWriteMarginMs = 2000;
+// How long a turn that arrives before the chat panel sets its handler waits for one.
+export const kTurnHandlerWaitMs = kInteractiveTurnAckMs - kTurnPrepareMs - kTurnWriteMarginMs;
+
+const kUnavailable: AiTurnDecision = { error: "unavailable" };
+interface IHeldTurn {
+  id: string;
+  request: AiTurnRequest;
+  answer: (decision: AiTurnDecision | Promise<AiTurnDecision>) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+let heldTurns: IHeldTurn[] = [];
+const declines = new Set<symbol>();
+
+const answerHeld = (held: IHeldTurn[], decide: (h: IHeldTurn) => AiTurnDecision | Promise<AiTurnDecision>) => {
+  heldTurns = heldTurns.filter(h => !held.includes(h));
+  held.forEach(h => { clearTimeout(h.timer); h.answer(decide(h)); });
+};
+// A help press repeated from the same control means the interactive gave up on the held one; a typed question
+// is never replaced.
+const repeats = (held: IHeldTurn, id: string, request: AiTurnRequest) =>
+  held.id === id && held.request.targetId === request.targetId && !held.request.text;
+const holdTurn = (id: string, request: AiTurnRequest) => new Promise<AiTurnDecision>(resolve => {
+  answerHeld(heldTurns.filter(h => repeats(h, id, request)), () => kUnavailable);
+  const held: IHeldTurn = {
+    id, request, answer: resolve, timer: setTimeout(() => {
+      console.warn(`[chat] a turn from ${id} waited ${kTurnHandlerWaitMs} ms for the tutor; answered unavailable`);
+      answerHeld([held], () => kUnavailable);
+    }, kTurnHandlerWaitMs),
+  };
+  heldTurns.push(held);
+});
+// Its interactive reloaded or left, so the AI manager posts the answer nowhere and the handler never sees it.
+const dropHeldTurns = (id: string) => answerHeld(heldTurns.filter(h => h.id === id), () => kUnavailable);
 
 export const aiManager = new AiManager({
   contextTimeoutMs: kTurnPrepareMs,
@@ -56,7 +95,8 @@ export const aiManager = new AiManager({
   },
   onRunChange: changed,
   onActionsChange: changed,
-  onTurnRequest: (id, request) => turnHandler ? turnHandler(id, request) : { error: "unavailable" },
+  onTurnRequest: (id, request) => turnHandler ? turnHandler(id, request)
+    : declines.size ? kUnavailable : holdTurn(id, request),
   onReplyStatus: (id, status) => replyStatusListeners.forEach(l => l(id, status)),
   onLateActionResult: (id, hostRequestId, result) => lateActionResultListeners.forEach(l => l(id, hostRequestId, result)),
 });
@@ -66,6 +106,7 @@ export const tourRunner = new GuidanceTourRunner(guidanceManager, {
 
 // Called on every hello: an interactive that reloaded starts a new epoch.
 export function addHostedInteractive(id: string, phone: IInteractivePhone) {
+  dropHeldTurns(id);
   if (interactives.has(id)) noteHostedReload(id);
   interactives.set(id, { id, epoch: uuidv4(), cursor: 0, lastActiveAt: 0, guidance: false });
   guidanceManager.addInteractive(id, phone);
@@ -73,6 +114,7 @@ export function addHostedInteractive(id: string, phone: IInteractivePhone) {
   changed();
 }
 export function removeHostedInteractive(id: string) {
+  dropHeldTurns(id);
   retireListeners.forEach(l => l(id));
   guidanceManager.removeInteractive(id);
   aiManager.removeInteractive(id);
@@ -116,10 +158,20 @@ export function turnInteractive(): string | undefined {
 
 export const onHostChange = (l: Listener) => { listeners.add(l); return () => { listeners.delete(l); }; };
 
-// Returns a cleanup that clears the slot only while it still holds this handler.
+// Returns a cleanup that clears the slot only while it still holds this handler. Turns held for a handler go to
+// it in the order they arrived, in a microtask, so the caller's remaining synchronous work runs first.
 export const setTurnHandler = (handler: AiTurnHandler) => {
   turnHandler = handler;
+  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() => handler(h.id, h.request)));
   return () => { if (turnHandler === handler) turnHandler = undefined; };
+};
+// Held while the page knows no turn handler will come, so turns are answered unavailable without a wait.
+// Returns the release.
+export const declineTurns = () => {
+  const token = Symbol("decline");
+  declines.add(token);
+  answerHeld(heldTurns.slice(), () => kUnavailable);
+  return () => { declines.delete(token); };
 };
 // Awaited before each tour step is shown; false fails the tour at that step. Returns a cleanup that clears the
 // slot only while it still holds this gate.
@@ -162,5 +214,6 @@ export function resetInteractiveHostForTests() {
   retireListeners.clear();
   lateActionResultListeners.clear();
   turnHandler = undefined;
+  declines.clear();
   tourStepGate = undefined;
 }

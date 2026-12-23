@@ -29,7 +29,7 @@ import { FirestoreTransport } from "./transport-firestore";
 import { ChatIdentity } from "./chat-eligibility";
 import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-contract";
 import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
-import { addStepStatusListener, setTurnHandler } from "../interactive-host/interactive-host";
+import { addStepStatusListener, declineTurns, setTurnHandler } from "../interactive-host/interactive-host";
 import { DirectivePresenter, directiveChannelOf } from "./directive-presenter";
 
 import "./chat-sidebar.scss";
@@ -150,11 +150,11 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     transport.presentationChanged?.();
   }, [transport, open, pageVisitId]);
 
-  // Turns the page's interactives start go to this panel's conversation while it is mounted; with no
-  // handler, or a transport that cannot write them, they are answered `unavailable`.
+  // Turns the page's interactives start go to this panel's conversation while it is mounted. A transport that
+  // cannot write them declines them, so they are answered `unavailable` without waiting for a handler.
   useEffect(() => {
     const { startInteractiveTurn } = transport;
-    if (!startInteractiveTurn) return;
+    if (!startInteractiveTurn) return declineTurns();
     return setTurnHandler((id, request) => startInteractiveTurn.call(transport, id, request));
   }, [transport]);
 
