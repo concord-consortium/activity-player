@@ -165,8 +165,8 @@ export const setTurnHandler = (handler: AiTurnHandler) => {
   answerHeld(heldTurns.slice(), h => Promise.resolve().then(() => handler(h.id, h.request)));
   return () => { if (turnHandler === handler) turnHandler = undefined; };
 };
-// Held while the page knows no turn handler will come, so turns are answered unavailable without a wait.
-// Returns the release.
+// Until the returned release is called, turns are answered unavailable at once: for a page that knows no turn
+// handler will come.
 export const declineTurns = () => {
   const token = Symbol("decline");
   declines.add(token);
