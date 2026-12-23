@@ -60,6 +60,7 @@ interface IHeldTurn {
   request: AiTurnRequest;
   answer: (decision: AiTurnDecision | Promise<AiTurnDecision>) => void;
   timer: ReturnType<typeof setTimeout>;
+  cursor: number;             // its interactive's cursor once the turn's own context was counted
 }
 let heldTurns: IHeldTurn[] = [];
 const declines = new Set<symbol>();
@@ -68,7 +69,7 @@ const answerHeld = (held: IHeldTurn[], decide: (h: IHeldTurn) => AiTurnDecision 
   heldTurns = heldTurns.filter(h => !held.includes(h));
   held.forEach(h => { clearTimeout(h.timer); h.answer(decide(h)); });
 };
-// A help press repeated from the same control means the interactive gave up on the held one; a typed question
+// A newer turn from the same control means the interactive gave up on a held help press; a held typed question
 // is never replaced.
 const repeats = (held: IHeldTurn, id: string, request: AiTurnRequest) =>
   held.id === id && held.request.targetId === request.targetId && !held.request.text;
@@ -79,6 +80,7 @@ const holdTurn = (id: string, request: AiTurnRequest) => new Promise<AiTurnDecis
       console.warn(`[chat] a turn from ${id} waited ${kTurnHandlerWaitMs} ms for the tutor; answered unavailable`);
       answerHeld([held], () => kUnavailable);
     }, kTurnHandlerWaitMs),
+    cursor: interactives.get(id)?.cursor ?? 0,
   };
   heldTurns.push(held);
 });
@@ -158,11 +160,18 @@ export function turnInteractive(): string | undefined {
 
 export const onHostChange = (l: Listener) => { listeners.add(l); return () => { listeners.delete(l); }; };
 
+// A held turn's own context goes with it only while it is still its interactive's latest, so the turn's
+// context and basis agree.
+const deliverable = ({ id, request, cursor }: IHeldTurn): AiTurnRequest => {
+  if (!request.context || interactives.get(id)?.cursor === cursor) return request;
+  const { context, ...rest } = request;
+  return rest;
+};
 // Returns a cleanup that clears the slot only while it still holds this handler. Turns held for a handler go to
 // it in the order they arrived, in a microtask, so the caller's remaining synchronous work runs first.
 export const setTurnHandler = (handler: AiTurnHandler) => {
   turnHandler = handler;
-  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() => handler(h.id, h.request)));
+  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() => handler(h.id, deliverable(h))));
   return () => { if (turnHandler === handler) turnHandler = undefined; };
 };
 // Until the returned release is called, turns are answered unavailable at once: for a page that knows no turn

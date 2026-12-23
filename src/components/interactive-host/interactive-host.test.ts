@@ -1,4 +1,5 @@
 import { defaultAiTurnTimeout } from "@concord-consortium/lara-interactive-api";
+import { AiTurnRequest } from "@concord-consortium/interactive-api-host";
 import {
   addHostedInteractive, addReloadListener, addReplyStatusListener, addStepStatusListener, aiManager, basisOf,
   declineTurns, guidanceManager, isHosted, kInteractiveTurnAckMs, kTurnHandlerWaitMs, kTurnPrepareMs,
@@ -354,6 +355,23 @@ describe("interactive host", () => {
       await flush();
       expect(turnAnswers(phone).map(a => a.requestId).sort()).toEqual([1, 2, 3, 4]);
       expect(turnAnswers(phone).every(a => a.turnId)).toBe(true);
+    });
+
+    it("delivers a held turn's own context only while no newer context has come", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat", context: { wind: 1 } });
+      await flush();
+      phone.fakeMessage("startAiTurn", { requestId: 2, targetId: "other", replyTo: "chat", context: { wind: 2 } });
+      await flush();
+      phone.fakeMessage("aiContext", { context: { wind: 3 } });
+      phone.fakeMessage("startAiTurn", { requestId: 3, targetId: "third", replyTo: "chat", context: { wind: 4 } });
+      await flush();
+      const delivered: AiTurnRequest[] = [];
+      setTurnHandler((_id, request) => { delivered.push(request); return { turnId: `t${delivered.length}` }; });
+      await flush();
+      expect(delivered.map(r => r.context)).toEqual([undefined, undefined, { wind: 4 }]);
+      expect(delivered.map(r => r.targetId)).toEqual(["help", "other", "third"]);
     });
 
     it("drops a held turn whose interactive reloads or is removed", async () => {
