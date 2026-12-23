@@ -49,7 +49,8 @@ import { IdleDetector } from "../utilities/idle-detector";
 import { initializeAttachmentsManager } from "@concord-consortium/interactive-api-host";
 import { ChatOutlineActivity, ChatSidebar } from "./chat/chat-sidebar";
 import { resolveChatEnabled } from "../utilities/chat-flag";
-import { getChatIdentity, shouldShowChat } from "./chat/chat-eligibility";
+import { ChatGateInputs, getChatIdentity, pageHasNoTutor, shouldShowChat } from "./chat/chat-eligibility";
+import { NoTutor } from "./chat/no-tutor";
 import { OrientationHints } from "../utilities/chat-context";
 import { __closeAllPopUps } from "../lara-plugin/plugin-api/popup";
 import { IPageChangeNotification, PageChangeNotificationErrorTimeout, PageChangeNotificationStartTimeout } from "./activity-page/page-change-notification";
@@ -577,7 +578,7 @@ export class App extends React.PureComponent<IProps, IState> {
     const chatPortalData = getPortalData();
     const chatIdentity = getChatIdentity(chatPortalData,
       chatPortalData?.type === "authenticated" ? getFirebaseUid() : undefined);
-    const showChat = shouldShowChat({
+    const chatGate: ChatGateInputs = {
       chatEnabled: this.chatEnabled,
       idle: !!idle,
       hasError: !!errorType,
@@ -585,7 +586,8 @@ export class App extends React.PureComponent<IProps, IState> {
       isContentPage: !!currentPageObj,
       isCompletionPage: !!currentPageObj?.is_completion,
       identity: chatIdentity,
-    });
+    };
+    const showChat = shouldShowChat(chatGate);
     const chatHints: OrientationHints = {
       sequenceTitle: sequence ? (sequence.display_title || sequence.title) : undefined,
       activityTitle: activity.name,
@@ -654,6 +656,7 @@ export class App extends React.PureComponent<IProps, IState> {
             outline={this.getChatOutline(sequence, activity)}
           />
         }
+        {pageHasNoTutor(chatGate) && <NoTutor />}
         {/* Last child, so the page footer is last in the reading and Tab order. */}
         <Footer
           project={project}

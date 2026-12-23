@@ -13,6 +13,9 @@ import { Footer } from "./activity-introduction/footer";
 import { EmbeddablePlugin } from "../components/activity-page/plugins/embeddable-plugin";
 import { Error } from "./error/error";
 import { IdleWarning } from "./error/idle-warning";
+import { NoTutor } from "./chat/no-tutor";
+import { setAnonymousPortalData, setPortalData } from "../firebase-db";
+import { IAnonymousPortalData } from "../portal-types";
 import _activitySinglePage from "../data/version-2/sample-new-sections-single-page-layout.json";
 import _activity from "../data/version-2/sample-new-sections-multiple-layout-types.json";
 import _activityWithGlossary from "../data/version-2/sample-new-sections-glossary-plugin.json";
@@ -180,6 +183,40 @@ describe("App component", () => {
       // shallow rendering does not render inside Footer, so any match here is outside it
       expect(wrapper.find(".version-info").length).toBe(0);
       expect(wrapper.find('[data-cy="version-info"]').length).toBe(0);
+    });
+  });
+
+  describe("a page with no tutor", () => {
+    const anonymous = {
+      type: "anonymous", userType: "learner", runKey: "run-key-123456",
+      resourceUrl: "https://authoring.concord.org/activities/123", toolId: "tool", toolUserId: "anonymous",
+      database: { appName: "report-service-dev", sourceKey: "auth.concord.org" },
+    } as unknown as IAnonymousPortalData;
+    const withChat = () => window.history.replaceState({}, "", "/?chat=true");
+    afterEach(() => {
+      window.history.replaceState({}, "", "/");
+      setPortalData(null);
+    });
+
+    it("declines interactive turns with chat off", () => {
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity, currentPage: 1 });
+      expect(wrapper.find(NoTutor).length).toBe(1);
+    });
+
+    it("leaves interactive turns to the chat with chat on, a content page and a chat identity", () => {
+      withChat();
+      setAnonymousPortalData(anonymous);
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity, currentPage: 1 });
+      expect(wrapper.find(NoTutor).length).toBe(0);
+    });
+
+    it("declines interactive turns with chat on and no chat identity", () => {
+      withChat();
+      const wrapper = shallow(<App />);
+      wrapper.setState({ activity, currentPage: 1 });
+      expect(wrapper.find(NoTutor).length).toBe(1);
     });
   });
 });

@@ -294,6 +294,17 @@ describe("ChatSidebar on the live path", () => {
     render(liveSidebar());
     await settle();
     expect(screen.queryByTestId("chat-launcher")).toBeNull();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
+  });
+
+  it("answers interactive turns at once on a page outside the assistant's pages", async () => {
+    mockMatch.mockResolvedValue(match({ pageIds: [page2.id] }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
+    rerender(liveSidebar({ p: page2 }));
+    await settle();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, turnId: "turn-1" });
   });
 
   it("asks once for a learner and never for an anonymous run", async () => {

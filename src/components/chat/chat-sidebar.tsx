@@ -31,6 +31,7 @@ import { ChatPath, ChatView, kChatDefaultView, newPageVisitId } from "./chat-con
 import { AssistantLookup, AssistantMatch, kLookupFailed, matchAssistant } from "./assistant-lookup";
 import { addStepStatusListener, declineTurns, setTurnHandler } from "../interactive-host/interactive-host";
 import { DirectivePresenter, directiveChannelOf } from "./directive-presenter";
+import { NoTutor } from "./no-tutor";
 
 import "./chat-sidebar.scss";
 
@@ -89,9 +90,11 @@ export const ChatSidebar: React.FC<IProps> = (props) => {
     return () => { current = false; };
   }, [lookupUrl]);
   // The match decides which pages the panel shows on and which view it opens in, so a learner's
-  // panel waits for it, and a failed lookup hides the chat.
-  if (match === undefined || match === kLookupFailed) return null;
-  if (match?.pageIds && !match.pageIds.includes(props.page.id)) return null;
+  // panel waits for it. A failed lookup hides the chat, and neither it nor a page outside the
+  // assistant's pages will get a tutor, so their interactives' turns are answered at once.
+  if (match === undefined) return null;
+  if (match === kLookupFailed) return <NoTutor />;
+  if (match?.pageIds && !match.pageIds.includes(props.page.id)) return <NoTutor />;
   return <ChatPanel {...props} debugMode={debugMode} match={match} />;
 };
 

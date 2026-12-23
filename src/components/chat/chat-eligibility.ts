@@ -99,3 +99,10 @@ export function shouldShowChat(inputs: ChatGateInputs): boolean {
     && !isCompletionPage
     && !!identity;
 }
+
+// States the page cannot leave by waiting. The identity is settled before the activity renders, so a page
+// without one never gets a tutor.
+export function pageHasNoTutor(inputs: ChatGateInputs): boolean {
+  const { chatEnabled, isSinglePageActivity, isContentPage, isCompletionPage, identity } = inputs;
+  return !chatEnabled || isSinglePageActivity || !isContentPage || isCompletionPage || !identity;
+}
