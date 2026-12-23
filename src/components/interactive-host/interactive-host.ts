@@ -169,13 +169,15 @@ const deliverable = ({ id, request, cursor }: IHeldTurn): AiTurnRequest => {
   const { context, ...rest } = request;
   return rest;
 };
-// Returns a cleanup that clears the slot only while it still holds this handler. Turns held for a handler go to
-// it in the order they arrived, in a microtask, so the caller's remaining synchronous work runs first; a turn
-// whose interactive was replaced by then is answered unavailable.
+// Returns a cleanup that clears the slot only while it still holds this handler. Held turns go to the handler in
+// the order they arrived, in a microtask, so the caller's remaining synchronous work runs first; a turn whose
+// interactive was replaced, or that finds no handler set, by then is answered unavailable.
 export const setTurnHandler = (handler: AiTurnHandler) => {
   turnHandler = handler;
-  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() =>
-    interactives.get(h.id)?.epoch === h.epoch ? handler(h.id, deliverable(h)) : kUnavailable));
+  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() => {
+    if (interactives.get(h.id)?.epoch !== h.epoch || !turnHandler) return kUnavailable;
+    return turnHandler(h.id, deliverable(h));
+  }));
   return () => { if (turnHandler === handler) turnHandler = undefined; };
 };
 // Until the returned release is called, turns are answered unavailable at once: for a page that knows no turn

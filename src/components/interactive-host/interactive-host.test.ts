@@ -374,7 +374,7 @@ describe("interactive host", () => {
       expect(delivered.get("quiet")?.context).toEqual({ wind: 2 });
     });
 
-    it("answers a held turn unavailable when its interactive is replaced before delivery", async () => {
+    it("does not pass a held turn to the handler when its interactive is replaced before delivery", async () => {
       const phone = new MockPhone();
       addHostedInteractive("a", phone);
       askFrom(phone, 1);
@@ -384,6 +384,31 @@ describe("interactive host", () => {
       addHostedInteractive("a", new MockPhone());
       await flush();
       expect(handler).not.toHaveBeenCalled();
+    });
+
+    it("passes a held turn to the handler set when it is delivered", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1);
+      await flush();
+      const first = jest.fn(() => ({ turnId: "first" }));
+      setTurnHandler(first);
+      setTurnHandler(() => ({ turnId: "second" }));
+      await flush();
+      expect(first).not.toHaveBeenCalled();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, turnId: "second" }]);
+    });
+
+    it("answers a held turn unavailable when its handler is cleared before delivery", async () => {
+      const phone = new MockPhone();
+      addHostedInteractive("a", phone);
+      askFrom(phone, 1);
+      await flush();
+      const handler = jest.fn(() => ({ turnId: "t1" }));
+      setTurnHandler(handler)();
+      await flush();
+      expect(handler).not.toHaveBeenCalled();
+      expect(turnAnswers(phone)).toEqual([{ requestId: 1, error: "unavailable" }]);
     });
 
     it("drops a held turn whose interactive reloads or is removed", async () => {
