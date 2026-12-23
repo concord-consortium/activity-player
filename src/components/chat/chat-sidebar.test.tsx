@@ -33,6 +33,8 @@ const forwardingCalls: boolean[] = [];
 // The page visit of each forwarding gap the panel noted.
 const forwardingGaps: string[] = [];
 const saveBeforeTurnCalls: boolean[] = [];
+// The save-before-turn settings already made when each interactive turn reached the transport.
+const savesAtTurnStart: boolean[][] = [];
 const answerForwardingCalls: boolean[] = [];
 let presentationChanges = 0;
 // The transport's unsubscribe, in order with what a test records alongside it.
@@ -60,7 +62,10 @@ jest.mock("./transport-firestore", () => {
         forwardLog: () => undefined,
         presentationChanged: () => { presentationChanges++; },
         noteForwardingGap: () => { forwardingGaps.push(opts.getLive().pageVisitId); },
-        startInteractiveTurn: async () => ({ turnId: `turn-${constructed.length}` }),
+        startInteractiveTurn: async () => {
+          savesAtTurnStart.push([...saveBeforeTurnCalls]);
+          return { turnId: `turn-${constructed.length}` };
+        },
         reserve: async () => true,
         report: () => undefined,
         dismiss: () => undefined,
@@ -214,14 +219,19 @@ const liveSidebar = ({ p = page1, identity: id = learnerIdentity, hints = { acti
 
 const settle = () => act(async () => { await Promise.resolve(); });
 
-// What the page answers a turn an interactive starts.
-const answerToInteractiveTurn = async () => {
+// Starts a turn from an interactive and returns its phone, where the page's answer lands whenever it comes.
+const startTurnFromInteractive = async () => {
   const phone = new MockInteractivePhone();
   addHostedInteractive("sim", phone);
   await act(async () => {
     phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat" });
     for (let i = 0; i < 10; i++) await Promise.resolve();
   });
+  return phone;
+};
+// What the page answers a turn an interactive starts.
+const answerToInteractiveTurn = async () => {
+  const phone = await startTurnFromInteractive();
   const answers = phone.postsOf("aiTurnStarted");
   expect(answers).toHaveLength(1);
   return answers[0].content;
@@ -233,6 +243,7 @@ describe("ChatSidebar on the live path", () => {
     forwardingCalls.length = 0;
     forwardingGaps.length = 0;
     saveBeforeTurnCalls.length = 0;
+    savesAtTurnStart.length = 0;
     answerForwardingCalls.length = 0;
     presentationChanges = 0;
     transportEvents.length = 0;
@@ -253,7 +264,20 @@ describe("ChatSidebar on the live path", () => {
     expect(constructed).toHaveLength(1);
     expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, turnId: "turn-1" });
     unmount();
-    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
+    const phone = await startTurnFromInteractive();
+    expect(phone.postsOf("aiTurnStarted")).toEqual([]);
+  });
+
+  it("delivers a turn held before the lookup answers after the panel's effects have run", async () => {
+    let answer: (m: AssistantMatch | null) => void = () => undefined;
+    mockMatch.mockReturnValue(new Promise(resolve => { answer = resolve; }));
+    render(liveSidebar());
+    const phone = await startTurnFromInteractive();
+    expect(phone.postsOf("aiTurnStarted")).toEqual([]);
+    await act(async () => { answer(match({ uploadInteractiveState: true })); });
+    await settle();
+    expect(phone.postsOf("aiTurnStarted").map(p => p.content)).toEqual([{ requestId: 1, turnId: "turn-1" }]);
+    expect(savesAtTurnStart).toEqual([[true]]);
   });
 
   it("renders nothing for a learner until the lookup answers", async () => {
@@ -265,11 +289,22 @@ describe("ChatSidebar on the live path", () => {
     expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
   });
 
-  it("renders nothing when the lookup fails", async () => {
+  it("hides the launcher and declines interactive turns when the lookup fails", async () => {
     mockMatch.mockResolvedValue(kLookupFailed);
     render(liveSidebar());
     await settle();
     expect(screen.queryByTestId("chat-launcher")).toBeNull();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
+  });
+
+  it("answers interactive turns at once on a page outside the assistant's pages", async () => {
+    mockMatch.mockResolvedValue(match({ pageIds: [page2.id] }));
+    const { rerender } = render(liveSidebar({ p: page1 }));
+    await settle();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, error: "unavailable" });
+    rerender(liveSidebar({ p: page2 }));
+    await settle();
+    expect(await answerToInteractiveTurn()).toEqual({ requestId: 1, turnId: "turn-1" });
   });
 
   it("asks once for a learner and never for an anonymous run", async () => {

@@ -1,4 +1,4 @@
-import { ChatIdentity, getChatIdentity, shouldShowChat } from "./chat-eligibility";
+import { ChatGateInputs, ChatIdentity, getChatIdentity, pageHasNoTutor, shouldShowChat } from "./chat-eligibility";
 import { IAnonymousPortalData, IPortalData } from "../../portal-types";
 
 const anon = (runKey: string): IAnonymousPortalData => ({
@@ -96,19 +96,21 @@ describe("getChatIdentity", () => {
   });
 });
 
-describe("shouldShowChat", () => {
-  const identity: ChatIdentity = { source: "s", runKey: "run-key-123456", ownerFields: { run_key: "run-key-123456" } };
-  // The all-clear baseline: a flagged-on learner on an ordinary content page.
-  const eligible = {
-    chatEnabled: true,
-    idle: false,
-    hasError: false,
-    isSinglePageActivity: false,
-    isContentPage: true,
-    isCompletionPage: false,
-    identity,
-  };
+const learnerIdentity: ChatIdentity = {
+  source: "s", runKey: "run-key-123456", ownerFields: { run_key: "run-key-123456" },
+};
+// The all-clear baseline: a flagged-on learner on an ordinary content page.
+const eligible: ChatGateInputs = {
+  chatEnabled: true,
+  idle: false,
+  hasError: false,
+  isSinglePageActivity: false,
+  isContentPage: true,
+  isCompletionPage: false,
+  identity: learnerIdentity,
+};
 
+describe("shouldShowChat", () => {
   it("shows chat for a flagged-on learner on a content page", () => {
     expect(shouldShowChat(eligible)).toBe(true);
   });
@@ -138,5 +140,28 @@ describe("shouldShowChat", () => {
   it("stays off behind the idle and error screens", () => {
     expect(shouldShowChat({ ...eligible, idle: true })).toBe(false);
     expect(shouldShowChat({ ...eligible, hasError: true })).toBe(false);
+  });
+});
+
+describe("pageHasNoTutor", () => {
+  it("is false on a page that can get a tutor", () => {
+    expect(pageHasNoTutor(eligible)).toBe(false);
+  });
+
+  it.each<[string, Partial<ChatGateInputs>]>([
+    ["chat is off", { chatEnabled: false }],
+    ["the activity is single-page", { isSinglePageActivity: true }],
+    ["the page is not a content page", { isContentPage: false }],
+    ["the page is the completion page", { isCompletionPage: true }],
+    ["there is no chat identity", { identity: null }],
+  ])("is true when %s", (_, change) => {
+    expect(pageHasNoTutor({ ...eligible, ...change })).toBe(true);
+  });
+
+  it.each<[string, Partial<ChatGateInputs>]>([
+    ["idle", { idle: true }],
+    ["showing an error", { hasError: true }],
+  ])("is false while the page is %s, since both clear", (_, change) => {
+    expect(pageHasNoTutor({ ...eligible, ...change })).toBe(false);
   });
 });
