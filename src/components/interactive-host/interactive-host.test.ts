@@ -358,20 +358,32 @@ describe("interactive host", () => {
     });
 
     it("delivers a held turn's own context only while no newer context has come", async () => {
+      const pushed = new MockPhone();
+      const quiet = new MockPhone();
+      addHostedInteractive("pushed", pushed);
+      addHostedInteractive("quiet", quiet);
+      pushed.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat", context: { wind: 1 } });
+      quiet.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat", context: { wind: 2 } });
+      await flush();
+      pushed.fakeMessage("aiContext", { context: { wind: 3 } });
+      const delivered = new Map<string, AiTurnRequest>();
+      setTurnHandler((id, request) => { delivered.set(id, request); return { turnId: `t-${id}` }; });
+      await flush();
+      expect(delivered.size).toBe(2);
+      expect(delivered.get("pushed")).toEqual({ targetId: "help", replyTo: "chat" });
+      expect(delivered.get("quiet")?.context).toEqual({ wind: 2 });
+    });
+
+    it("answers a held turn unavailable when its interactive is replaced before delivery", async () => {
       const phone = new MockPhone();
       addHostedInteractive("a", phone);
-      phone.fakeMessage("startAiTurn", { requestId: 1, targetId: "help", replyTo: "chat", context: { wind: 1 } });
+      askFrom(phone, 1);
       await flush();
-      phone.fakeMessage("startAiTurn", { requestId: 2, targetId: "other", replyTo: "chat", context: { wind: 2 } });
+      const handler = jest.fn(() => ({ turnId: "t1" }));
+      setTurnHandler(handler);
+      addHostedInteractive("a", new MockPhone());
       await flush();
-      phone.fakeMessage("aiContext", { context: { wind: 3 } });
-      phone.fakeMessage("startAiTurn", { requestId: 3, targetId: "third", replyTo: "chat", context: { wind: 4 } });
-      await flush();
-      const delivered: AiTurnRequest[] = [];
-      setTurnHandler((_id, request) => { delivered.push(request); return { turnId: `t${delivered.length}` }; });
-      await flush();
-      expect(delivered.map(r => r.context)).toEqual([undefined, undefined, { wind: 4 }]);
-      expect(delivered.map(r => r.targetId)).toEqual(["help", "other", "third"]);
+      expect(handler).not.toHaveBeenCalled();
     });
 
     it("drops a held turn whose interactive reloads or is removed", async () => {

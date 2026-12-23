@@ -198,13 +198,14 @@ describe("App component", () => {
       setPortalData(null);
     });
 
-    it("declines interactive turns with chat off", () => {
+    it("renders NoTutor with chat off", () => {
+      setAnonymousPortalData(anonymous);
       const wrapper = shallow(<App />);
       wrapper.setState({ activity, currentPage: 1 });
       expect(wrapper.find(NoTutor).length).toBe(1);
     });
 
-    it("leaves interactive turns to the chat with chat on, a content page and a chat identity", () => {
+    it("renders no NoTutor with chat on, a content page and a chat identity", () => {
       withChat();
       setAnonymousPortalData(anonymous);
       const wrapper = shallow(<App />);
@@ -212,7 +213,7 @@ describe("App component", () => {
       expect(wrapper.find(NoTutor).length).toBe(0);
     });
 
-    it("declines interactive turns with chat on and no chat identity", () => {
+    it("renders NoTutor with chat on and no chat identity", () => {
       withChat();
       const wrapper = shallow(<App />);
       wrapper.setState({ activity, currentPage: 1 });

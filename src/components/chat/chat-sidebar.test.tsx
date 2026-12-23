@@ -289,7 +289,7 @@ describe("ChatSidebar on the live path", () => {
     expect(screen.getByTestId("chat-launcher")).toBeInTheDocument();
   });
 
-  it("renders nothing when the lookup fails", async () => {
+  it("hides the launcher and declines interactive turns when the lookup fails", async () => {
     mockMatch.mockResolvedValue(kLookupFailed);
     render(liveSidebar());
     await settle();

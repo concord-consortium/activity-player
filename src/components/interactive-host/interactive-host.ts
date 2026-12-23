@@ -60,6 +60,7 @@ interface IHeldTurn {
   request: AiTurnRequest;
   answer: (decision: AiTurnDecision | Promise<AiTurnDecision>) => void;
   timer: ReturnType<typeof setTimeout>;
+  epoch: string | undefined;
   cursor: number;             // its interactive's cursor once the turn's own context was counted
 }
 let heldTurns: IHeldTurn[] = [];
@@ -80,6 +81,7 @@ const holdTurn = (id: string, request: AiTurnRequest) => new Promise<AiTurnDecis
       console.warn(`[chat] a turn from ${id} waited ${kTurnHandlerWaitMs} ms for the tutor; answered unavailable`);
       answerHeld([held], () => kUnavailable);
     }, kTurnHandlerWaitMs),
+    epoch: interactives.get(id)?.epoch,
     cursor: interactives.get(id)?.cursor ?? 0,
   };
   heldTurns.push(held);
@@ -168,10 +170,12 @@ const deliverable = ({ id, request, cursor }: IHeldTurn): AiTurnRequest => {
   return rest;
 };
 // Returns a cleanup that clears the slot only while it still holds this handler. Turns held for a handler go to
-// it in the order they arrived, in a microtask, so the caller's remaining synchronous work runs first.
+// it in the order they arrived, in a microtask, so the caller's remaining synchronous work runs first; a turn
+// whose interactive was replaced by then is answered unavailable.
 export const setTurnHandler = (handler: AiTurnHandler) => {
   turnHandler = handler;
-  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() => handler(h.id, deliverable(h))));
+  answerHeld(heldTurns.slice(), h => Promise.resolve().then(() =>
+    interactives.get(h.id)?.epoch === h.epoch ? handler(h.id, deliverable(h)) : kUnavailable));
   return () => { if (turnHandler === handler) turnHandler = undefined; };
 };
 // Until the returned release is called, turns are answered unavailable at once: for a page that knows no turn
