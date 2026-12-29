@@ -66,4 +66,11 @@ describe("Header component", () => {
     render(<DynamicTextTester><Header project={project1} userName={"test student"} contentName={"test activity"} /></DynamicTextTester>);
     expect(screen.getByRole("banner")).toBeInTheDocument();
   });
+
+  it("tells the account owner when the run is a Learner Mode run", () => {
+    const tagged = shallow(<Header project={project1} userName="Pat Teacher" isTeacherPreviewStudent={true} contentName="a" />);
+    expect(tagged.find(AccountOwner).prop("isTeacherPreviewStudent")).toBe(true);
+    const plain = shallow(<Header project={project1} userName="Sam Student" contentName="a" />);
+    expect(plain.find(AccountOwner).prop("isTeacherPreviewStudent")).toBeFalsy();
+  });
 });

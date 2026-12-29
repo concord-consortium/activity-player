@@ -536,6 +536,7 @@ export class App extends React.PureComponent<IProps, IState> {
               ? <SequenceIntroduction
                   sequence={this.state.sequence}
                   username={this.state.username}
+                  isTeacherPreviewStudent={!!this.state.portalData?.isTeacherPreviewStudent}
                   onSelectActivity={this.handleSelectActivity}
                 />
               : this.state.loadingOverrides
@@ -606,6 +607,7 @@ export class App extends React.PureComponent<IProps, IState> {
           fullWidth={fullWidth}
           project={project}
           userName={username}
+          isTeacherPreviewStudent={!!portalData?.isTeacherPreviewStudent}
           contentName={sequence ? sequence.display_title || sequence.title || "" : activity.name}
           showSequence={sequence !== undefined}
           onShowSequence={sequence !== undefined ? this.handleShowSequenceIntro : undefined}

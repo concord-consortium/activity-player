@@ -1,8 +1,13 @@
 import React from "react";
-import { shallow } from "enzyme";
+import { shallow, ShallowWrapper } from "enzyme";
 import { App } from "./app";
+import { Header } from "./activity-header/header";
+import { SequenceIntroduction } from "./sequence-introduction/sequence-introduction";
 import { kSessionExpiredMessage } from "./error/error-messages";
+import { Logger } from "../lib/logger";
+import { setQueryValue } from "../utilities/url-query";
 import _activity from "../data/version-2/sample-new-sections-multiple-layout-types.json";
+import _sequence from "../data/version-2/sample-new-sections-sequence.json";
 
 let mockBearerToken: string | null = null;
 jest.mock("../utilities/auth-utils", () => ({
@@ -42,7 +47,8 @@ jest.mock("../firebase-db", () => ({
 
 jest.mock("../lara-api", () => ({
   ...jest.requireActual("../lara-api"),
-  getActivityDefinition: jest.fn(() => Promise.resolve(_activity))
+  getActivityDefinition: jest.fn(() => Promise.resolve(_activity)),
+  getSequenceDefinition: jest.fn(() => Promise.resolve(_sequence))
 }));
 
 jest.mock("../lib/logger", () => ({
@@ -159,5 +165,91 @@ describe("App portal token handling", () => {
     await expect(mockJobExecutorConfig.getFirebaseJWT("report-service-dev")).rejects.toMatchObject({ message: kSessionExpiredMessage });
     for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0));
     expect(wrapper.state("errorType")).toBeNull();
+  });
+});
+
+describe("App header name", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetchPortalData.mockResolvedValue(mockPortalData);
+  });
+  afterEach(() => {
+    jest.requireActual("../portal-jwt-manager").getPortalJWTManager()?.dispose();
+    window.history.replaceState(null, "", "/");
+  });
+
+  const header = (wrapper: ShallowWrapper) => wrapper.find(Header);
+
+  it("shows a Learner Mode account's name with the (LM) tag", async () => {
+    mockBearerToken = "launch-token";
+    mockFetchPortalJWT.mockResolvedValue({ basePortalUrl: "https://portal/", rawPortalJWT: "portal-jwt", portalJWT: mockPortalJWT("learner") });
+    mockFetchPortalData.mockResolvedValue({ ...mockPortalData, fullName: "Pat Teacher", isTeacherPreviewStudent: true });
+    const wrapper = await mountApp();
+    expect(header(wrapper).prop("userName")).toBe("Pat Teacher");
+    expect(header(wrapper).prop("isTeacherPreviewStudent")).toBe(true);
+  });
+
+  it("shows a student's name without the tag", async () => {
+    mockBearerToken = "launch-token";
+    mockFetchPortalJWT.mockResolvedValue({ basePortalUrl: "https://portal/", rawPortalJWT: "portal-jwt", portalJWT: mockPortalJWT("learner") });
+    mockFetchPortalData.mockResolvedValue({ ...mockPortalData, fullName: "Sam Student", isTeacherPreviewStudent: false });
+    const wrapper = await mountApp();
+    expect(header(wrapper).prop("userName")).toBe("Sam Student");
+    expect(header(wrapper).prop("isTeacherPreviewStudent")).toBe(false);
+  });
+
+  it("shows Anonymous without the tag on a teacher's preview from the portal", async () => {
+    mockBearerToken = null;
+    setQueryValue("preview", "true");
+    setQueryValue("domain", "https://portal/");
+    setQueryValue("domain_uid", "7");
+    const wrapper = await mountApp();
+    expect(header(wrapper).prop("userName")).toBe("Anonymous");
+    expect(header(wrapper).prop("isTeacherPreviewStudent")).toBe(false);
+  });
+
+  it("shows Anonymous without the tag in the teacher edition from the portal", async () => {
+    mockBearerToken = null;
+    setQueryValue("mode", "teacher-edition");
+    setQueryValue("domain", "https://portal/");
+    setQueryValue("domain_uid", "7");
+    const wrapper = await mountApp();
+    expect(wrapper.state("teacherEditionMode")).toBe(true);
+    expect(header(wrapper).prop("userName")).toBe("Anonymous");
+    expect(header(wrapper).prop("isTeacherPreviewStudent")).toBe(false);
+  });
+
+  it("keeps Teacher without the tag in the teacher edition from the class dashboard", async () => {
+    mockBearerToken = "launch-token";
+    setQueryValue("mode", "teacher-edition");
+    mockFetchPortalJWT.mockResolvedValue({ basePortalUrl: "https://portal/", rawPortalJWT: "portal-jwt", portalJWT: mockPortalJWT("teacher") });
+    const wrapper = await mountApp();
+    expect(header(wrapper).prop("userName")).toBe("Teacher");
+    expect(header(wrapper).prop("isTeacherPreviewStudent")).toBe(false);
+  });
+
+  it("shows the (LM) tag on a sequence's introduction page", async () => {
+    mockBearerToken = "launch-token";
+    setQueryValue("sequence", "https://authoring/sequences/1.json");
+    mockFetchPortalJWT.mockResolvedValue({ basePortalUrl: "https://portal/", rawPortalJWT: "portal-jwt", portalJWT: mockPortalJWT("learner") });
+    mockFetchPortalData.mockResolvedValue({ ...mockPortalData, fullName: "Pat Teacher", isTeacherPreviewStudent: true });
+    const wrapper = await mountApp();
+    expect(wrapper.state("showSequenceIntro")).toBe(true);
+    expect(wrapper.find(SequenceIntroduction).prop("username")).toBe("Pat Teacher");
+    expect(wrapper.find(SequenceIntroduction).prop("isTeacherPreviewStudent")).toBe(true);
+  });
+
+  it("logs a Learner Mode account under its bare name", async () => {
+    const appElement = document.createElement("div");
+    appElement.id = "app";
+    document.body.appendChild(appElement);
+    const initializeLogger = jest.spyOn(Logger, "initializeLogger").mockImplementation(() => undefined);
+    mockBearerToken = "launch-token";
+    mockFetchPortalJWT.mockResolvedValue({ basePortalUrl: "https://portal/", rawPortalJWT: "portal-jwt", portalJWT: mockPortalJWT("learner") });
+    mockFetchPortalData.mockResolvedValue({ ...mockPortalData, fullName: "Pat Teacher", isTeacherPreviewStudent: true });
+    await mountApp();
+    expect(initializeLogger).toHaveBeenCalledWith(expect.objectContaining({ username: "Pat Teacher" }));
+    initializeLogger.mockRestore();
+    appElement.remove();
   });
 });
