@@ -12,13 +12,13 @@ Which name the Activity Player shows for each kind of launch, and how it marks a
 | Preview or teacher edition from the portal | none (the portal adds only `domain` and `domain_uid`) | "Anonymous" |
 | Teacher edition from the class dashboard (OAuth) | teacher portal JWT | "Teacher" |
 
-The name appears in three places: `AccountOwner`, in both the activity header and the sequence introduction page's header, and the heading of `IdleWarning` ("<name>, your session is about to expire."). The same string goes to `Logger.initializeLogger` as the logged username.
+The name appears in three places: `AccountOwner`, in both the activity header and the sequence introduction page's header, and the heading of `IdleWarning` ("<name>, your session is about to expire."). For a learner launch, the same string goes to `Logger.initializeLogger` as the logged username. The other two launches log the teacher as `<uid>@<portal hostname>` (`getLoggingTeacherUsername`), from `domain_uid` and `domain` or from the teacher JWT, so the shown "Anonymous" or "Teacher" does not find their logged events.
 
 ## The (LM) tag
 
 - **Where the flag comes from.** Each student in the portal's class info (`GET api/v1/classes/:id`, the portal JWT's `class_info_url`) carries `is_teacher_preview_student`, from portal v2.32.0. `getClassInfo` reads it into a boolean, the one place it is normalized, and `fetchPortalData` copies the launching student's value onto `IPortalData.isTeacherPreviewStudent`. An older portal sends no field, which reads as no tag. Report-service's `student_user_type` (`teacher_learner`) keys on the same portal flag.
 - **Where it is shown.** `App` reads the flag from `state.portalData` in render rather than keeping a copy in state, and passes it to both headers and the idle warning. Preview and teacher edition launches have no learner portal data, so they never show the tag.
-- **What it looks like.** `LearnerModeTag` renders the portal's own markup from its `StudentName` component: a space, then `(<abbr title="Learner Mode user">LM</abbr>)`. Teachers learn what "(LM)" means in the portal, so the Activity Player matches it. Screen readers read the visible "(LM)" with the name; most skip the `title`, and the tooltip is not reachable by keyboard, so the visible text is the cue and the tooltip only expands it.
+- **What it looks like.** `LearnerModeTag` renders the portal's own markup from its `StudentName` component: a space, then `(<abbr title="Learner Mode user">LM</abbr>)`. Teachers learn what "(LM)" means in the portal, so the Activity Player matches it. The visible "(LM)" is the cue: Chromium's accessibility tree names the account with it, and the `title` is a tooltip that keyboard users cannot reach. Spoken output has not been checked in a screen reader.
 - **Display only.** The tag is a separate flag, not part of `state.username`. Folding it into the name would change the username in every logged event for a Learner Mode run, which researchers read, and nothing saved for the run differs from a student's.
 
 ## Testing
