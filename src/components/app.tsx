@@ -559,6 +559,7 @@ export class App extends React.PureComponent<IProps, IState> {
     if (!activity) return renderStatusScreen(<div>Loading</div>);
     const totalPreviousQuestions = numQuestionsOnPreviousPages(currentPage, activity);
     const fullWidth = (currentPage !== 0) && pageHasResponsiveSection(activity.pages[currentPage - 1]);
+    const isTeacherPreviewStudent = !!portalData?.isTeacherPreviewStudent;
     const project = activity.project ? activity.project : null;
     const activityLevelPlugins: IEmbeddablePlugin[] = getActivityLevelPlugins(activity);
     const isCompletionPage = currentPage > 0 && activity.pages[currentPage - 1].is_completion;
@@ -607,7 +608,7 @@ export class App extends React.PureComponent<IProps, IState> {
           fullWidth={fullWidth}
           project={project}
           userName={username}
-          isTeacherPreviewStudent={!!portalData?.isTeacherPreviewStudent}
+          isTeacherPreviewStudent={isTeacherPreviewStudent}
           contentName={sequence ? sequence.display_title || sequence.title || "" : activity.name}
           showSequence={sequence !== undefined}
           onShowSequence={sequence !== undefined ? this.handleShowSequenceIntro : undefined}
@@ -618,7 +619,7 @@ export class App extends React.PureComponent<IProps, IState> {
             // __cypressLoggedIn is used to trigger logged in code path for Cypress tests.
             // Eventually it should be replaced with better patterns for testing logged in users (probably via using
             // `token` param and stubbing network requests).
-            timeout={kTimeout} username={username} isTeacherPreviewStudent={!!portalData?.isTeacherPreviewStudent} anonymous={!portalData && queryValue("__cypressLoggedIn") !== "true"}
+            timeout={kTimeout} username={username} isTeacherPreviewStudent={isTeacherPreviewStudent} anonymous={!portalData && queryValue("__cypressLoggedIn") !== "true"}
             onTimeout={this.handleTimeout} onContinue={this.handleContinueSession} onExit={this.goToPortal}
           />
         }
