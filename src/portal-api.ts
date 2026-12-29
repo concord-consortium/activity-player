@@ -21,6 +21,10 @@ interface RawUser {
   last_name: string;
 }
 
+interface RawStudent extends RawUser {
+  is_teacher_preview_student?: boolean;
+}
+
 interface User {
   id: string;
   portal: string;
@@ -39,6 +43,7 @@ interface User {
 
 interface StudentUser extends User {
   type: "student";
+  isTeacherPreviewStudent: boolean;
 }
 
 export interface TeacherUser extends User {
@@ -60,7 +65,7 @@ export interface RawClassInfo {
   state: string;
   class_hash: string;
   teachers: RawUser[];
-  students: RawUser[];
+  students: RawStudent[];
   offerings: IOffering[];
 }
 
@@ -281,6 +286,7 @@ const getClassInfo = (params: GetClassInfoParams) => {
               firstName: rawStudent.first_name,
               lastName: rawStudent.last_name,
               fullName,
+              isTeacherPreviewStudent: !!rawStudent.is_teacher_preview_student,
               className: rawClassInfo.name,
               classHash: rawClassInfo.class_hash,
               offeringId,
@@ -420,7 +426,8 @@ export const fetchPortalData = async (rawPortalJWT: string, portalJWT: PortalJWT
   // dealing with mis-matched data when we load data in originally saved on another branch.
   // This is currently unused for the purpose of saving and loading data
   const toolId = window.location.hostname + window.location.pathname;
-  const fullName = classInfo.students.find(s => s.id.toString() === portalJWT.uid.toString())?.fullName;
+  const student = classInfo.students.find(s => s.id.toString() === portalJWT.uid.toString());
+  const fullName = student?.fullName;
 
   const rawPortalData: IPortalData = {
     type: "authenticated",
@@ -434,6 +441,7 @@ export const fetchPortalData = async (rawPortalJWT: string, portalJWT: PortalJWT
     toolId,
     resourceUrl: getResourceUrl(),
     fullName,
+    isTeacherPreviewStudent: student?.isTeacherPreviewStudent,
     learnerKey: firebaseJWT.claims.user_type === "learner"
                   ? getStudentLearnerKey(portalJWT, firebaseJWT)
                   : undefined,

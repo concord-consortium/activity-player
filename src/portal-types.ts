@@ -46,6 +46,8 @@ export interface IPortalData extends ILTIPartial {
   toolId: string;
   resourceUrl: string;
   fullName?: string;
+  // The launching student is a teacher's Learner Mode account.
+  isTeacherPreviewStudent?: boolean;
   learnerKey?: string;
   basePortalUrl?: string;
   portalJWT?: PortalJWT;

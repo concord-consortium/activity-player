@@ -1,6 +1,8 @@
 import jwt from "jsonwebtoken";
 import superagent from "superagent";
-import { firebaseAppName, clearFirebaseAppName, refreshPortalJWT, refreshActivityPlayerFirebaseJWT, refreshTokenServiceJWT } from "./portal-api";
+import { firebaseAppName, clearFirebaseAppName, fetchPortalData, refreshPortalJWT, refreshActivityPlayerFirebaseJWT, refreshTokenServiceJWT } from "./portal-api";
+import { PortalJWT } from "./portal-types";
+import { setQueryValue } from "./utilities/url-query";
 
 const mockRequest: Record<string, jest.Mock> = {
   set: jest.fn(() => mockRequest),
@@ -99,4 +101,51 @@ describe("firebaseAppName", () => {
 
   });
 
+});
+
+describe("fetchPortalData", () => {
+  const classInfoUrl = "https://portal/api/v1/classes/1";
+  const classInfo = {
+    id: 1, uri: classInfoUrl, name: "Class", state: "MA", class_hash: "hash", teachers: [], offerings: [],
+    students: [
+      { id: "https://portal/users/7", first_name: "Pat", last_name: "Teacher", is_teacher_preview_student: true },
+      { id: "https://portal/users/8", first_name: "Sam", last_name: "Student", is_teacher_preview_student: false },
+      { id: "https://portal/users/9", first_name: "Old", last_name: "Portal" }
+    ]
+  };
+  const firebaseToken = jwt.sign({ returnUrl: "https://portal/learners/5",
+    claims: { user_type: "learner", platform_id: "https://portal", platform_user_id: 7 } }, "secret");
+  const launchAs = (uid: number) => fetchPortalData("raw-portal-jwt", {
+    uid, user_type: "learner", domain: "https://portal/", class_info_url: classInfoUrl, offering_id: 3
+  } as PortalJWT);
+
+  beforeEach(() => {
+    setQueryValue("domain", "https://portal/");
+    mockRequest.end.mockImplementation((cb: any) => {
+      const calls = (superagent.get as jest.Mock).mock.calls;
+      const url = calls[calls.length - 1][0];
+      if (url === classInfoUrl) cb(null, { body: classInfo });
+      else if (url.includes("/api/v1/offerings/")) cb(null, { body: { id: 3, activity_url: "https://authoring/1", rubric_url: "", locked: false, students: [] } });
+      else cb(null, { body: { token: firebaseToken } });
+    });
+  });
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("marks a launch by a teacher's Learner Mode account", async () => {
+    const portalData = await launchAs(7);
+    expect(portalData.fullName).toBe("Pat Teacher");
+    expect(portalData.isTeacherPreviewStudent).toBe(true);
+  });
+
+  it("does not mark a student in the same class", async () => {
+    const portalData = await launchAs(8);
+    expect(portalData.fullName).toBe("Sam Student");
+    expect(portalData.isTeacherPreviewStudent).toBe(false);
+  });
+
+  it("does not mark a student when the portal sends no flag", async () => {
+    const portalData = await launchAs(9);
+    expect(portalData.fullName).toBe("Old Portal");
+    expect(portalData.isTeacherPreviewStudent).toBe(false);
+  });
 });
