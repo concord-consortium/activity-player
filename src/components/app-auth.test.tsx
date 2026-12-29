@@ -3,6 +3,7 @@ import { shallow, ShallowWrapper } from "enzyme";
 import { App } from "./app";
 import { Header } from "./activity-header/header";
 import { SequenceIntroduction } from "./sequence-introduction/sequence-introduction";
+import { IdleWarning } from "./error/idle-warning";
 import { kSessionExpiredMessage } from "./error/error-messages";
 import { Logger } from "../lib/logger";
 import { setQueryValue } from "../utilities/url-query";
@@ -251,5 +252,26 @@ describe("App header name", () => {
     expect(initializeLogger).toHaveBeenCalledWith(expect.objectContaining({ username: "Pat Teacher" }));
     initializeLogger.mockRestore();
     appElement.remove();
+  });
+
+  const idleWarningFor = async (portalData: Record<string, unknown>) => {
+    mockBearerToken = "launch-token";
+    mockFetchPortalJWT.mockResolvedValue({ basePortalUrl: "https://portal/", rawPortalJWT: "portal-jwt", portalJWT: mockPortalJWT("learner") });
+    mockFetchPortalData.mockResolvedValue(portalData);
+    const wrapper = await mountApp();
+    wrapper.setState({ idle: true });
+    return wrapper.find(IdleWarning);
+  };
+
+  it("tags a Learner Mode account's name in the idle warning", async () => {
+    const warning = await idleWarningFor({ ...mockPortalData, fullName: "Pat Teacher", isTeacherPreviewStudent: true });
+    expect(warning.prop("username")).toBe("Pat Teacher");
+    expect(warning.prop("isTeacherPreviewStudent")).toBe(true);
+  });
+
+  it("leaves a student's name untagged in the idle warning", async () => {
+    const warning = await idleWarningFor({ ...mockPortalData, fullName: "Sam Student" });
+    expect(warning.prop("username")).toBe("Sam Student");
+    expect(warning.prop("isTeacherPreviewStudent")).toBe(false);
   });
 });

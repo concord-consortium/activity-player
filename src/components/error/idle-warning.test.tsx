@@ -2,6 +2,7 @@ import React from "react";
 import { IdleWarning } from "./idle-warning";
 import { shallow, mount } from "enzyme";
 import { act } from "react-dom/test-utils";
+import { render, screen } from "@testing-library/react";
 
 describe("IdleWarning component", () => {
   describe("when user is logged in", () => {
@@ -63,6 +64,17 @@ describe("IdleWarning component", () => {
       expect(wrapper.find('[data-cy="exit"]').length).toBe(1);
       wrapper.find('[data-cy="exit"]').simulate("click");
       expect(props.onExit).toHaveBeenCalled();
+    });
+
+    it("adds (LM) after a Learner Mode account's name", () => {
+      render(<IdleWarning {...getProps()} username="Pat Teacher" isTeacherPreviewStudent={true} />);
+      expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Pat Teacher \(LM\), your session is about to expire\.$/);
+      expect(screen.getByTitle("Learner Mode user").tagName).toBe("ABBR");
+    });
+
+    it("shows only the name otherwise", () => {
+      render(<IdleWarning {...getProps()} username="Sam Student" />);
+      expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Sam Student, your session is about to expire\.$/);
     });
   });
 

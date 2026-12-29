@@ -618,7 +618,7 @@ export class App extends React.PureComponent<IProps, IState> {
             // __cypressLoggedIn is used to trigger logged in code path for Cypress tests.
             // Eventually it should be replaced with better patterns for testing logged in users (probably via using
             // `token` param and stubbing network requests).
-            timeout={kTimeout} username={username} anonymous={!portalData && queryValue("__cypressLoggedIn") !== "true"}
+            timeout={kTimeout} username={username} isTeacherPreviewStudent={!!portalData?.isTeacherPreviewStudent} anonymous={!portalData && queryValue("__cypressLoggedIn") !== "true"}
             onTimeout={this.handleTimeout} onContinue={this.handleContinueSession} onExit={this.goToPortal}
           />
         }

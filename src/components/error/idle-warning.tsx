@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
+import { LearnerModeTag } from "../learner-mode-tag";
 import "./error.scss";
 
 interface IProps {
   username: string;
+  isTeacherPreviewStudent?: boolean;
   anonymous: boolean;
   timeout: number;
   onTimeout: () => void;
@@ -12,7 +14,7 @@ interface IProps {
 
 const kMaxTimeInterval = 500; // ms
 
-export const IdleWarning: React.FC<IProps> = ({ username, anonymous, timeout, onTimeout, onContinue, onExit }) => {
+export const IdleWarning: React.FC<IProps> = ({ username, isTeacherPreviewStudent, anonymous, timeout, onTimeout, onContinue, onExit }) => {
   const [ time, setTime ] = useState(0);
 
   useEffect(() => {
@@ -53,7 +55,7 @@ export const IdleWarning: React.FC<IProps> = ({ username, anonymous, timeout, on
         </div>
         :
         <div>
-          <h1>{username }, your session is about to expire.</h1>
+          <h1>{username}{isTeacherPreviewStudent && <LearnerModeTag />}, your session is about to expire.</h1>
           <p>You will be logged out automatically in 
             <b>{min > 1 && ` ${min} minutes and`}{min === 1 && ` ${min} minute and`}{` ${sec} seconds` }</b>.
           </p>
