@@ -43,6 +43,7 @@ You *do not* need to build to deploy the code, that is automatic.  See more info
    `TypeScript React` in the status bar and select 'Use Workspace Version' in the popup menu.
 2. When coding, use 2 spaces for indentation.
 3. SVG icons are imported directly into the project in src/assets/. SVGR is used to convert SVGs to React components which can be directly imported into other React components (attributes such as fill can be styled using CSS classes).
+4. Which account name the header shows for each kind of launch, and how a teacher's Learner Mode account is tagged "(LM)", is in [docs/learner-mode.md](docs/learner-mode.md).
 
 ### Locally Testing Reports
 
