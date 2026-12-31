@@ -18,7 +18,7 @@
 // Logs:    a log from an interactive that has reported a run carries the event observation and the page
 //          visit's capture completeness, read when the doc is written, on learner paths.
 // Directives: each reply shown as a new arrival goes to the onReplyPresented listeners, which show its
-//          highlights and tours in the interactives.
+//          highlights and tours, and send its change requests, in the interactives.
 //
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
@@ -843,10 +843,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     }
     const content = { text: String(d.userText) };
     if (d.needsReservation !== true) {
-      // With no receipt to wait for, its highlights and tours follow once the interactive has the reply.
+      // With no receipt to wait for, its directives follow once the interactive has the reply.
       if (await this.sendToInteractive(turnId, turn, content)) {
         const directives = readDirectives(d);
-        const presented = { replyId: reply.id, visit: turn.visit, needsReservation: false, directives };
+        const presented = { replyId: reply.id, visit: turn.visit, needsReservation: false, directives, turnId };
         if (directives.length) this.presentedListeners.forEach(l => l(presented));
       }
       return;
@@ -874,7 +874,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (!(await this.sendToInteractive(turnId, turn, content))) return this.report(target, "unavailable");
     turn.awaitingStatus = {
       target, timer: setTimeout(() => this.endAwaitingStatus(turn, "unknown"), kReplyTimeoutMs),
-      reply: { replyId: reply.id, visit: turn.visit, needsReservation: true, directives: readDirectives(d) },
+      reply: { replyId: reply.id, visit: turn.visit, needsReservation: true, directives: readDirectives(d), turnId },
     };
   }
 

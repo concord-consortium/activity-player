@@ -1,3 +1,4 @@
+import { defaultAiActionTimeout } from "@concord-consortium/interactive-api-host";
 import {
   FirestoreTransport, ChatLiveContext, kMaxResubscribeAttempts, kResubscribeBaseMs, kVisitEndSettleMs,
 } from "./transport-firestore";
@@ -2055,6 +2056,33 @@ describe("FirestoreTransport", () => {
       expect(finals()).toEqual(["t1/s0 unavailable"]);
     });
 
+    it("a messages snapshot during the 120 s wait writes no unknown receipt for the pending request", async () => {
+      setHostedSupport("wild", { guidance: true, aiConversation: true });
+      phone.fakeMessage("aiActions", { actions: [
+        { name: "start", label: "Start", kind: "command", parameters: { type: "object", properties: {} } },
+      ] });
+      present([{ kind: "change", change: {
+        directiveId: "c1", op: "do", interactiveId: "wild", targetId: "start", value: null, label: "Start?",
+        basis: basisOf("wild")!, order: 0,
+      } }]);
+      await settle();
+      emitMessages([user, grant("c1")]);
+      await settle();
+      const requests = phone.postsOf("aiAction");
+      expect(requests).toHaveLength(1);
+      jest.advanceTimersByTime(defaultAiActionTimeout / 2);
+      emitMessages([user, grant("c1")]);
+      await settle();
+      expect(finals()).toEqual([]);
+      phone.fakeMessage("aiActionResult", {
+        hostRequestId: requests[0].content.hostRequestId, status: "declined", changeId: "chg-1", confirmationId: "conf-1",
+      });
+      await settle();
+      expect(finals()).toEqual(["c1 rendered"]);
+      expect(messageAdds.filter(d => d.kind === "log").map(d => [d.action, d.data.outcome]))
+        .toEqual([["action_result", "rejected"]]);
+    });
+
     describe("when the panel unmounts during a highlight's reservation", () => {
       const unmount = () => {
         presenter.dispose();
@@ -2789,7 +2817,7 @@ describe("FirestoreTransport", () => {
         expect(replies()).toEqual([{ turnId, text: "Because." }]);
         expect(presented).toEqual([{
           replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: false,
-          directives: [{ kind: "highlight", highlight: directive }],
+          directives: [{ kind: "highlight", highlight: directive }], turnId,
         }]);
         expect(statuses()).toEqual([]);
       });
@@ -2860,7 +2888,7 @@ describe("FirestoreTransport", () => {
           phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
           expect(presented).toEqual([{
             replyId: "a1", visit: { pageVisitId: "visit-1", activityId: 9, pageId: 2000 }, needsReservation: true,
-            rendered: true, directives: [{ kind: "highlight", highlight: directive }],
+            rendered: true, directives: [{ kind: "highlight", highlight: directive }], turnId,
           }]);
         });
 

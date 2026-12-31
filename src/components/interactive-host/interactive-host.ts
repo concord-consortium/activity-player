@@ -202,7 +202,8 @@ export const addStepStatusListener = (l: StepStatusListener) => {
   stepStatusListeners.add(l);
   return () => { stepStatusListeners.delete(l); };
 };
-// An action applied after the host withdrew it, which the timeout or a cancel had already settled.
+// The result of an action the host withdrew, applied or not, arriving after its timeout or a cancel settled the
+// request.
 export const addLateActionResultListener = (l: LateActionResultListener) => {
   lateActionResultListeners.add(l);
   return () => { lateActionResultListeners.delete(l); };

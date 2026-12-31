@@ -206,7 +206,7 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     }
     if (!aiManager.sendReply(turnId, { text: replyText })) return this.report(target, "unavailable");
     this.awaiting.set(turnId, {
-      interactiveId, epoch, target, reply: { replyId, visit, needsReservation: true, directives },
+      interactiveId, epoch, target, reply: { replyId, visit, needsReservation: true, directives, turnId },
       timer: setTimeout(() => this.endAwaiting(turnId, "unknown"), kReplyTimeoutMs),
     });
   }

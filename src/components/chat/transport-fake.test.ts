@@ -381,6 +381,7 @@ describe("FakeAssistantTransport", () => {
       expect(presented).toEqual([]);
       phone.fakeMessage("aiReplyStatus", { turnId, shown: true });
       expect(presented).toHaveLength(1);
+      expect(presented[0].turnId).toBe(turnId);
       expect(presented[0].directives).toEqual([{ kind: "highlight", highlight: expect.objectContaining({
         interactiveId: "sim", targetId: "start", basis: basisOf("sim") }) }]);
       expect(debugRows()).toEqual([...kReplyRows, "Receipt: message none rendered"]);

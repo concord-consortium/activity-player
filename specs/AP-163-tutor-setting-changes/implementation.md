@@ -279,7 +279,7 @@ private async showChange(reply: IPresentedReply, change: ITutorChangeRequest, ge
   // An interactive need not push a context on every change, so `from` comes from a fresh one, asked before
   // the recheck so the recheck and the request stay in one synchronous block.
   const before = change.op === "set" ? await aiManager.requestContext(change.interactiveId) : undefined;
-  if (reply.visit.pageVisitId !== this.channel.currentPageVisitId()
+  if (generation !== this.generation || reply.visit.pageVisitId !== this.channel.currentPageVisitId()
       || basisOf(change.interactiveId)?.stateEpoch !== change.basis.stateEpoch) {
     report("stale");
     return;
@@ -317,7 +317,7 @@ private async showChange(reply: IPresentedReply, change: ITutorChangeRequest, ge
 Tests (MockInteractivePhone declaring `aiActions` with `kind`, answering `aiAction` with `aiActionResult`; jest fake timers for the 120 s timeout and the late wait). Each named for its mutation:
 - "posts aiAction with the declared parameter, the label unchanged and the reply's turn id" (asserts the whole posted content);
 - "reserves before asking, and asks nothing on a refused reservation";
-- "writes stale and asks nothing after a reload" (new epoch) and "after the page visit changed";
+- "writes stale and asks nothing after a reload" (new epoch), "after the page visit changed" and "once the presenter is disposed during the fresh context request";
 - "writes unavailable and asks nothing for a set naming a command, a do naming a setting, and an undeclared target";
 - "reports rendered and writes one applied setting_change with from and to from the fresh contexts" (the interactive pushes `{ "wind-speed": 0 }`, answers the first `getAiContext` with `{ "wind-speed": 5 }`, answers applied with `confirmationId`, then answers the second with `{ "wind-speed": 10 }`; `from` 5 catches reading the pushed context);
 - "a timed-out request takes the late declined result as failed" (advance 120 s, the mock answers the cancel with `declined` and a `confirmationId`);

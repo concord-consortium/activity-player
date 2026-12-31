@@ -1,10 +1,12 @@
-import { GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
-import { DirectiveChannel, DirectivePresenter, IPresentedReply } from "./directive-presenter";
+import { defaultAiActionTimeout, GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
+import { DirectiveChannel, DirectivePresenter, IPresentedReply, kLateResultWaitMs } from "./directive-presenter";
 import { FinalReceipt, IReceiptTarget, IReplyVisit } from "./receipts";
 import { IChangeEvent } from "./change-outcome";
-import { ITargetedHighlight, ITutorDirective, ITutorTour, readDirectives } from "./chat-contract";
 import {
-  addHostedInteractive, addStepStatusListener, basisOf, guidanceManager, removeHostedInteractive,
+  ITargetedHighlight, ITutorChangeRequest, ITutorDirective, ITutorTour, readDirectives
+} from "./chat-contract";
+import {
+  addHostedInteractive, addStepStatusListener, basisOf, guidanceManager, kTurnPrepareMs, removeHostedInteractive,
   resetInteractiveHostForTests, setHostedSupport, tourRunner
 } from "../interactive-host/interactive-host";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
@@ -712,5 +714,337 @@ describe("DirectivePresenter", () => {
       expect(tourEnds).toEqual([{ status: "completed" }]);
       expect(shows().map(s => s.tour?.tourId ?? s.text)).toEqual(["t1", "t1", "t1", "Look at d1"]);
     });
+  });
+});
+
+describe("DirectivePresenter change requests", () => {
+  let phone: MockInteractivePhone;
+  let channel: FakeChannel;
+  let presenter: DirectivePresenter;
+  let epoch: string;
+  let warn: jest.SpyInstance;
+  const kVisit = { pageVisitId: "visit-1", activityId: 9, pageId: 2000 };
+  const kMadeUp = /^ap-[0-9a-f-]{36}$/;
+
+  const declareActions = () => phone.fakeMessage("aiActions", { actions: [
+    { name: "wind-speed", label: "Wind speed", kind: "setting",
+      parameters: { type: "object", properties: { value: { type: "number" } } } },
+    { name: "start", label: "Start", kind: "command", parameters: { type: "object", properties: {} } },
+    { name: "restart", label: "Restart", parameters: { type: "object", properties: {} } },
+  ] });
+  const change = (directiveId: string, extra: Partial<ITutorChangeRequest> = {}): ITutorDirective => ({
+    kind: "change",
+    change: {
+      directiveId, op: "set", interactiveId: "wild", targetId: "wind-speed", value: 10,
+      label: "Set the **wind speed** to 10?", basis: { stateEpoch: epoch, stateCursor: "0" }, order: 0, ...extra,
+    },
+  });
+  const start = (directiveId: string, extra: Partial<ITutorChangeRequest> = {}) =>
+    change(directiveId, { op: "do", targetId: "start", value: null, label: "Start the model?", ...extra });
+  const reply = (directives: ITutorDirective[], needsReservation = true, turnId?: string): IPresentedReply => ({
+    replyId: "a1", visit: kVisit, needsReservation, directives, ...(turnId ? { turnId } : {}),
+  });
+  const actions = () => phone.postsOf("aiAction").map(p => p.content);
+  const contextRequests = () => phone.postsOf("getAiContext").map(p => p.content.hostRequestId);
+  const answerContext = (index: number, context: object) =>
+    phone.fakeMessage("aiContext", { context, hostRequestId: contextRequests()[index] });
+  const answerAction = (result: object, index = 0) =>
+    phone.fakeMessage("aiActionResult", { hostRequestId: actions()[index].hostRequestId, ...result });
+  const events = () => channel.events.map(e => e.event);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    phone = new MockInteractivePhone();
+    addHostedInteractive("wild", phone);
+    setHostedSupport("wild", { guidance: true, aiConversation: true });
+    phone.fakeMessage("guidanceTargets", { targets: [{ id: "start", label: "Start", visible: true }] });
+    declareActions();
+    epoch = basisOf("wild")!.stateEpoch;
+    channel = new FakeChannel();
+    presenter = new DirectivePresenter(channel);
+    addStepStatusListener(presenter.onStepStatus);
+  });
+  afterEach(() => {
+    presenter.dispose();
+    resetInteractiveHostForTests();
+    warn.mockRestore();
+    jest.useRealTimers();
+  });
+
+  it("posts aiAction with the declared parameter, the label unchanged and the reply's turn id", async () => {
+    presenter.present(reply([change("c1")], false, "turn-7"));
+    await flush();
+    answerContext(0, { "wind-speed": 0 });
+    await flush();
+    expect(actions()).toEqual([{
+      hostRequestId: expect.any(String), name: "wind-speed", parameters: { value: 10 },
+      label: "Set the **wind speed** to 10?", turnId: "turn-7",
+    }]);
+  });
+
+  it("posts empty parameters for an action with no value, and no turn id for a chat reply", async () => {
+    presenter.present(reply([start("c1")], false));
+    await flush();
+    expect(actions()).toEqual([
+      { hostRequestId: expect.any(String), name: "start", parameters: {}, label: "Start the model?" },
+    ]);
+  });
+
+  it("reserves before asking, and asks nothing on a refused reservation", async () => {
+    presenter.present(reply([change("c1")]));
+    await flush();
+    expect(channel.calls).toEqual(["reserve c1"]);
+    expect(contextRequests()).toEqual([]);
+    expect(actions()).toEqual([]);
+    channel.answer("c1", false);
+    await flush();
+    expect(contextRequests()).toEqual([]);
+    expect(actions()).toEqual([]);
+    expect(events()).toEqual([]);
+  });
+
+  it("writes stale and asks nothing after a reload", async () => {
+    presenter.present(reply([start("c1", { basis: { stateEpoch: "old", stateCursor: "0" } })]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    expect(channel.written).toEqual(["c1 stale"]);
+    expect(actions()).toEqual([]);
+    expect(events()).toEqual([]);
+  });
+
+  it("writes stale and asks nothing after the page visit changed", async () => {
+    presenter.present(reply([change("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    channel.pageVisitId = "visit-2";
+    answerContext(0, { "wind-speed": 0 });
+    await flush();
+    expect(channel.written).toEqual(["c1 stale"]);
+    expect(actions()).toEqual([]);
+  });
+
+  it.each([
+    ["a set naming a command", { op: "set" as const, targetId: "start", value: 1 }],
+    ["a do naming a setting", { op: "do" as const, targetId: "wind-speed", value: null }],
+    ["an undeclared target", { op: "do" as const, targetId: "helitack", value: null }],
+    ["a declaration without kind", { op: "do" as const, targetId: "restart", value: null }],
+    ["a value for an action that takes none", { op: "do" as const, targetId: "start", value: 3 }],
+  ])("writes unavailable and asks nothing for %s", async (_, extra) => {
+    presenter.present(reply([change("c1", extra)]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    if (extra.op === "set") answerContext(0, {});
+    await flush();
+    expect(channel.written).toEqual(["c1 unavailable"]);
+    expect(actions()).toEqual([]);
+    expect(events()).toEqual([]);
+  });
+
+  it("reports rendered and writes one applied setting_change with from and to from the fresh contexts", async () => {
+    phone.fakeMessage("aiContext", { context: { "wind-speed": 0 } });
+    presenter.present(reply([change("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    answerContext(0, { "wind-speed": 5 });
+    await flush();
+    answerAction({ status: "applied", changeId: "chg-1", confirmationId: "conf-1",
+      changes: [{ field: "windSpeed", from: 5, to: 10 }] });
+    await flush();
+    expect(channel.written).toEqual([]);
+    answerContext(1, { "wind-speed": 10 });
+    await flush();
+    expect(channel.written).toEqual(["c1 rendered"]);
+    expect(channel.events).toEqual([{
+      event: {
+        name: "setting_change", directive_id: "c1", authorization_ref: "conf-1", command_id: "chg-1",
+        outcome: "applied", details: { target_id: "wind-speed", requested: 10, from: 5, to: 10 },
+      },
+      visit: kVisit, interactiveId: "wild",
+    }]);
+  });
+
+  it("takes from from the latest context when the fresh one times out", async () => {
+    phone.fakeMessage("aiContext", { context: { "wind-speed": 3 } });
+    presenter.present(reply([change("c1")], false));
+    await flush();
+    jest.advanceTimersByTime(kTurnPrepareMs);
+    await flush();
+    answerAction({ status: "declined", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    expect(events()).toEqual([expect.objectContaining({
+      outcome: "rejected", details: { target_id: "wind-speed", requested: 10, from: 3, to: 3 },
+    })]);
+  });
+
+  it("takes to from the latest context when the after-context times out", async () => {
+    presenter.present(reply([change("c1")], false));
+    await flush();
+    answerContext(0, { "wind-speed": 3 });
+    await flush();
+    answerAction({ status: "applied", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    phone.fakeMessage("aiContext", { context: { "wind-speed": 10 } });
+    jest.advanceTimersByTime(kTurnPrepareMs);
+    await flush();
+    expect(events()).toEqual([expect.objectContaining({
+      outcome: "applied", details: { target_id: "wind-speed", requested: 10, from: 3, to: 10 },
+    })]);
+  });
+
+  it("a late applied result is applied, with to from a fresh after-context", async () => {
+    presenter.present(reply([change("c1")], false));
+    await flush();
+    answerContext(0, { "wind-speed": 3 });
+    await flush();
+    jest.advanceTimersByTime(defaultAiActionTimeout);
+    answerAction({ status: "applied", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    answerContext(1, { "wind-speed": 10 });
+    await flush();
+    expect(events()).toEqual([expect.objectContaining({
+      outcome: "applied", authorization_ref: "conf-1", details: { target_id: "wind-speed", requested: 10, from: 3, to: 10 },
+    })]);
+  });
+
+  it("reports stale and asks nothing when the page visit ends during the reservation", async () => {
+    presenter.present(reply([change("c1")]));
+    await flush();
+    presenter.pageVisitEnded();
+    channel.answer("c1", true);
+    await flush();
+    expect(channel.written).toEqual(["c1 stale"]);
+    expect(contextRequests()).toEqual([]);
+    expect(actions()).toEqual([]);
+    expect(events()).toEqual([]);
+  });
+
+  it("writes stale and asks nothing once the presenter is disposed during the fresh context request", async () => {
+    presenter.present(reply([change("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    presenter.dispose();
+    answerContext(0, { "wind-speed": 0 });
+    await flush();
+    expect(channel.written).toEqual(["c1 stale"]);
+    expect(actions()).toEqual([]);
+  });
+
+  it("a timed-out request takes the late declined result as failed", async () => {
+    presenter.present(reply([start("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    jest.advanceTimersByTime(defaultAiActionTimeout);
+    answerAction({ status: "declined", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    expect(phone.postsOf("cancelAiAction")).toHaveLength(1);
+    expect(channel.written).toEqual(["c1 rendered"]);
+    expect(events()).toEqual([{
+      name: "action_result", directive_id: "c1", authorization_ref: "conf-1", command_id: "chg-1",
+      outcome: "failed", details: { target_id: "start", requested: null },
+    }]);
+  });
+
+  it("a timed-out request with no late result reports rendered and writes one failed event", async () => {
+    phone.fakeMessage("aiContext", { context: { "wind-speed": 0 } });
+    presenter.present(reply([change("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    answerContext(0, { "wind-speed": 4 });
+    await flush();
+    jest.advanceTimersByTime(defaultAiActionTimeout);
+    await flush();
+    jest.advanceTimersByTime(kLateResultWaitMs - 1);
+    await flush();
+    expect(channel.written).toEqual([]);
+    jest.advanceTimersByTime(1);
+    await flush();
+    expect(channel.written).toEqual(["c1 rendered"]);
+    expect(events()).toEqual([{
+      name: "setting_change", directive_id: "c1", outcome: "failed",
+      authorization_ref: expect.stringMatching(kMadeUp), command_id: expect.stringMatching(kMadeUp),
+      details: { target_id: "wind-speed", requested: 10, from: 4, to: 4 },
+    }]);
+    expect(contextRequests()).toHaveLength(1);
+  });
+
+  it("an interactive removed while the request is pending reports rendered and writes one failed event", async () => {
+    presenter.present(reply([start("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    expect(actions()).toHaveLength(1);
+    removeHostedInteractive("wild");
+    await flush();
+    expect(channel.written).toEqual(["c1 rendered"]);
+    expect(events()).toEqual([expect.objectContaining({ name: "action_result", outcome: "failed" })]);
+  });
+
+  it("an interactive removed during the late wait reports rendered and writes one failed event", async () => {
+    presenter.present(reply([start("c1")], false));
+    await flush();
+    jest.advanceTimersByTime(defaultAiActionTimeout);
+    await flush();
+    removeHostedInteractive("wild");
+    await flush();
+    expect(events()).toEqual([expect.objectContaining({ outcome: "failed", command_id: expect.stringMatching(kMadeUp) })]);
+  });
+
+  it("a result without a confirmation is unavailable and writes no event", async () => {
+    presenter.present(reply([start("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    answerAction({ status: "refused", reason: "a run is going", changeId: "chg-1" });
+    await flush();
+    expect(channel.written).toEqual(["c1 unavailable"]);
+    expect(events()).toEqual([]);
+  });
+
+  it("a highlight after a change request waits for its outcome", async () => {
+    const highlight: ITutorDirective = { kind: "highlight", highlight: {
+      label: "Look at start", interactiveId: "wild", targetId: "start", directiveId: "h1",
+      basis: { stateEpoch: epoch, stateCursor: "0" }, order: 1,
+    } };
+    presenter.present(reply([start("c1"), highlight], false));
+    await flush();
+    expect(actions()).toHaveLength(1);
+    expect(phone.postsOf("showGuidanceStep")).toHaveLength(0);
+    answerAction({ status: "applied", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    expect(phone.postsOf("showGuidanceStep")).toHaveLength(1);
+  });
+
+  it("a reply without needsReservation asks and writes the event with no receipts", async () => {
+    presenter.present(reply([start("c1")], false));
+    await flush();
+    answerAction({ status: "declined", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    expect(channel.calls).toEqual([]);
+    expect(events()).toEqual([expect.objectContaining({ outcome: "rejected" })]);
+  });
+
+  it.each([true, false])("skips a change request whose directive id is over 128 characters (receipts: %s)",
+    async needsReservation => {
+      presenter.present(reply([start("d".repeat(129))], needsReservation));
+      await flush();
+      expect(channel.calls).toEqual([]);
+      expect(actions()).toEqual([]);
+      expect(events()).toEqual([]);
+      expect(warn).toHaveBeenCalledWith(`directive id ${"d".repeat(129)} is too long to report`);
+    });
+
+  it("skips a change request for an interactive not on the page", async () => {
+    presenter.present(reply([start("c1", { interactiveId: "elsewhere" })]));
+    await flush();
+    expect(channel.calls).toEqual([]);
+    expect(events()).toEqual([]);
   });
 });
