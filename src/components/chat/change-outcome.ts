@@ -41,8 +41,10 @@ export function parametersFor(declaration: IAiActionDeclaration, value: ChangeVa
   return names.length === 1 ? { [names[0]]: value } : undefined;
 }
 
+export const kindFor = (op: ITutorChangeRequest["op"]) => op === "set" ? "setting" : "command";
+
 export const declarationFor = (declarations: IAiActionDeclaration[], change: ITutorChangeRequest) =>
-  declarations.find(d => d.name === change.targetId && d.kind === (change.op === "set" ? "setting" : "command"));
+  declarations.find(d => d.name === change.targetId && d.kind === kindFor(change.op));
 
 const kOnTime: Record<AiActionStatus, ChangeEventOutcome> = {
   applied: "applied", declined: "rejected", refused: "failed", failed: "failed",

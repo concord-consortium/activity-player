@@ -555,6 +555,20 @@ describe("FakeAssistantTransport", () => {
       expect(debugRows()).toEqual(["Receipt: fake-d-0 none reserved", "Receipt: fake-d-0 none unavailable"]);
     });
 
+    it("/set and /do each go to the interactive declaring the target with their kind", async () => {
+      const other = new MockInteractivePhone();
+      addHostedInteractive("sim2", other);
+      setHostedSupport("sim2", { aiConversation: true });
+      other.fakeMessage("aiActions", { actions: [
+        { name: "start", label: "Start year", kind: "setting",
+          parameters: { type: "object", properties: { value: { type: "number" } } } },
+      ] });
+      await sendAndSettle("/set start 3");
+      await sendAndSettle("/do start");
+      expect(presented.map(r => r.directives[0].kind === "change" && r.directives[0].change.interactiveId))
+        .toEqual(["sim2", "sim"]);
+    });
+
     it("/set for an undeclared target answers in a debug row and asks nothing", async () => {
       await sendAndSettle("/set helitack 3");
       expect(debugRows()).toEqual(["Change helitack: refused (undeclared)"]);

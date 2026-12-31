@@ -207,7 +207,7 @@ function readChangeRequest(c: any): ITutorChangeRequest | undefined {
     return undefined;
   }
   const { directiveId, op, interactiveId, targetId, value, label, order } = c;
-  return { directiveId, op, interactiveId, targetId, value, label: label.trim(), basis, order };
+  return { directiveId, op, interactiveId, targetId, value, label, basis, order };
 }
 
 function readTourStep(s: any): ITutorTourStep | undefined {

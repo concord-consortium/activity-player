@@ -237,11 +237,11 @@ describe("chat contract", () => {
       expect(read).toEqual([
         { kind: "change", change: {
           directiveId: "c0", op: "set", interactiveId: "wild", targetId: "wind-speed", value: 10,
-          label: "Set the **wind speed** to 10?", basis, order: 0,
+          label: " Set the **wind speed** to 10? ", basis, order: 0,
         } },
         { kind: "change", change: {
           directiveId: "c1", op: "do", interactiveId: "wild", targetId: "start", value: null,
-          label: "Set the **wind speed** to 10?", basis, order: 1,
+          label: " Set the **wind speed** to 10? ", basis, order: 1,
         } },
       ]);
     });

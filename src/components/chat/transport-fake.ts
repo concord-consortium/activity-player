@@ -11,7 +11,7 @@ import {
   kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
-import { IChangeEvent } from "./change-outcome";
+import { IChangeEvent, kindFor } from "./change-outcome";
 import { FinalReceipt, IReceiptTarget, IReplyVisit, kReplyTimeoutMs, receiptKey, ReceiptStatus } from "./receipts";
 import {
   addLateActionResultListener, addReplyStatusListener, aiManager, basisOf, hostedIds, onHostChange, targetsOf,
@@ -317,7 +317,10 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
       return `Change ${targetId}: the value must be a number, a string of 1 to ${kMaxChangeString} characters`
         + (op === "set" ? " or a boolean" : " or null");
     }
-    const interactiveId = hostedIds().find(id => aiManager.getActions(id).some(a => a.name === targetId));
+    // A declaration of the op's kind wins; one of another kind still gets the request, for the recheck to refuse.
+    const declaring = (sameKind: boolean) => hostedIds().find(id => aiManager.getActions(id)
+      .some(a => a.name === targetId && (!sameKind || a.kind === kindFor(op))));
+    const interactiveId = declaring(true) ?? declaring(false);
     const basis = interactiveId && basisOf(interactiveId);
     if (!interactiveId || !basis) return `Change ${targetId}: refused (undeclared)`;
     const label = op === "set"
