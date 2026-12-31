@@ -193,7 +193,6 @@ function readTargetedHighlight(h: any): ITargetedHighlight | undefined {
 // request or in its event's details, 1 to 64.
 export const kMaxChangeTargetId = 64;
 export const kMaxChangeString = 64;
-// A setting takes a number, a string or a boolean; an action a number, a string or null.
 export const isChangeValue = (op: "set" | "do", v: unknown): v is ChangeValue =>
   (typeof v === "number" && Number.isFinite(v))
   || (typeof v === "string" && v.length > 0 && v.length <= kMaxChangeString)

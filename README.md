@@ -338,7 +338,7 @@ The documents the chat exchanges with report-service are described in [docs/chat
   * `/policy`: a message the tutor refuses to help with (`DEVELOPER_POLICY_BLOCKED`, failed, with no code shown).
   * `/paused`: a student the tutor has paused for now (`DEVELOPER_MISUSE_COOLDOWN`, retryable).
 
-  The fake also answers turns that interactives start: a canned reply, a Help reply to a turn with no text, and a silent reply to `/noreply`, sent to the interactive or the panel as the turn asks. Replies sent to an interactive, and targeted highlights and tours, are reserved and reported as a live reply's are, against a stand-in that grants every reservation; each receipt shows as a debug row.
+  The fake also answers turns that interactives start: a canned reply, a Help reply to a turn with no text, and a silent reply to `/noreply`, sent to the interactive or the panel as the turn asks. Replies sent to an interactive, targeted highlights, tours and change requests, are reserved and reported as a live reply's are, against a stand-in that grants every reservation; each receipt shows as a debug row.
 
 #### Internal parameters (used in Cypress tests)
 * __cypressLoggedIn:  triggers logged in code path for Cypress tests

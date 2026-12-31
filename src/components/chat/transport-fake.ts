@@ -7,7 +7,7 @@ import {
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
 import {
-  ChatDelivery, ChatHighlight, DeliveryState, isChangeValue, ITutorDirective, kMaxChangeTargetId, kMessageComponent,
+  ChatDelivery, ChatHighlight, DeliveryState, isChangeValue, ITutorDirective, kMaxChangeString, kMaxChangeTargetId, kMessageComponent,
   kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
@@ -314,7 +314,7 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
       return `Change ${targetId}: the value is not JSON (${(e as Error).message})`;
     }
     if (!isChangeValue(op, value)) {
-      return `Change ${targetId}: the value must be a number, a string of 1 to 64 characters`
+      return `Change ${targetId}: the value must be a number, a string of 1 to ${kMaxChangeString} characters`
         + (op === "set" ? " or a boolean" : " or null");
     }
     const interactiveId = hostedIds().find(id => aiManager.getActions(id).some(a => a.name === targetId));

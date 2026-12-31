@@ -66,7 +66,7 @@ interface ITourRun {
   awaitingHostId?: number;
 }
 
-// Only a confirmed applied change produces an event, and so needs the value after it.
+// Only an applied result with a confirmation needs the value after it.
 const confirmedApplied = (end: ChangeEnd) => {
   const report = end.kind === "late" ? end.report : end.kind === "result" ? end.outcome : undefined;
   return !!report && report.status === "applied" && !!report.confirmationId;
