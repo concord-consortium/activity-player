@@ -5,8 +5,8 @@ import { noticeText } from "./chat-contract";
 import { kReplyTimeoutMs } from "./receipts";
 import { DirectivePresenter, IPresentedReply } from "./directive-presenter";
 import {
-  addHostedInteractive, addStepStatusListener, aiManager, basisOf, removeHostedInteractive, resetInteractiveHostForTests,
-  setHostedSupport, setTurnHandler
+  addHostedInteractive, addStepStatusListener, aiManager, basisOf, kTurnPrepareMs, removeHostedInteractive,
+  resetInteractiveHostForTests, setHostedSupport, setTurnHandler
 } from "../interactive-host/interactive-host";
 import { MockInteractivePhone } from "../../test-utils/mock-interactive-phone";
 
@@ -479,6 +479,103 @@ describe("FakeAssistantTransport", () => {
       await flush();
       expect(granted).toBe(true);
       expect(debugRows()).toEqual(["Receipt: fake-d-0 fake-s-1 reserved"]);
+    });
+  });
+
+  describe("/set and /do", () => {
+    let phone: MockInteractivePhone;
+    let presenter: DirectivePresenter;
+    let requestAction: jest.SpyInstance;
+
+    beforeEach(() => {
+      phone = new MockInteractivePhone();
+      addHostedInteractive("sim", phone);
+      setHostedSupport("sim", { aiConversation: true });
+      phone.fakeMessage("aiActions", { actions: [
+        { name: "wind-speed", label: "Wind speed", kind: "setting",
+          parameters: { type: "object", properties: { value: { type: "number" } } } },
+        { name: "start", label: "Start", kind: "command", parameters: { type: "object", properties: {} } },
+        { name: "ignite", label: "Ignite", kind: "command",
+          parameters: { type: "object", properties: { count: { type: "number" } } } },
+      ] });
+      presenter = new DirectivePresenter(transport);
+      transport.onReplyPresented(reply => presenter.present(reply));
+      requestAction = jest.spyOn(aiManager, "requestAction");
+    });
+    afterEach(() => presenter.dispose());
+
+    it("/set asks the declaring interactive and shows the receipt and event rows", async () => {
+      await sendAndSettle("/set wind-speed 10");
+      expect(turns[1]).toMatchObject({ sender: "assistant", text: "Set **wind-speed** to 10?" });
+      expect(presented[0].directives).toEqual([{ kind: "change", change: {
+        directiveId: "fake-d-0", op: "set", interactiveId: "sim", targetId: "wind-speed", value: 10,
+        label: "Set **wind-speed** to 10?", basis: basisOf("sim"), order: 0,
+      } }]);
+      phone.fakeMessage("aiContext", {
+        context: { "wind-speed": 4 }, hostRequestId: phone.postsOf("getAiContext")[0].content.hostRequestId,
+      });
+      await flush();
+      const posted = phone.postsOf("aiAction");
+      expect(posted.map(p => p.content)).toEqual([{
+        hostRequestId: expect.any(String), name: "wind-speed", parameters: { value: 10 }, label: "Set **wind-speed** to 10?",
+      }]);
+      phone.fakeMessage("aiActionResult", {
+        hostRequestId: posted[0].content.hostRequestId, status: "declined", changeId: "chg-1", confirmationId: "conf-1",
+      });
+      await flush();
+      expect(debugRows()).toEqual([
+        "Receipt: fake-d-0 none reserved",
+        "Receipt: fake-d-0 none rendered",
+        'Event: setting_change rejected {"target_id":"wind-speed","requested":10,"from":4,"to":4} '
+          + "(directive fake-d-0, confirmation conf-1, command chg-1)",
+      ]);
+    });
+
+    it("/do with no value sends empty parameters", async () => {
+      await sendAndSettle("/do start");
+      expect(turns[1]).toMatchObject({ text: "Do **start**?" });
+      expect(phone.postsOf("aiAction").map(p => p.content)).toEqual([
+        { hostRequestId: expect.any(String), name: "start", parameters: {}, label: "Do **start**?" },
+      ]);
+    });
+
+    it("/do with a value names it in the label and sends it as the one parameter", async () => {
+      await sendAndSettle("/do ignite 3");
+      expect(turns[1]).toMatchObject({ text: "Do **ignite** with 3?" });
+      expect(phone.postsOf("aiAction").map(p => p.content)).toEqual([
+        { hostRequestId: expect.any(String), name: "ignite", parameters: { count: 3 }, label: "Do **ignite** with 3?" },
+      ]);
+    });
+
+    it("/set on a command is refused by the presenter's recheck", async () => {
+      await sendAndSettle("/set start 3");
+      jest.advanceTimersByTime(kTurnPrepareMs);
+      await flush();
+      expect(phone.postsOf("aiAction")).toEqual([]);
+      expect(debugRows()).toEqual(["Receipt: fake-d-0 none reserved", "Receipt: fake-d-0 none unavailable"]);
+    });
+
+    it("/set for an undeclared target answers in a debug row and asks nothing", async () => {
+      await sendAndSettle("/set helitack 3");
+      expect(debugRows()).toEqual(["Change helitack: refused (undeclared)"]);
+      expect(turns.filter(t => t.sender === "assistant" && t.variant !== "debug")).toEqual([]);
+      expect(presented).toEqual([]);
+      expect(requestAction).not.toHaveBeenCalled();
+      expect(state).toEqual({ status: "idle", recoveryOffered: false });
+    });
+
+    it.each([
+      ["/set wind-speed", "Change: usage is /set <target> <json value>"],
+      ["/do", "Change: usage is /do <target> [json value]"],
+      [`/do ${"t".repeat(65)}`, `Change ${"t".repeat(65)}: the target id must be 1 to 64 characters`],
+      ["/set wind-speed {", expect.stringMatching(/^Change wind-speed: the value is not JSON \(/)],
+      ["/set wind-speed null", "Change wind-speed: the value must be a number, a string of 1 to 64 characters or a boolean"],
+      ["/do start true", "Change start: the value must be a number, a string of 1 to 64 characters or null"],
+    ])("%s answers in a debug row and asks nothing", async (command, row) => {
+      await sendAndSettle(command);
+      expect(debugRows()).toEqual([row]);
+      expect(presented).toEqual([]);
+      expect(requestAction).not.toHaveBeenCalled();
     });
   });
 
