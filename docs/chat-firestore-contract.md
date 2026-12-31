@@ -89,7 +89,7 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | `interactive` | map | `interactiveId` (the embeddable's `ref_id`, 1 to 128), `basis {stateEpoch (1 to 128), stateCursor (1 to 20)}`, `targets` (at most 64 `{id, label, visible}`; AP drops the rest), `contextJson` (optional: the interactive's context as a JSON string of at most 16,384 characters, absent when larger) and `actionsJson` (optional: the actions the interactive declares, `{name, label, description, parameters, kind}` each as it sent them, as a JSON string of at most 16,384 characters; absent when it declares none or the string is larger). No URL |
 | page, orientation and owner fields | | as on a `user` doc |
 
-**`kind: "log"`**: a forwarded interactive log. Written by AP.
+**`kind: "log"`**: a forwarded interactive log, or a change request's event (below). Written by AP.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -99,7 +99,7 @@ Messages are immutable to AP: it creates docs and never updates or deletes them.
 | `pageId` | number | page of the interactive that emitted the log |
 | `pageVisitId` | string, 1 to 64 characters | the page visit of the interactive that emitted the log |
 | `activityUrl` | string | `getResourceUrl()`, the same value as on `user` docs, at most 2,048 characters; required on learner docs. The backend routes a conversation whose first units are logs by this host plus the doc's `activityId` |
-| `interactive_id`, `interactive_url`, `action` | string | from the interactive's log |
+| `interactive_id`, `interactive_url`, `action` | string | from the interactive's log (`interactive_url` absent on a change event) |
 | `value`, `data` | any, optional | from the interactive's log |
 | owner fields | | C2; learners also `resource_link_id` |
 | `observation` | map, optional | learner paths only, and only for an interactive that has reported a `run` since its last `hello`: REPORT-216's event observation `{current, runActive, completedRun, learnerRequestActive, typing, guidanceActive}`, all booleans, read when the doc is written. `current` is always true; `runActive` is true when the latest run is `running`; `completedRun` when it is `ended` with `endReason: "completed"`; `learnerRequestActive` while a student turn this tab wrote (typed or interactive) has no reply, offered delivery or timeout yet, and no parent `error` with a delivery since it was written (an error with no delivery is retried, so the turn stays outstanding); `typing` while the open composer has focus and unsent text; `guidanceActive` while a tour is running. Absent when the run id is over 128 characters |

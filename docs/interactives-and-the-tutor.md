@@ -1,6 +1,6 @@
 # Interactives and the tutor
 
-How the Activity Player hosts the interactive API's guidance and AI messages, so an interactive's state reaches the tutor and the tutor's replies, highlights and tours reach the interactive. The Firestore side (the `interactive`, `log`, `answer` and `receipt` docs, receipts and directives) is in [chat-firestore-contract.md](chat-firestore-contract.md); this page covers the host side and the decisions behind it. The message shapes are the interactive API's own: lara's `lara-typescript/src/interactive-api-host/interactive-host-guide.md`, section 7 "Guidance and AI messages".
+How the Activity Player hosts the interactive API's guidance and AI messages, so an interactive's state reaches the tutor and the tutor's replies, highlights, tours and change requests reach the interactive. The Firestore side (the `interactive`, `log`, `answer` and `receipt` docs, receipts and directives) is in [chat-firestore-contract.md](chat-firestore-contract.md); this page covers the host side and the decisions behind it. The message shapes are the interactive API's own: lara's `lara-typescript/src/interactive-api-host/interactive-host-guide.md`, section 7 "Guidance and AI messages".
 
 The code is in `src/components/interactive-host/` (the page's managers and what AP keeps per interactive) and `src/components/chat/` (turns, replies, receipts and directives).
 

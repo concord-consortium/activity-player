@@ -997,6 +997,36 @@ describe("DirectivePresenter change requests", () => {
     expect(events()).toEqual([expect.objectContaining({ outcome: "failed", command_id: expect.stringMatching(kMadeUp) })]);
   });
 
+  it("an applied result without a confirmation asks no after-context and is unavailable at once", async () => {
+    presenter.present(reply([change("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    answerContext(0, { "wind-speed": 0 });
+    await flush();
+    answerAction({ status: "applied", changeId: "chg-1" });
+    await flush();
+    expect(contextRequests()).toHaveLength(1);
+    expect(channel.written).toEqual(["c1 unavailable"]);
+    expect(events()).toEqual([]);
+  });
+
+  it("a page change while the request is pending still reports on the reply's visit", async () => {
+    presenter.present(reply([start("c1")]));
+    await flush();
+    channel.answer("c1", true);
+    await flush();
+    expect(actions()).toHaveLength(1);
+    channel.pageVisitId = "visit-2";
+    presenter.pageVisitEnded();
+    answerAction({ status: "declined", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    expect(channel.written).toEqual(["c1 rendered"]);
+    expect(channel.events).toEqual([
+      { event: expect.objectContaining({ outcome: "rejected" }), visit: kVisit, interactiveId: "wild" },
+    ]);
+  });
+
   it("a result without a confirmation is unavailable and writes no event", async () => {
     presenter.present(reply([start("c1")]));
     await flush();

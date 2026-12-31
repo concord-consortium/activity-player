@@ -237,7 +237,7 @@ Tests:
 **Files affected**:
 - `src/components/chat/directive-presenter.ts`: `showChange`, the late-result wait, `IPresentedReply.turnId`.
 - `src/components/chat/directive-presenter.test.ts`: the change cases.
-- `src/components/chat/transport-firestore.ts`, `transport-fake.ts`: `turnId` on the replies `routeInteractiveReply` and the fake send to an interactive's turn.
+- `src/components/chat/transport-firestore.ts`, `transport-fake.ts`: `turnId` on every reply to an interactive's turn: those `routeInteractiveReply` and the fake send to the interactive, and, in the Firestore transport, those to a `replyTo: "chat"` turn presented in the panel (R4 covers any reply to the interactive's own turn).
 - `src/components/interactive-host/interactive-host.ts`: the comment on `addLateActionResultListener` ("An action applied after the host withdrew it") describes every late result, applied or not, as LARA-237's AI manager passes them.
 
 **Estimated diff size**: ~330 lines (about half tests)

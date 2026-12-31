@@ -66,8 +66,11 @@ interface ITourRun {
   awaitingHostId?: number;
 }
 
-const changeApplied = (end: ChangeEnd) =>
-  (end.kind === "result" && end.outcome.status === "applied") || (end.kind === "late" && end.report.status === "applied");
+// Only a confirmed applied change produces an event, and so needs the value after it.
+const confirmedApplied = (end: ChangeEnd) => {
+  const report = end.kind === "late" ? end.report : end.kind === "result" ? end.outcome : undefined;
+  return !!report && report.status === "applied" && !!report.confirmationId;
+};
 
 export class DirectivePresenter {
   private queue: Array<{ reply: IPresentedReply; directive: ITutorDirective }> = [];
@@ -180,7 +183,6 @@ export class DirectivePresenter {
   // Once the request is sent, its receipt and event are written whatever the generation: a page change while it is
   // pending unmounts the interactive, which settles it, and the event belongs to the reply's own page visit.
   private async showChange(reply: IPresentedReply, change: ITutorChangeRequest, generation: number) {
-    // A change request for an interactive not on the page is never reserved and writes no event.
     if (!isHosted(change.interactiveId)) return;
     const target: IReceiptTarget = {
       replyId: reply.replyId, component: change.directiveId, stepId: "", visit: reply.visit,
@@ -230,7 +232,7 @@ export class DirectivePresenter {
       end = outcome.status === "gone" ? { kind: "noResult" } : { kind: "result", outcome };
     }
     let to: DetailValue = null;
-    if (change.op === "set" && changeApplied(end)) {
+    if (change.op === "set" && confirmedApplied(end)) {
       const fresh = await aiManager.requestContext(change.interactiveId);
       to = settingValue(fresh.status === "ok" ? fresh.context : contextOf(change.interactiveId), change.targetId);
     }

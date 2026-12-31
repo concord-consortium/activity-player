@@ -472,6 +472,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         if (shown === "shown" && presented && visit) {
           toPresent.push({
             replyId: doc.id, visit, needsReservation: d.needsReservation === true, directives: readDirectives(d),
+            ...(source?.kind === "interactive" ? { turnId: d.sourceMessageId } : {}),
           });
         }
         if (shown === "held") {
@@ -1212,10 +1213,8 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     return { ...obs, completeness: this.completeness.of(pageVisitId), ...(interactive ? { interactive } : {}) };
   }
 
-  // The event a tutor's change request leaves for the tutor's next context, written now rather than through the log
-  // forwarder, so it is never merged with another or held, and whether or not logs are being forwarded. The backend
-  // builds the event from `action` and `data` (docs/chat-firestore-contract.md, C4). It carries no observation, so it
-  // never starts an event turn of its own.
+  // Written directly, not through the log forwarder, so it is never merged or held and goes whether or not logs are
+  // forwarded; with no observation it never starts an event turn. Its shape is C4's change event.
   writeChangeEvent(event: IChangeEvent, visit: IReplyVisit, interactiveId: string): void {
     const { name, ...data } = event;
     void (async () => {

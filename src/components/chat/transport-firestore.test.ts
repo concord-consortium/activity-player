@@ -2070,7 +2070,7 @@ describe("FirestoreTransport", () => {
       await settle();
       const requests = phone.postsOf("aiAction");
       expect(requests).toHaveLength(1);
-      jest.advanceTimersByTime(defaultAiActionTimeout / 2);
+      jest.advanceTimersByTime(defaultAiActionTimeout - 1);
       emitMessages([user, grant("c1")]);
       await settle();
       expect(finals()).toEqual([]);
@@ -2792,6 +2792,19 @@ describe("FirestoreTransport", () => {
         emitParent({ status: "generating", delivery: { id: "d1", messageId: turnId, state: "unknown", code: "X" } });
         await settle();
         expect(replies()).toEqual([]);
+      });
+
+      it("presents a reply to a chat turn with the turn's id", async () => {
+        const presented: any[] = [];
+        await begin("chat");
+        transport.onReplyPresented(r => presented.push(r));
+        await deliver();
+        const directive = {
+          label: "Press Start", interactiveId: "sim", targetId: "start", directiveId: "d1",
+          basis: { stateEpoch: "e1", stateCursor: "1" }, order: 0,
+        };
+        await deliver(reply({ highlights: [directive] }));
+        expect(presented).toEqual([expect.objectContaining({ replyId: "a1", turnId })]);
       });
 
       it("shows a reply to a chat turn as an ordinary reply and sends it nowhere", async () => {
