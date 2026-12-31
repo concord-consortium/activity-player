@@ -17,6 +17,7 @@ const channel: DirectiveChannel = {
   reserve: () => Promise.resolve(true),
   report: () => undefined,
   dismiss: () => undefined,
+  writeChangeEvent: () => undefined,
 };
 
 describe("guidance step logs", () => {

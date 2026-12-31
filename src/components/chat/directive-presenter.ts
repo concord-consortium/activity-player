@@ -12,6 +12,7 @@ import {
 } from "../interactive-host/guidance-log";
 import { FinalReceipt, fitsReceiptLimits, IReceiptTarget, IReplyVisit, ReceiptChannel, receiptKey } from "./receipts";
 import { IDirectiveBasis, ITargetedHighlight, ITutorDirective, ITutorTour } from "./chat-contract";
+import { IChangeEvent } from "./change-outcome";
 
 export interface IPresentedReply {
   replyId: string;
@@ -22,12 +23,15 @@ export interface IPresentedReply {
 
 export interface DirectiveChannel extends ReceiptChannel {
   currentPageVisitId(): string;
+  // Writes the event the tutor gets in its next context, bound to the reply's page visit, at once.
+  writeChangeEvent(event: IChangeEvent, visit: IReplyVisit, interactiveId: string): void;
 }
 
 export const directiveChannelOf = (transport: object): DirectiveChannel | undefined => {
   const t = transport as Partial<DirectiveChannel>;
   return typeof t.reserve === "function" && typeof t.report === "function" && typeof t.dismiss === "function"
-    && typeof t.currentPageVisitId === "function" ? t as DirectiveChannel : undefined;
+    && typeof t.currentPageVisitId === "function" && typeof t.writeChangeEvent === "function"
+    ? t as DirectiveChannel : undefined;
 };
 
 type Recheck = "ok" | "stale" | "unavailable";

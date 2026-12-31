@@ -11,6 +11,7 @@ import {
   kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
+import { IChangeEvent } from "./change-outcome";
 import { FinalReceipt, IReceiptTarget, IReplyVisit, kReplyTimeoutMs, receiptKey, ReceiptStatus } from "./receipts";
 import {
   addLateActionResultListener, addReplyStatusListener, aiManager, basisOf, hostedIds, onHostChange, targetsOf,
@@ -147,6 +148,12 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
 
   dismiss(target: IReceiptTarget): void {
     this.report(target, "dismissed");
+  }
+
+  writeChangeEvent(event: IChangeEvent): void {
+    const { name, outcome, details, directive_id, authorization_ref, command_id } = event;
+    this.debugRow(`Event: ${name} ${outcome} ${JSON.stringify(details)} (directive ${directive_id}, `
+      + `confirmation ${authorization_ref}, command ${command_id})`);
   }
 
   private reply(text: string, userId: string, visit: IReplyVisit) {

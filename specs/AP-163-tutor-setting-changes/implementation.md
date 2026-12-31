@@ -186,7 +186,7 @@ Tests: one `it` per R6 row, each with its own `changeId` (`c-<row>`) and `confir
 
 **Files affected**:
 - `src/components/chat/directive-presenter.ts`: `writeChangeEvent` on `DirectiveChannel` (below), and `directiveChannelOf` checking it.
-- `src/components/chat/directive-presenter.test.ts`, `src/components/interactive-host/guidance-log.test.ts`: their test channels record `writeChangeEvent` calls.
+- `src/components/chat/directive-presenter.test.ts`: its test channel records `writeChangeEvent` calls; `src/components/interactive-host/guidance-log.test.ts`: its channel gains a no-op one.
 - `src/components/chat/chat-sidebar.test.tsx`: its mocked transport gains a no-op `writeChangeEvent`; without it `directiveChannelOf` returns undefined, the sidebar builds no presenter, and its `expect(presentReply).toBeDefined()` cases fail.
 - `src/components/chat/transport-firestore.ts`: `writeChangeEvent`.
 - `src/components/chat/transport-fake.ts`: `writeChangeEvent` as a debug row.

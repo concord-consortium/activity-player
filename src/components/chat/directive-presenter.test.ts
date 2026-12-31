@@ -1,6 +1,7 @@
 import { GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
 import { DirectiveChannel, DirectivePresenter, IPresentedReply } from "./directive-presenter";
-import { FinalReceipt, IReceiptTarget } from "./receipts";
+import { FinalReceipt, IReceiptTarget, IReplyVisit } from "./receipts";
+import { IChangeEvent } from "./change-outcome";
 import { ITargetedHighlight, ITutorDirective, ITutorTour, readDirectives } from "./chat-contract";
 import {
   addHostedInteractive, addStepStatusListener, basisOf, guidanceManager, removeHostedInteractive,
@@ -23,6 +24,7 @@ class FakeChannel implements DirectiveChannel {
   public pageVisitId = "visit-1";
   public calls: string[] = [];
   public written: string[] = [];
+  public events: Array<{ event: IChangeEvent; visit: IReplyVisit; interactiveId: string }> = [];
   private answers = new Map<string, (granted: boolean) => void>();
   private granted = new Map<string, boolean>();
   private held = new Map<string, FinalReceipt>();
@@ -56,6 +58,10 @@ class FakeChannel implements DirectiveChannel {
   }
 
   isReserving(component: string) { return this.answers.has(component); }
+
+  writeChangeEvent(event: IChangeEvent, visit: IReplyVisit, interactiveId: string) {
+    this.events.push({ event, visit, interactiveId });
+  }
 }
 
 describe("DirectivePresenter", () => {

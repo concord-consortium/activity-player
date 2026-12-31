@@ -20,6 +20,7 @@ import { clearAnswerSavesForTests, registerStateSaver, trackAnswerWrite } from "
 import { prepareAnswerForward } from "./chat-answer-forwarder";
 import { IExportableAnswerMetadata } from "../../types";
 import { DirectivePresenter } from "./directive-presenter";
+import { IChangeEvent } from "./change-outcome";
 import * as observation from "../interactive-host/observation";
 
 // Fakes for the firebase-db chat helpers so we can assert reads/writes without a real Firestore.
@@ -3396,6 +3397,63 @@ describe("FirestoreTransport", () => {
         transport.forwardLog({ interactive_id: "sim", interactive_url: "u", action: "refused" });
         await flush();
         expect(messageAdds).toHaveLength(0);
+        expect((await log(transport)).completeness).toEqual({ ...clean, dropped: 1 });
+        live = { ...live, pageVisitId: "visit-2" };
+        expect((await log(transport)).completeness).toEqual(clean);
+        transport.dispose();
+      });
+    });
+
+    describe("change events", () => {
+      const visit = { pageVisitId: "visit-1", activityId: 8, pageId: 2000 };
+      const event: IChangeEvent = {
+        name: "setting_change", directive_id: "d-1", authorization_ref: "k-1", command_id: "c-1", outcome: "applied",
+        details: { target_id: "wind-speed", requested: 10, from: 0, to: 10 },
+      };
+
+      it("writes the event as one log doc with the reply's visit, no observation, and data equal to the event less its name",
+        async () => {
+          const transport = learner();
+          live = { ...live, pageId: 3000, pageVisitId: "visit-2" };
+          transport.writeChangeEvent(event, visit, "sim");
+          await flush();
+          expect(messageAdds).toEqual([{
+            kind: "log", createdAt: "SERVER_TS", activityUrl: kActivityUrl, activityId: 8, pageId: 2000,
+            pageVisitId: "visit-1", interactive_id: "sim", action: "setting_change", ...kLearnerOwner,
+            data: {
+              directive_id: "d-1", authorization_ref: "k-1", command_id: "c-1", outcome: "applied",
+              details: { target_id: "wind-speed", requested: 10, from: 0, to: 10 },
+            },
+          }]);
+          transport.dispose();
+        });
+
+      it("writes two events from one interactive within 3 s as two docs", async () => {
+        const transport = learner();
+        transport.writeChangeEvent(event, visit, "sim");
+        transport.writeChangeEvent({ ...event, directive_id: "d-2", command_id: "c-2" }, visit, "sim");
+        await flush();
+        expect(messageAdds.map(d => d.data.directive_id)).toEqual(["d-1", "d-2"]);
+        transport.dispose();
+      });
+
+      it("writes the event with the panel closed and forwardLogsWhileClosed false", async () => {
+        const transport = learner();
+        transport.setLogForwarding(false);
+        transport.writeChangeEvent(event, visit, "sim");
+        await flush();
+        expect(messageAdds).toHaveLength(1);
+        transport.dispose();
+      });
+
+      it("counts a failed event write as dropped for the reply's visit", async () => {
+        pushRun(kRunning);
+        const transport = learner();
+        rejectAdd = doc => doc.action === "setting_change";
+        transport.writeChangeEvent(event, visit, "sim");
+        await flush();
+        expect(messageAdds).toHaveLength(0);
+        expect(warn).toHaveBeenCalledWith("[chat] change event write failed:", "Missing or insufficient permissions.");
         expect((await log(transport)).completeness).toEqual({ ...clean, dropped: 1 });
         live = { ...live, pageVisitId: "visit-2" };
         expect((await log(transport)).completeness).toEqual(clean);

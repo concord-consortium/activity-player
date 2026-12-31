@@ -194,6 +194,17 @@ describe("FakeAssistantTransport", () => {
     await settle();
   };
 
+  it("shows the event as a debug row", () => {
+    transport.writeChangeEvent({
+      name: "setting_change", directive_id: "d-1", authorization_ref: "k-1", command_id: "c-1", outcome: "rejected",
+      details: { target_id: "wind-speed", requested: 10, from: 0, to: 0 },
+    });
+    expect(debugRows()).toEqual([
+      'Event: setting_change rejected {"target_id":"wind-speed","requested":10,"from":0,"to":0} '
+        + "(directive d-1, confirmation k-1, command c-1)",
+    ]);
+  });
+
   describe("interactive turns", () => {
     let phone: MockInteractivePhone;
     let sendReply: jest.SpyInstance;

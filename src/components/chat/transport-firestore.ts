@@ -35,6 +35,7 @@ import { observe } from "../interactive-host/observation";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { IPresentedReply } from "./directive-presenter";
+import { IChangeEvent } from "./change-outcome";
 import { ChatOwnerFields } from "./chat-eligibility";
 import {
   ChatLogPayload, ChatLogSink, flushPendingLogsFor, flushPendingLogsTo, registerChatLogSink, unregisterChatLogSink
@@ -1209,6 +1210,27 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (!obs) return {};
     const interactive = obs.observation.completedRun ? interactiveMap(payload.interactive_id) : undefined;
     return { ...obs, completeness: this.completeness.of(pageVisitId), ...(interactive ? { interactive } : {}) };
+  }
+
+  // The event a tutor's change request leaves for the tutor's next context, written now rather than through the log
+  // forwarder, so it is never merged with another or held, and whether or not logs are being forwarded. The backend
+  // builds the event from `action` and `data` (docs/chat-firestore-contract.md, C4). It carries no observation, so it
+  // never starts an event turn of its own.
+  writeChangeEvent(event: IChangeEvent, visit: IReplyVisit, interactiveId: string): void {
+    const { name, ...data } = event;
+    void (async () => {
+      try {
+        await this.messagesRef().add({
+          kind: "log", createdAt: chatServerTimestamp(), activityUrl: this.opts.activityUrl,
+          activityId: visit.activityId, pageId: visit.pageId, pageVisitId: visit.pageVisitId,
+          interactive_id: interactiveId, action: name, data, ...this.opts.ownerFields,
+        });
+        this.reviveParent();
+      } catch (e) {
+        this.completeness.noteDropped(visit.pageVisitId);
+        console.warn("[chat] change event write failed:", (e as Error)?.message);
+      }
+    })();
   }
 
   // Forward an interactive log as a `kind:"log"` doc. The payload is already MC-enriched,
