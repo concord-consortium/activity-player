@@ -3,7 +3,7 @@
 import { AiActionOutcome, AiActionReport } from "@concord-consortium/interactive-api-host";
 import { AiActionStatus, IAiActionDeclaration, JsonObject } from "@concord-consortium/lara-interactive-api";
 import { v4 as uuidv4 } from "uuid";
-import { ChangeValue, ITutorChangeRequest, kMaxChangeString, kMaxIdLength } from "./chat-contract";
+import { ChangeValue, ITutorChangeRequest, kMaxChangeString, kMaxIdLength, textLength } from "./chat-contract";
 import { FinalReceipt } from "./receipts";
 
 export type DetailValue = number | string | boolean | null;
@@ -27,10 +27,10 @@ export type ChangeEnd =
 // The detail values the contract allows; anything else goes as null.
 export const detailValue = (v: unknown): DetailValue =>
   (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean"
-  || (typeof v === "string" && v.length > 0 && v.length <= kMaxChangeString) ? v as DetailValue : null;
+  || (typeof v === "string" && v.length > 0 && textLength(v) <= kMaxChangeString) ? v as DetailValue : null;
 
 // A made-up id says it is AP's, so an inferred confirmation is never mistaken for one the interactive reported.
-const idOrNew = (id: string | undefined) => id && id.length <= kMaxIdLength ? id : `ap-${uuidv4()}`;
+const idOrNew = (id: string | undefined) => id && textLength(id) <= kMaxIdLength ? id : `ap-${uuidv4()}`;
 
 // `{}` for an action that takes no value, else the one parameter the declaration's schema lists.
 export function parametersFor(declaration: IAiActionDeclaration, value: ChangeValue):

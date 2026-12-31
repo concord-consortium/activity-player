@@ -154,7 +154,7 @@ export const hostedIds = () => Array.from(interactives.keys());
 export function turnInteractive(): string | undefined {
   let best: IHostedInteractive | undefined;
   interactives.forEach(e => {
-    const declares = targetsOf(e.id).length > 0 || contextOf(e.id) !== undefined;
+    const declares = targetsOf(e.id).length > 0 || contextOf(e.id) !== undefined || aiManager.getActions(e.id).length > 0;
     if (declares && (!best || e.lastActiveAt > best.lastActiveAt)) best = e;
   });
   return best?.id;

@@ -7,7 +7,7 @@ import {
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
 import {
-  ChatDelivery, ChatHighlight, DeliveryState, isChangeValue, ITutorDirective, kMaxChangeString, kMaxChangeTargetId, kMessageComponent,
+  ChatDelivery, ChatHighlight, DeliveryState, isChangeValue, ITutorDirective, kMaxChangeString, kMaxChangeTargetId, kMessageComponent, textLength,
   kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
@@ -304,7 +304,7 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     if (!targetId || (op === "set" && !json)) {
       return `Change: usage is ${op === "set" ? "/set <target> <json value>" : "/do <target> [json value]"}`;
     }
-    if (targetId.length > kMaxChangeTargetId) {
+    if (textLength(targetId) > kMaxChangeTargetId) {
       return `Change ${targetId}: the target id must be 1 to ${kMaxChangeTargetId} characters`;
     }
     let value: unknown;

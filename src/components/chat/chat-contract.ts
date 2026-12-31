@@ -193,16 +193,19 @@ function readTargetedHighlight(h: any): ITargetedHighlight | undefined {
 // request or in its event's details, 1 to 64.
 export const kMaxChangeTargetId = 64;
 export const kMaxChangeString = 64;
+// A string's length in code points, as ForeverLearning's schema and report-service count the change limits.
+export const textLength = (text: string) => Array.from(text).length;
 export const isChangeValue = (op: "set" | "do", v: unknown): v is ChangeValue =>
   (typeof v === "number" && Number.isFinite(v))
-  || (typeof v === "string" && v.length > 0 && v.length <= kMaxChangeString)
+  || (typeof v === "string" && v.length > 0 && textLength(v) <= kMaxChangeString)
   || (op === "set" ? typeof v === "boolean" : v === null);
 
 function readChangeRequest(c: any): ITutorChangeRequest | undefined {
   const basis = c && readBasis(c.basis);
   if (!basis || (c.op !== "set" && c.op !== "do") || !isId(c.directiveId) || c.directiveId === kMessageComponent
       || !isId(c.interactiveId) || typeof c.targetId !== "string" || c.targetId.length === 0
-      || c.targetId.length > kMaxChangeTargetId || !isText(c.label, kMaxHighlightLabel) || !isOrder(c.order)
+      || textLength(c.targetId) > kMaxChangeTargetId || typeof c.label !== "string" || !c.label.trim()
+      || textLength(c.label) > kMaxHighlightLabel || !isOrder(c.order)
       || !("value" in c) || !isChangeValue(c.op, c.value)) {
     return undefined;
   }

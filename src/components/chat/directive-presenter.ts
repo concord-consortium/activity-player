@@ -234,7 +234,10 @@ export class DirectivePresenter {
     let to: DetailValue = null;
     if (change.op === "set" && confirmedApplied(end)) {
       const fresh = await aiManager.requestContext(change.interactiveId);
-      to = settingValue(fresh.status === "ok" ? fresh.context : contextOf(change.interactiveId), change.targetId);
+      // The latest context is only a stand-in while the instance that applied the change is still there.
+      const sameInstance = basisOf(change.interactiveId)?.stateEpoch === change.basis.stateEpoch;
+      const context = fresh.status === "ok" ? fresh.context : sameInstance ? contextOf(change.interactiveId) : undefined;
+      to = settingValue(context, change.targetId);
     }
     const { receipt, event } = changeResult(change, end, from, to);
     report(receipt);

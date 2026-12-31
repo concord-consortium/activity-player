@@ -114,6 +114,14 @@ describe("changeResult", () => {
     expect(event?.authorization_ref).toBe(id);
     expect(event?.command_id).toBe(id);
   });
+
+  it("counts the ids in code points, keeping 128 emoji and replacing 129", () => {
+    const kept = "\u{1F525}".repeat(128);
+    const { event } = changeResult(setWind,
+      result({ status: "declined", changeId: kept, confirmationId: kept + "\u{1F525}" }), 0, 0);
+    expect(event?.command_id).toBe(kept);
+    expect(event?.authorization_ref).toMatch(kMadeUp);
+  });
 });
 
 describe("parametersFor", () => {
@@ -156,6 +164,11 @@ describe("detailValue and settingValue", () => {
     expect(detailValue(0)).toBe(0);
     expect(detailValue(false)).toBe(false);
     expect(detailValue("s".repeat(64))).toBe("s".repeat(64));
+  });
+
+  it("counts a string in code points, keeping 64 emoji and nulling 65", () => {
+    expect(detailValue("\u{1F525}".repeat(64))).toBe("\u{1F525}".repeat(64));
+    expect(detailValue("\u{1F525}".repeat(65))).toBeNull();
   });
 
   it("nulls an object, an array, an empty string, a 65-character string, NaN and undefined", () => {

@@ -253,6 +253,17 @@ describe("chat contract", () => {
       expect(read.map(d => d.kind === "change" && d.change.value)).toEqual(["Forest", false, 0]);
     });
 
+    it("counts a change request's target id, string value and label in code points", () => {
+      const wide = (n: number) => "\u{1F525}".repeat(n);
+      const read = readDirectives({ changeRequests: [
+        change(0, { targetId: wide(64), value: wide(64), label: wide(256) }),
+        change(1, { targetId: wide(65) }), change(2, { value: wide(65) }), change(3, { label: wide(257) }),
+      ] });
+      expect(read).toHaveLength(1);
+      expect(read[0].kind === "change" && [read[0].change.targetId, read[0].change.value, read[0].change.label])
+        .toEqual([wide(64), wide(64), wide(256)]);
+    });
+
     it("orders a change request between highlights and tours by order", () => {
       const read = readDirectives({ highlights: [highlight(0)], tours: [tour(2)], changeRequests: [change(1)] });
       expect(read.map(d => d.kind)).toEqual(["highlight", "change", "tour"]);

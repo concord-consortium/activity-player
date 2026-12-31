@@ -896,6 +896,23 @@ describe("DirectivePresenter change requests", () => {
     })]);
   });
 
+  it("leaves to null when the interactive reloads during the after-context", async () => {
+    presenter.present(reply([change("c1")], false));
+    await flush();
+    answerContext(0, { "wind-speed": 3 });
+    await flush();
+    answerAction({ status: "applied", changeId: "chg-1", confirmationId: "conf-1" });
+    await flush();
+    const replacement = new MockInteractivePhone();
+    addHostedInteractive("wild", replacement);
+    replacement.fakeMessage("aiContext", { context: { "wind-speed": 0 } });
+    jest.advanceTimersByTime(kTurnPrepareMs);
+    await flush();
+    expect(events()).toEqual([expect.objectContaining({
+      outcome: "applied", details: { target_id: "wind-speed", requested: 10, from: 3, to: null },
+    })]);
+  });
+
   it("a late applied result is applied, with to from a fresh after-context", async () => {
     presenter.present(reply([change("c1")], false));
     await flush();
