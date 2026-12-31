@@ -332,7 +332,7 @@ The documents the chat exchanges with report-service are described in [docs/chat
   * `/tour`: a tour over up to three of the guidance targets of the interactive the turn is about (the most recently active one with targets or AI context), or a plain reply when it declares none.
   * `/noreply`: no reply at all.
   * `/set <target> <json value>` and `/do <target> [json value]`: a reply whose change request asks the interactive on the page that declares the setting or action to make the change, through the same receipts as a live reply, with the event the tutor would get shown as a debug row. A target no interactive declares, or a value the contract does not allow, answers in a debug row instead.
-  * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it), plus one more row if the interactive applies the action after the request timed out.
+  * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it), plus one more row for any result the interactive sends after the request was withdrawn.
   * `/error`: a tutor error with an error code.
   * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action.
   * `/policy`: a message the tutor refuses to help with (`DEVELOPER_POLICY_BLOCKED`, failed, with no code shown).
