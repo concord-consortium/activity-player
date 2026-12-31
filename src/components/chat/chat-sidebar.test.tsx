@@ -69,6 +69,7 @@ jest.mock("./transport-firestore", () => {
         reserve: async () => true,
         report: () => undefined,
         dismiss: () => undefined,
+        writeChangeEvent: () => undefined,
         currentPageVisitId: () => opts.getLive().pageVisitId,
         onReplyPresented: (listener: (reply: IPresentedReply) => void) => {
           presentReply = listener;

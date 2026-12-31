@@ -124,6 +124,18 @@ describe("interactive host", () => {
       expect(turnInteractive()).toBe("b");
     });
 
+    it("counts an interactive that declares only actions", () => {
+      const b = new MockPhone();
+      addHostedInteractive("a", new MockPhone());
+      addHostedInteractive("b", b);
+      b.fakeMessage("aiActions", { actions: [
+        { name: "start", label: "Start", kind: "command", parameters: { type: "object", properties: {} } },
+      ] });
+      jest.advanceTimersByTime(10);
+      noteInteractiveActivity("a");
+      expect(turnInteractive()).toBe("b");
+    });
+
     it("is the most recently active of two declaring ones", () => {
       const a = new MockPhone();
       const b = new MockPhone();

@@ -141,7 +141,12 @@ describe("chat contract", () => {
     const step = (extra: any = {}) =>
       ({ interactiveId: "wild", targetId: "start", text: "Press Start", advance: "button", receiptStepId: "s1", ...extra });
     const tour = (order: number, extra: any = {}) => ({ tourId: `tour${order}`, basis, order, steps: [step()], ...extra });
-    const orderOf = (d: any) => (d.kind === "highlight" ? d.highlight.order : d.tour.order);
+    const change = (order: number, extra: any = {}) => ({
+      directiveId: `c${order}`, op: "set", interactiveId: "wild", targetId: "wind-speed", value: 10,
+      label: " Set the **wind speed** to 10? ", basis, order, ...extra,
+    });
+    const orderOf = (d: any) => (d.kind === "highlight" ? d.highlight.order : d.kind === "tour" ? d.tour.order
+      : d.change.order);
 
     it("reads a targeted highlight and a tour with every field", () => {
       expect(readDirectives({ highlights: [highlight(1)], tours: [tour(0)] })).toEqual([
@@ -223,6 +228,82 @@ describe("chat contract", () => {
       const read = readDirectives({ tours: [tour(0, { steps: [step(), step({ receiptStepId: longId })] })] });
       expect(read).toHaveLength(1);
       expect(read[0].kind === "tour" && read[0].tour.steps[1].receiptStepId).toBe(longId);
+    });
+
+    it("reads a set and a do change request, keeping value, label and basis", () => {
+      const read = readDirectives({ changeRequests: [
+        change(0), change(1, { op: "do", targetId: "start", value: null }),
+      ] });
+      expect(read).toEqual([
+        { kind: "change", change: {
+          directiveId: "c0", op: "set", interactiveId: "wild", targetId: "wind-speed", value: 10,
+          label: " Set the **wind speed** to 10? ", basis, order: 0,
+        } },
+        { kind: "change", change: {
+          directiveId: "c1", op: "do", interactiveId: "wild", targetId: "start", value: null,
+          label: " Set the **wind speed** to 10? ", basis, order: 1,
+        } },
+      ]);
+    });
+
+    it("keeps a string, a boolean and a zero value", () => {
+      const read = readDirectives({ changeRequests: [
+        change(0, { value: "Forest" }), change(1, { value: false }), change(2, { value: 0 }),
+      ] });
+      expect(read.map(d => d.kind === "change" && d.change.value)).toEqual(["Forest", false, 0]);
+    });
+
+    it("counts a change request's target id, string value and label in code points", () => {
+      const wide = (n: number) => "\u{1F525}".repeat(n);
+      const read = readDirectives({ changeRequests: [
+        change(0, { targetId: wide(64), value: wide(64), label: wide(256) }),
+        change(1, { targetId: wide(65) }), change(2, { value: wide(65) }), change(3, { label: wide(257) }),
+      ] });
+      expect(read).toHaveLength(1);
+      expect(read[0].kind === "change" && [read[0].change.targetId, read[0].change.value, read[0].change.label])
+        .toEqual([wide(64), wide(64), wide(256)]);
+    });
+
+    it("orders a change request between highlights and tours by order", () => {
+      const read = readDirectives({ highlights: [highlight(0)], tours: [tour(2)], changeRequests: [change(1)] });
+      expect(read.map(d => d.kind)).toEqual(["highlight", "change", "tour"]);
+    });
+
+    it.each([
+      ["a set with a null value", { value: null }],
+      ["a do with an object value", { op: "do", value: { zone: 1 } }],
+      ["a do with a boolean value", { op: "do", value: true }],
+      ["a numeric target id", { targetId: 5 }],
+      ["a missing value", { value: undefined }],
+      ["an empty string value", { value: "" }],
+      ["a 65-character string value", { value: "v".repeat(65) }],
+      ["a NaN value", { value: NaN }],
+      ["a 65-character target id", { targetId: "t".repeat(65) }],
+      ["an empty target id", { targetId: "" }],
+      ["an op of highlight", { op: "highlight" }],
+      ["a directive id of message", { directiveId: kMessageComponent }],
+      ["a 129-character directive id", { directiveId: "d".repeat(129) }],
+      ["no interactive", { interactiveId: undefined }],
+      ["no basis", { basis: undefined }],
+      ["a blank label", { label: "  " }],
+      ["a label over 256 characters", { label: "x".repeat(257) }],
+      ["a missing order", { order: undefined }],
+    ])("skips a change request with %s", (_, extra) => {
+      const entry: any = change(0, extra);
+      if ("value" in extra && extra.value === undefined) delete entry.value;
+      const read = readDirectives({ changeRequests: [entry, change(1)] });
+      expect(read.map(orderOf)).toEqual([1]);
+    });
+
+    it("reads no change requests from a doc without the field or with a non-list", () => {
+      expect(readDirectives({ highlights: [highlight(0)] }).map(d => d.kind)).toEqual(["highlight"]);
+      expect(readDirectives({ changeRequests: change(0) })).toEqual([]);
+    });
+
+    it("accepts a 64-character target id and string value", () => {
+      const read = readDirectives({ changeRequests: [change(0, { targetId: "t".repeat(64), value: "v".repeat(64) })] });
+      expect(read).toHaveLength(1);
+      expect(read[0]).toMatchObject({ change: { targetId: "t".repeat(64), value: "v".repeat(64) } });
     });
 
     it("accepts a label of 256 characters and step text of 512", () => {

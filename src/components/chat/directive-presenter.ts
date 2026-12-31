@@ -1,33 +1,48 @@
-// Shows a reply's highlights and tours inside interactives, one at a time and in order, once the reply itself was
-// shown. Each highlight and tour step is rechecked against the page visit, the interactive's state basis, its
-// guidance support and its declared targets, then shown; for a reply that needs reservations it is reserved first
-// and its result reported.
+// Shows a reply's highlights and tours inside interactives, and asks them to apply its change requests, one at a time
+// and in order, once the reply itself was shown. Each highlight and tour step is rechecked against the page visit, the
+// interactive's state basis, its guidance support and its declared targets, then shown; a change request is
+// rechecked against the page visit, the basis and the interactive's declared actions, then sent, and its outcome
+// written as an event for the tutor. For a reply that needs reservations each is reserved first and its result
+// reported.
 import { GuidanceShowResult, GuidanceTourEnd } from "@concord-consortium/interactive-api-host";
 import { IGuidanceStepStatusMessage } from "@concord-consortium/lara-interactive-api";
 import {
-  basisOf, guidanceManager, isHosted, setTourStepGate, supportsGuidance, targetsOf, tourRunner
+  addLateActionResultListener, addRetireListener, aiManager, basisOf, contextOf, guidanceManager, isHosted,
+  setTourStepGate, supportsGuidance, targetsOf, tourRunner
 } from "../interactive-host/interactive-host";
 import {
   IGuidanceStepDetails, logGuidanceStep, logHostEnd, logStepStatus, logTourStepEnd, trackStep, untrackStep
 } from "../interactive-host/guidance-log";
 import { FinalReceipt, fitsReceiptLimits, IReceiptTarget, IReplyVisit, ReceiptChannel, receiptKey } from "./receipts";
-import { IDirectiveBasis, ITargetedHighlight, ITutorDirective, ITutorTour } from "./chat-contract";
+import { IDirectiveBasis, ITargetedHighlight, ITutorChangeRequest, ITutorDirective, ITutorTour } from "./chat-contract";
+import {
+  ChangeEnd, changeResult, declarationFor, DetailValue, IChangeEvent, parametersFor, settingValue
+} from "./change-outcome";
 
 export interface IPresentedReply {
   replyId: string;
   visit: IReplyVisit;
   needsReservation: boolean;
   directives: ITutorDirective[];
+  // The interactive turn the reply answers, when it answers one.
+  turnId?: string;
 }
+
+// How long a request the AI manager withdrew at its timeout waits for the interactive's own result. An
+// interactive on lara-interactive-api 1.17.0 answers the cancel as it closes its confirmation.
+export const kLateResultWaitMs = 5000;
 
 export interface DirectiveChannel extends ReceiptChannel {
   currentPageVisitId(): string;
+  // Writes the event the tutor gets in its next context, bound to the reply's page visit, at once.
+  writeChangeEvent(event: IChangeEvent, visit: IReplyVisit, interactiveId: string): void;
 }
 
 export const directiveChannelOf = (transport: object): DirectiveChannel | undefined => {
   const t = transport as Partial<DirectiveChannel>;
   return typeof t.reserve === "function" && typeof t.report === "function" && typeof t.dismiss === "function"
-    && typeof t.currentPageVisitId === "function" ? t as DirectiveChannel : undefined;
+    && typeof t.currentPageVisitId === "function" && typeof t.writeChangeEvent === "function"
+    ? t as DirectiveChannel : undefined;
 };
 
 type Recheck = "ok" | "stale" | "unavailable";
@@ -50,6 +65,12 @@ interface ITourRun {
   // The step whose gate passed and whose host step id is not known yet.
   awaitingHostId?: number;
 }
+
+// Only an applied result with a confirmation needs the value after it.
+const confirmedApplied = (end: ChangeEnd) => {
+  const report = end.kind === "late" ? end.report : end.kind === "result" ? end.outcome : undefined;
+  return !!report && report.status === "applied" && !!report.confirmationId;
+};
 
 export class DirectivePresenter {
   private queue: Array<{ reply: IPresentedReply; directive: ITutorDirective }> = [];
@@ -107,8 +128,10 @@ export class DirectivePresenter {
       const { reply, directive } = next;
       if (directive.kind === "highlight") {
         await this.showHighlight(reply, directive.highlight, generation);
-      } else {
+      } else if (directive.kind === "tour") {
         await this.showTour(reply, directive.tour);
+      } else {
+        await this.showChange(reply, directive.change, generation);
       }
       next = generation === this.generation ? this.queue.shift() : undefined;
     }
@@ -156,6 +179,98 @@ export class DirectivePresenter {
     if (this.active === active) this.active = undefined;
     logHostEnd(shown.stepId, end);
   }
+
+  // Once the request is sent, its receipt and event are written whatever the generation: a page change while it is
+  // pending unmounts the interactive, which settles it, and the event belongs to the reply's own page visit.
+  private async showChange(reply: IPresentedReply, change: ITutorChangeRequest, generation: number) {
+    if (!isHosted(change.interactiveId)) return;
+    const target: IReceiptTarget = {
+      replyId: reply.replyId, component: change.directiveId, stepId: "", visit: reply.visit,
+    };
+    // The event needs the directive's id within the contract's 128 characters, receipts or not.
+    if (!fitsReceiptLimits(target)) {
+      console.warn(`directive id ${change.directiveId} is too long to report`);
+      return;
+    }
+    const receipts = reply.needsReservation;
+    if (receipts) {
+      const key = receiptKey(target);
+      this.awaiting.set(key, target);
+      const granted = await this.channel.reserve(target);
+      if (generation !== this.generation) return;
+      this.awaiting.delete(key);
+      if (!granted) return;
+    }
+    const report = (status: FinalReceipt) => { if (receipts) this.channel.report(target, status); };
+    // An interactive need not push a context on every change, so `from` comes from a fresh one, asked before
+    // the recheck so the recheck and the request stay in one synchronous block.
+    const before = change.op === "set" ? await aiManager.requestContext(change.interactiveId) : undefined;
+    if (generation !== this.generation || reply.visit.pageVisitId !== this.channel.currentPageVisitId()
+        || basisOf(change.interactiveId)?.stateEpoch !== change.basis.stateEpoch) {
+      report("stale");
+      return;
+    }
+    const declaration = declarationFor(aiManager.getActions(change.interactiveId), change);
+    const parameters = declaration && parametersFor(declaration, change.value);
+    if (!parameters) {
+      report("unavailable");
+      return;
+    }
+    const from = settingValue(before?.status === "ok" ? before.context : contextOf(change.interactiveId),
+      change.targetId);
+    const { hostRequestId, result } = aiManager.requestAction(change.interactiveId, {
+      name: change.targetId, parameters, label: change.label, ...(reply.turnId ? { turnId: reply.turnId } : {}),
+    });
+    // Listening before the timeout can fire, so a result sent as the request is withdrawn is never missed.
+    const late = this.lateResult(change.interactiveId, hostRequestId);
+    const outcome = await result;
+    let end: ChangeEnd;
+    if (outcome.status === "timeout") {
+      end = await late.wait();
+    } else {
+      late.stop();
+      end = outcome.status === "gone" ? { kind: "noResult" } : { kind: "result", outcome };
+    }
+    let to: DetailValue = null;
+    if (change.op === "set" && confirmedApplied(end)) {
+      const fresh = await aiManager.requestContext(change.interactiveId);
+      // The latest context is only a stand-in while the instance that applied the change is still there.
+      const sameInstance = basisOf(change.interactiveId)?.stateEpoch === change.basis.stateEpoch;
+      const context = fresh.status === "ok" ? fresh.context : sameInstance ? contextOf(change.interactiveId) : undefined;
+      to = settingValue(context, change.targetId);
+    }
+    const { receipt, event } = changeResult(change, end, from, to);
+    report(receipt);
+    if (event) this.channel.writeChangeEvent(event, reply.visit, change.interactiveId);
+  }
+
+  // The interactive's result for a request the AI manager withdrew: `wait` resolves with it, or with no result once
+  // the interactive retires or kLateResultWaitMs passes.
+  private lateResult(interactiveId: string, hostRequestId: string) {
+    let settle: (end: ChangeEnd) => void = () => undefined;
+    const ended = new Promise<ChangeEnd>(resolve => { settle = resolve; });
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      done = true;
+      stopLate();
+      stopRetire();
+      if (timer) clearTimeout(timer);
+    };
+    const finish = (end: ChangeEnd) => { if (!done) { stop(); settle(end); } };
+    const stopLate = addLateActionResultListener((id, requestId, report) => {
+      if (id === interactiveId && requestId === hostRequestId) finish({ kind: "late", report });
+    });
+    const stopRetire = addRetireListener(id => { if (id === interactiveId) finish({ kind: "noResult" }); });
+    return {
+      wait: () => {
+        if (!done) timer = setTimeout(() => finish({ kind: "noResult" }), kLateResultWaitMs);
+        return ended;
+      },
+      stop,
+    };
+  }
+
   private async showTour(reply: IPresentedReply, tour: ITutorTour) {
     const run: ITourRun = { reply, tour, steps: tour.steps.map(() => ({})) };
     this.tour = run;

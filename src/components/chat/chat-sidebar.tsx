@@ -160,7 +160,8 @@ const ChatPanel: React.FC<IPanelProps> = (props) => {
     return setTurnHandler((id, request) => startInteractiveTurn.call(transport, id, request));
   }, [transport]);
 
-  // Shows the highlights and tours of replies shown here inside the page's interactives, and logs their steps.
+  // Shows the highlights and tours, and runs the change requests, of replies shown here inside the page's
+  // interactives, and logs their steps.
   const presenter = useMemo(() => {
     const channel = directiveChannelOf(transport);
     return channel && transport.onReplyPresented ? new DirectivePresenter(channel) : undefined;

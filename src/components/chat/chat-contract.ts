@@ -144,7 +144,22 @@ export interface ITutorTourStep {
   interactiveId: string; targetId: string; text: string; advance: "button"; receiptStepId: string;
 }
 export interface ITutorTour { tourId: string; basis: IDirectiveBasis; order: number; steps: ITutorTourStep[]; }
-export type ITutorDirective = { kind: "highlight"; highlight: ITargetedHighlight } | { kind: "tour"; tour: ITutorTour };
+// The value a tutor's change request asks for: a setting's new value, or an action's argument (null for none).
+export type ChangeValue = number | string | boolean | null;
+export interface ITutorChangeRequest {
+  directiveId: string;
+  op: "set" | "do";
+  interactiveId: string;
+  targetId: string;
+  value: ChangeValue;
+  label: string;
+  basis: IDirectiveBasis;
+  order: number;
+}
+export type ITutorDirective =
+  | { kind: "highlight"; highlight: ITargetedHighlight }
+  | { kind: "tour"; tour: ITutorTour }
+  | { kind: "change"; change: ITutorChangeRequest };
 
 const kMaxStepText = 512;
 export const kMaxIdLength = 128;
@@ -174,6 +189,30 @@ function readTargetedHighlight(h: any): ITargetedHighlight | undefined {
   };
 }
 
+// The contract's limits: a setting's or action's id is 1 to 64 characters, and a string value, in a change
+// request or in its event's details, 1 to 64.
+export const kMaxChangeTargetId = 64;
+export const kMaxChangeString = 64;
+// A string's length in code points, as ForeverLearning's schema and report-service count the change limits.
+export const textLength = (text: string) => Array.from(text).length;
+export const isChangeValue = (op: "set" | "do", v: unknown): v is ChangeValue =>
+  (typeof v === "number" && Number.isFinite(v))
+  || (typeof v === "string" && v.length > 0 && textLength(v) <= kMaxChangeString)
+  || (op === "set" ? typeof v === "boolean" : v === null);
+
+function readChangeRequest(c: any): ITutorChangeRequest | undefined {
+  const basis = c && readBasis(c.basis);
+  if (!basis || (c.op !== "set" && c.op !== "do") || !isId(c.directiveId) || c.directiveId === kMessageComponent
+      || !isId(c.interactiveId) || typeof c.targetId !== "string" || c.targetId.length === 0
+      || textLength(c.targetId) > kMaxChangeTargetId || typeof c.label !== "string" || !c.label.trim()
+      || textLength(c.label) > kMaxHighlightLabel || !isOrder(c.order)
+      || !("value" in c) || !isChangeValue(c.op, c.value)) {
+    return undefined;
+  }
+  const { directiveId, op, interactiveId, targetId, value, label, order } = c;
+  return { directiveId, op, interactiveId, targetId, value, label, basis, order };
+}
+
 function readTourStep(s: any): ITutorTourStep | undefined {
   // A step id over the receipt limit still parses; the presenter skips that step like a refused one.
   if (!s || !isId(s.interactiveId) || !isId(s.targetId) || !isText(s.text, kMaxStepText)
@@ -195,8 +234,8 @@ function readTour(t: any): ITutorTour | undefined {
   return { tourId: t.tourId, basis, order: t.order, steps };
 }
 
-// A reply's targeted highlights and tours in ForeverLearning's directive order: each carries its index in that
-// list as `order`, so the two arrays are merged by it. An entry with anything malformed, `order` included, is
+// A reply's targeted highlights, tours and change requests in ForeverLearning's directive order: each carries its
+// index in that list as `order`, so the arrays are merged by it. An entry with anything malformed, `order` included, is
 // skipped; a highlight without an interactive and target still shows as a label (readHighlights).
 export function readDirectives(doc: any): ITutorDirective[] {
   const highlights: ITutorDirective[] = (Array.isArray(doc?.highlights) ? doc.highlights : [])
@@ -207,8 +246,13 @@ export function readDirectives(doc: any): ITutorDirective[] {
     .map(readTour)
     .filter((t: ITutorTour | undefined): t is ITutorTour => !!t)
     .map((tour: ITutorTour) => ({ kind: "tour", tour }));
-  const orderOf = (d: ITutorDirective) => (d.kind === "highlight" ? d.highlight.order : d.tour.order);
-  return [...highlights, ...tours].sort((a, b) => orderOf(a) - orderOf(b));
+  const changes: ITutorDirective[] = (Array.isArray(doc?.changeRequests) ? doc.changeRequests : [])
+    .map(readChangeRequest)
+    .filter((c: ITutorChangeRequest | undefined): c is ITutorChangeRequest => !!c)
+    .map((change: ITutorChangeRequest) => ({ kind: "change", change }));
+  const orderOf = (d: ITutorDirective) =>
+    d.kind === "highlight" ? d.highlight.order : d.kind === "tour" ? d.tour.order : d.change.order;
+  return [...highlights, ...tours, ...changes].sort((a, b) => orderOf(a) - orderOf(b));
 }
 
 export function readErrorCode(value: unknown): string | undefined {

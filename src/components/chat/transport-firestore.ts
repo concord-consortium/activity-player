@@ -18,7 +18,7 @@
 // Logs:    a log from an interactive that has reported a run carries the event observation and the page
 //          visit's capture completeness, read when the doc is written, on learner paths.
 // Directives: each reply shown as a new arrival goes to the onReplyPresented listeners, which show its
-//          highlights and tours in the interactives.
+//          highlights and tours, and send its change requests, in the interactives.
 //
 // Both listeners are re-attachable. Firestore TERMINATES an onSnapshot listener after invoking its
 // error callback, so a listener attached once in subscribe() is gone for the life of the mount after
@@ -35,6 +35,7 @@ import { observe } from "../interactive-host/observation";
 import { OrientationHints } from "../../utilities/chat-context";
 import { ChatConversationState, ChatStatus, ChatTransport, ChatTurn } from "./transport";
 import { IPresentedReply } from "./directive-presenter";
+import { IChangeEvent } from "./change-outcome";
 import { ChatOwnerFields } from "./chat-eligibility";
 import {
   ChatLogPayload, ChatLogSink, flushPendingLogsFor, flushPendingLogsTo, registerChatLogSink, unregisterChatLogSink
@@ -471,6 +472,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
         if (shown === "shown" && presented && visit) {
           toPresent.push({
             replyId: doc.id, visit, needsReservation: d.needsReservation === true, directives: readDirectives(d),
+            ...(source?.kind === "interactive" ? { turnId: d.sourceMessageId } : {}),
           });
         }
         if (shown === "held") {
@@ -842,10 +844,10 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     }
     const content = { text: String(d.userText) };
     if (d.needsReservation !== true) {
-      // With no receipt to wait for, its highlights and tours follow once the interactive has the reply.
+      // With no receipt to wait for, its directives follow once the interactive has the reply.
       if (await this.sendToInteractive(turnId, turn, content)) {
         const directives = readDirectives(d);
-        const presented = { replyId: reply.id, visit: turn.visit, needsReservation: false, directives };
+        const presented = { replyId: reply.id, visit: turn.visit, needsReservation: false, directives, turnId };
         if (directives.length) this.presentedListeners.forEach(l => l(presented));
       }
       return;
@@ -873,7 +875,7 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (!(await this.sendToInteractive(turnId, turn, content))) return this.report(target, "unavailable");
     turn.awaitingStatus = {
       target, timer: setTimeout(() => this.endAwaitingStatus(turn, "unknown"), kReplyTimeoutMs),
-      reply: { replyId: reply.id, visit: turn.visit, needsReservation: true, directives: readDirectives(d) },
+      reply: { replyId: reply.id, visit: turn.visit, needsReservation: true, directives: readDirectives(d), turnId },
     };
   }
 
@@ -1209,6 +1211,25 @@ export class FirestoreTransport implements ChatTransport, ChatLogSink, ChatAnswe
     if (!obs) return {};
     const interactive = obs.observation.completedRun ? interactiveMap(payload.interactive_id) : undefined;
     return { ...obs, completeness: this.completeness.of(pageVisitId), ...(interactive ? { interactive } : {}) };
+  }
+
+  // Written directly, not through the log forwarder, so it is never merged or held and goes whether or not logs are
+  // forwarded; with no observation it never starts an event turn. Its shape is C4's change event.
+  writeChangeEvent(event: IChangeEvent, visit: IReplyVisit, interactiveId: string): void {
+    const { name, ...data } = event;
+    void (async () => {
+      try {
+        await this.messagesRef().add({
+          kind: "log", createdAt: chatServerTimestamp(), activityUrl: this.opts.activityUrl,
+          activityId: visit.activityId, pageId: visit.pageId, pageVisitId: visit.pageVisitId,
+          interactive_id: interactiveId, action: name, data, ...this.opts.ownerFields,
+        });
+        this.reviveParent();
+      } catch (e) {
+        this.completeness.noteDropped(visit.pageVisitId);
+        console.warn("[chat] change event write failed:", (e as Error)?.message);
+      }
+    })();
   }
 
   // Forward an interactive log as a `kind:"log"` doc. The payload is already MC-enriched,

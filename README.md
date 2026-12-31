@@ -332,13 +332,14 @@ The documents the chat exchanges with report-service are described in [docs/chat
   * `/highlight`: a reply that points to two labels, or, when the interactive the turn is about (the most recently active one with targets or AI context) declares guidance targets, highlights its first two targets inside it.
   * `/tour`: a tour over up to three of the guidance targets of the interactive the turn is about (the most recently active one with targets or AI context), or a plain reply when it declares none.
   * `/noreply`: no reply at all.
-  * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it), plus one more row if the interactive applies the action after the request timed out.
+  * `/set <target> <json value>` and `/do <target> [json value]`: a reply whose change request asks the interactive on the page that declares the setting or action to make the change, through the same receipts as a live reply, with the event the tutor would get shown as a debug row. A target no interactive declares, or a value the contract does not allow, answers in a debug row instead.
+  * `/action <name> <json parameters>`: asks the interactive on the page that declares the action to take it, and shows the outcome as a debug row (`refused (undeclared)` when no interactive declares it), plus one more row for any result the interactive sends after the request was withdrawn.
   * `/error`: a tutor error with an error code.
   * `/retryable`, `/unknown`, `/failed`, `/blocked`, `/closed`: a delivery problem in that state, with its recovery action.
   * `/policy`: a message the tutor refuses to help with (`DEVELOPER_POLICY_BLOCKED`, failed, with no code shown).
   * `/paused`: a student the tutor has paused for now (`DEVELOPER_MISUSE_COOLDOWN`, retryable).
 
-  The fake also answers turns that interactives start: a canned reply, a Help reply to a turn with no text, and a silent reply to `/noreply`, sent to the interactive or the panel as the turn asks. Replies sent to an interactive, and targeted highlights and tours, are reserved and reported as a live reply's are, against a stand-in that grants every reservation; each receipt shows as a debug row.
+  The fake also answers turns that interactives start: a canned reply, a Help reply to a turn with no text, and a silent reply to `/noreply`, sent to the interactive or the panel as the turn asks. Replies sent to an interactive, targeted highlights, tours and change requests, are reserved and reported as a live reply's are, against a stand-in that grants every reservation; each receipt shows as a debug row.
 
 #### Internal parameters (used in Cypress tests)
 * __cypressLoggedIn:  triggers logged in code path for Cypress tests

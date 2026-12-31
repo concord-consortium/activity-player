@@ -7,10 +7,11 @@ import {
 import { IAiReplyStatusMessage } from "@concord-consortium/lara-interactive-api";
 import { ChatConversationState, ChatTransport, ChatTurn, kIdleState } from "./transport";
 import {
-  ChatDelivery, ChatHighlight, DeliveryState, ITutorDirective, kMessageComponent, kRecoveryUnavailable,
-  kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
+  ChatDelivery, ChatHighlight, DeliveryState, isChangeValue, ITutorDirective, kMaxChangeString, kMaxChangeTargetId, kMessageComponent, textLength,
+  kRecoveryUnavailable, kSendWhileRecoveryOffered, noticeText, recoveryAction, RecoveryAction
 } from "./chat-contract";
 import { DirectiveChannel, IPresentedReply } from "./directive-presenter";
+import { IChangeEvent, kindFor } from "./change-outcome";
 import { FinalReceipt, IReceiptTarget, IReplyVisit, kReplyTimeoutMs, receiptKey, ReceiptStatus } from "./receipts";
 import {
   addLateActionResultListener, addReplyStatusListener, aiManager, basisOf, hostedIds, onHostChange, targetsOf,
@@ -149,6 +150,12 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     this.report(target, "dismissed");
   }
 
+  writeChangeEvent(event: IChangeEvent): void {
+    const { name, outcome, details, directive_id, authorization_ref, command_id } = event;
+    this.debugRow(`Event: ${name} ${outcome} ${JSON.stringify(details)} (directive ${directive_id}, `
+      + `confirmation ${authorization_ref}, command ${command_id})`);
+  }
+
   private reply(text: string, userId: string, visit: IReplyVisit) {
     const command = text.trim().toLowerCase();
     const state = (["retryable", "unknown", "failed", "blocked", "closed"] as DeliveryState[])
@@ -166,14 +173,22 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     } else if (command === "/action" || command.startsWith("/action ")) {
       this.setState(kIdleState);
       void this.requestAction(text.trim().slice("/action".length).trim());
+    } else if (/^\/(set|do)(\s|$)/.test(command)) {
+      const change = this.changeReply(text);
+      if (typeof change === "string") {
+        this.setState(kIdleState);
+        this.debugRow(change);
+      } else {
+        this.replyInChat(text, visit, change);
+      }
     } else {
       this.replyInChat(text, visit);
     }
   }
 
-  private replyInChat(text: string, visit: IReplyVisit) {
+  private replyInChat(text: string, visit: IReplyVisit, composed?: FakeReply) {
     if (text.trim().toLowerCase() === "/noreply") return this.setState(kIdleState);
-    const { text: replyText, highlights, directives } = this.compose(text);
+    const { text: replyText, highlights, directives } = composed ?? this.compose(text);
     const replyId = this.push({ sender: "assistant", text: replyText, ...(highlights ? { highlights } : {}) });
     this.setState(kIdleState);
     if (directives.length) this.presented({ replyId, visit, needsReservation: true, directives });
@@ -199,7 +214,7 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
     }
     if (!aiManager.sendReply(turnId, { text: replyText })) return this.report(target, "unavailable");
     this.awaiting.set(turnId, {
-      interactiveId, epoch, target, reply: { replyId, visit, needsReservation: true, directives },
+      interactiveId, epoch, target, reply: { replyId, visit, needsReservation: true, directives, turnId },
       timer: setTimeout(() => this.endAwaiting(turnId, "unknown"), kReplyTimeoutMs),
     });
   }
@@ -281,6 +296,43 @@ export class FakeAssistantTransport implements ChatTransport, DirectiveChannel {
   }
 
   private nextDirectiveId() { return `fake-d-${this.directiveSeq++}`; }
+
+  // A reply whose change request goes to the interactive declaring the target, or the debug row to show instead.
+  private changeReply(text: string): FakeReply | string {
+    const [, verb, targetId, json] = /^\/(set|do)\s*(\S*)\s*([\s\S]*)$/i.exec(text.trim()) ?? [];
+    const op = verb.toLowerCase() === "set" ? "set" : "do";
+    if (!targetId || (op === "set" && !json)) {
+      return `Change: usage is ${op === "set" ? "/set <target> <json value>" : "/do <target> [json value]"}`;
+    }
+    if (textLength(targetId) > kMaxChangeTargetId) {
+      return `Change ${targetId}: the target id must be 1 to ${kMaxChangeTargetId} characters`;
+    }
+    let value: unknown;
+    try {
+      value = json ? JSON.parse(json) : null;
+    } catch (e) {
+      return `Change ${targetId}: the value is not JSON (${(e as Error).message})`;
+    }
+    if (!isChangeValue(op, value)) {
+      return `Change ${targetId}: the value must be a number, a string of 1 to ${kMaxChangeString} characters`
+        + (op === "set" ? " or a boolean" : " or null");
+    }
+    // A declaration of the op's kind wins; one of another kind still gets the request, for the recheck to refuse.
+    const declaring = (sameKind: boolean) => hostedIds().find(id => aiManager.getActions(id)
+      .some(a => a.name === targetId && (!sameKind || a.kind === kindFor(op))));
+    const interactiveId = declaring(true) ?? declaring(false);
+    const basis = interactiveId && basisOf(interactiveId);
+    if (!interactiveId || !basis) return `Change ${targetId}: refused (undeclared)`;
+    const label = op === "set"
+      ? `Set **${targetId}** to ${JSON.stringify(value)}?`
+      : `Do **${targetId}**${value === null ? "" : ` with ${JSON.stringify(value)}`}?`;
+    return {
+      text: label,
+      directives: [{ kind: "change", change: {
+        directiveId: this.nextDirectiveId(), op, interactiveId, targetId, value, label, basis, order: 0,
+      } }],
+    };
+  }
 
   // `/action <name> <json parameters>`, sent to the interactive on the page that declares the action.
   private async requestAction(args: string) {

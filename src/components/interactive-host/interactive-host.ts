@@ -154,7 +154,7 @@ export const hostedIds = () => Array.from(interactives.keys());
 export function turnInteractive(): string | undefined {
   let best: IHostedInteractive | undefined;
   interactives.forEach(e => {
-    const declares = targetsOf(e.id).length > 0 || contextOf(e.id) !== undefined;
+    const declares = targetsOf(e.id).length > 0 || contextOf(e.id) !== undefined || aiManager.getActions(e.id).length > 0;
     if (declares && (!best || e.lastActiveAt > best.lastActiveAt)) best = e;
   });
   return best?.id;
@@ -202,7 +202,8 @@ export const addStepStatusListener = (l: StepStatusListener) => {
   stepStatusListeners.add(l);
   return () => { stepStatusListeners.delete(l); };
 };
-// An action applied after the host withdrew it, which the timeout or a cancel had already settled.
+// The result of an action the host withdrew, applied or not, arriving after its timeout or a cancel settled the
+// request.
 export const addLateActionResultListener = (l: LateActionResultListener) => {
   lateActionResultListeners.add(l);
   return () => { lateActionResultListeners.delete(l); };
