@@ -68,6 +68,8 @@ describe("IdleWarning component", () => {
 
     it("adds (LM) after a Learner Mode account's name", () => {
       render(<IdleWarning {...getProps()} username="Pat Teacher" isTeacherPreviewStudent={true} />);
+      // jsdom names this heading "Pat Teacher ( Learner Mode user ), ..." from the abbr's title, unlike browsers,
+      // so assert its text content rather than getByRole's name option.
       expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Pat Teacher \(LM\), your session is about to expire\.$/);
       expect(screen.getByTitle("Learner Mode user").tagName).toBe("ABBR");
     });

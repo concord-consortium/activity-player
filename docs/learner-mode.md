@@ -12,7 +12,7 @@ Which name the Activity Player shows for each kind of launch, and how it marks a
 | Preview or teacher edition from the portal | none (the portal adds only `domain` and `domain_uid`) | "Anonymous" |
 | Teacher edition from the class dashboard (OAuth) | teacher portal JWT | "Teacher" |
 
-The name appears in three places: `AccountOwner`, in both the activity header and the sequence introduction page's header, and the heading of `IdleWarning` ("<name>, your session is about to expire."). For a learner launch, the same string goes to `Logger.initializeLogger` as the logged username. The other two launches log the teacher as `<uid>@<portal hostname>` (`getLoggingTeacherUsername`), from `domain_uid` and `domain` or from the teacher JWT, so the shown "Anonymous" or "Teacher" does not find their logged events.
+The name appears in `AccountOwner`, in both the activity header and the sequence introduction page's header. For a learner launch, it also appears in the heading of `IdleWarning` ("<name>, your session is about to expire."), and the same string goes to `Logger.initializeLogger` as the logged username. The other two launches have no portal data, so `IdleWarning` shows "You've been idle for too long." with no name, and they log the teacher as `<uid>@<portal hostname>` (`getLoggingTeacherUsername`), from `domain_uid` and `domain` or from the teacher JWT, so the shown "Anonymous" or "Teacher" does not find their logged events.
 
 ## The (LM) tag
 
@@ -25,7 +25,6 @@ The name appears in three places: `AccountOwner`, in both the activity header an
 
 - `app-auth.test.tsx` ("App header name") drives the real `componentDidMount` for each launch above and checks the name and flag that `App` passes to `Header`, `SequenceIntroduction` and `IdleWarning`, plus the logged username.
 - The `fetchPortalData` tests in `portal-api.test.ts` launch as each student of a class where only one is flagged and one sends no field. A class with one student, or with every student flagged, cannot tell the launching student's flag from any student's.
-- The component tests assert the heading's text content, not `getByRole("heading", { name })`. Chromium names the idle warning heading "<name> (LM), your session is about to expire.", but jsdom's `dom-accessibility-api` substitutes the `abbr`'s title and computes "<name> ( Learner Mode user ), …", so a name assertion fails on correct code.
 - To see the tag in a browser without a portal account, run the dev server and launch with `?activity=sample-activity-1&token=fake-token&domain=https://fake-portal.test/&emulator=true&enableFirestorePersistence=true&clearFirestorePersistence=true&__skipGetApRun=true` from Playwright, with routes that answer:
   - the portal's `api/v1/jwt/portal`, `api/v1/classes/1` (set `is_teacher_preview_student` on the launching student), `api/v1/offerings/` and `api/v1/jwt/firebase`, with unsigned JWTs and CORS headers;
   - Firebase Auth's `accounts:signInWithCustomToken` and `accounts:lookup` on `identitytoolkit.googleapis.com`.
