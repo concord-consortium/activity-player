@@ -107,7 +107,7 @@ export class DirectivePresenter {
       const { reply, directive } = next;
       if (directive.kind === "highlight") {
         await this.showHighlight(reply, directive.highlight, generation);
-      } else {
+      } else if (directive.kind === "tour") {
         await this.showTour(reply, directive.tour);
       }
       next = generation === this.generation ? this.queue.shift() : undefined;

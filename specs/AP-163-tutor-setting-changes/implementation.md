@@ -45,10 +45,11 @@ export type ITutorDirective =
 // The contract's limits: a setting's or action's id is 1 to 64 characters, a string value 1 to 64.
 const kMaxChangeTargetId = 64;
 const kMaxChangeString = 64;
+// A setting takes a number, a string or a boolean; an action a number, a string or null.
 const isChangeValue = (op: "set" | "do", v: unknown): v is ChangeValue =>
-  (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean"
+  (typeof v === "number" && Number.isFinite(v))
   || (typeof v === "string" && v.length > 0 && v.length <= kMaxChangeString)
-  || (v === null && op === "do");
+  || (op === "set" ? typeof v === "boolean" : v === null);
 
 function readChangeRequest(c: any): ITutorChangeRequest | undefined {
   const basis = c && readBasis(c.basis);
