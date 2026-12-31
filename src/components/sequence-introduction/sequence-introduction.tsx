@@ -10,11 +10,12 @@ import { setAppBackgroundImage } from "../../utilities/activity-utils";
 interface IProps {
   sequence?: Sequence;
   username: string;
+  isTeacherPreviewStudent?: boolean;
   onSelectActivity: (page: number) => void;
 }
 
 export const SequenceIntroduction: React.FC<IProps> = (props) => {
-  const { sequence, username, onSelectActivity } = props;
+  const { sequence, username, isTeacherPreviewStudent, onSelectActivity } = props;
   setQueryValue("sequenceActivity", "0");
   const backgroundImage = sequence?.background_image;
   if (backgroundImage) {
@@ -28,6 +29,7 @@ export const SequenceIntroduction: React.FC<IProps> = (props) => {
           fullWidth={false}
           project={sequence.project}
           userName={username}
+          isTeacherPreviewStudent={isTeacherPreviewStudent}
           contentName={sequence.display_title || sequence.title || ""}
           showSequence={true}
         />

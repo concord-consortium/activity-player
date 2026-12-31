@@ -52,4 +52,9 @@ describe("Sequence Page Content component", () => {
     expect(screen.find(Footer).length).toBe(1);
     expect(screen.find(Footer).prop("showProjectContent")).toBe(false);
   });
+
+  it("passes the Learner Mode tag to its header", () => {
+    const wrapper = shallow(<SequenceIntroduction sequence={sequence} username="Pat Teacher" isTeacherPreviewStudent={true} onSelectActivity={() => undefined} />);
+    expect(wrapper.find(Header).prop("isTeacherPreviewStudent")).toBe(true);
+  });
 });
