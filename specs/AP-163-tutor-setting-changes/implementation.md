@@ -76,12 +76,11 @@ Tests, each named for what it catches:
 
 ### The outcome table, as a pure module
 
-**Summary**: Everything R6 to R8 decide that needs no interactive: the receipt and event for each result, the parameters, the plain label, the detail values and ids. Pure functions with an exhaustive table test, so the mapping is reviewed on its own before the presenter uses it.
+**Summary**: Everything R6 to R8 decide that needs no interactive: the receipt and event for each result, the parameters, the detail values and ids. Pure functions with an exhaustive table test, so the mapping is reviewed on its own before the presenter uses it.
 
 **Files affected**:
 - `src/components/chat/change-outcome.ts` (new)
 - `src/components/chat/change-outcome.test.ts` (new)
-- `src/components/chat/text-bold.ts` (new): `TextSegment` and `textBoldSegments`, moved unchanged out of `chat.tsx`, so the outcome module does not import the chat component (its React, its stylesheet and `use-chat`), plus `plainText = (text) => textBoldSegments(text).map(s => s.text).join("")`, which `chat.tsx`'s `announcement` already computes inline and now calls. `chat.tsx` imports them from here; its `textBoldSegments` tests move to `text-bold.test.ts` unchanged.
 
 **Estimated diff size**: ~260 lines
 
@@ -177,7 +176,6 @@ Tests: one `it` per R6 row, each with its own `changeId` (`c-<row>`) and `confir
 - "a 129-character confirmationId or a missing changeId is replaced by ap- and a uuid";
 - `parametersFor`: `{}` for a schema with no properties and value null; `{ zone: 2 }`; `{ value: 10 }`; undefined for two properties, for null with one property, and for a value with none;
 - `declarationFor`: finds a `setting` for set and a `command` for do; undefined for each mismatch and for a declaration without `kind`;
-- `plainText` (`text-bold.test.ts`): removes paired markers, keeps an unpaired one, keeps a label with none byte-for-byte;
 - `detailValue`: keeps 0, false and a 64-character string; nulls an object, an array, `""`, a 65-character string, NaN and undefined.
 
 ---
@@ -294,7 +292,7 @@ private async showChange(reply: IPresentedReply, change: ITutorChangeRequest, ge
   }
   const from = settingValue(before?.status === "ok" ? before.context : contextOf(change.interactiveId), change.targetId);
   const { hostRequestId, result } = aiManager.requestAction(change.interactiveId, {
-    name: change.targetId, parameters, label: plainText(change.label),
+    name: change.targetId, parameters, label: change.label,
     ...(reply.turnId ? { turnId: reply.turnId } : {}),
   });
   const late = this.lateResult(change.interactiveId, hostRequestId);   // listening before the timeout can fire
@@ -317,7 +315,7 @@ private async showChange(reply: IPresentedReply, change: ITutorChangeRequest, ge
 `pageVisitEnded` needs no change: a change request still waiting for its grant is in `awaiting` and reported `stale` like a highlight.
 
 Tests (MockInteractivePhone declaring `aiActions` with `kind`, answering `aiAction` with `aiActionResult`; jest fake timers for the 120 s timeout and the late wait). Each named for its mutation:
-- "posts aiAction with the declared parameter, the plain label and the reply's turn id" (asserts the whole posted content);
+- "posts aiAction with the declared parameter, the label unchanged and the reply's turn id" (asserts the whole posted content);
 - "reserves before asking, and asks nothing on a refused reservation";
 - "writes stale and asks nothing after a reload" (new epoch) and "after the page visit changed";
 - "writes unavailable and asks nothing for a set naming a command, a do naming a setting, and an undeclared target";
@@ -387,7 +385,7 @@ Tests: "/set asks the declaring interactive and shows the receipt and event rows
 **Summary**: The docs describe the new contract and drop the lines it makes untrue.
 
 **Files affected**:
-- `docs/interactives-and-the-tutor.md`: "Actions" becomes "Change requests": the recheck, the parameters rule, the plain label, the outcome table, the late-result wait, the event. Removes "No backend sends action requests today". "Release and testing" gains the staging test of R18 and the release order.
+- `docs/interactives-and-the-tutor.md`: "Actions" becomes "Change requests": the recheck, the parameters rule, the label passed unchanged, the outcome table, the late-result wait, the event. Removes "No backend sends action requests today". "Release and testing" gains the staging test of R18 and the release order.
 - `docs/chat-firestore-contract.md`: C4 `log` gains the event doc (`action` `setting_change` or `action_result`, its `data`); the `interactive` map gains `actionsJson`; C7 gains `changeRequests`; C11 notes a change request's receipts; the "How AP uses the contract" list gains the change request, and its fake paragraph gains `/set` and `/do` and says `/action` shows any result after a withdrawal, not only an applied one.
 - `README.md`: the `/action` line likewise ("plus one more row if the interactive applies the action after the request timed out" becomes any late result).
 
@@ -433,9 +431,6 @@ The presenter step added `writeChangeEvent` to the channel interface and stubbed
 #### RESOLVED: an over-long directive id could reach the event
 `fitsReceiptLimits` guarded only the reserved path, as for a highlight, but a change request also puts its id in the event's `directive_id`, which the contract caps at 128; a reply without `needsReservation` (the fake's) would have sent one over. The check now runs first on every path, with a test.
 
-#### RESOLVED: `textBoldSegments` lives in the chat component
-Importing it from `chat.tsx` would pull the component, its stylesheet and `use-chat` into the presenter's module graph. It moves unchanged to `text-bold.ts` with its tests, one definition for both callers.
-
 ### Operator
 
 #### RESOLVED: merging before REPORT-232's rules breaks staging turns
@@ -462,5 +457,5 @@ Adding `change` to `ITutorDirective` makes `drain`'s bare `else` read `directive
 #### RESOLVED: `from` read from a context the interactive may not have refreshed
 Wildfire pushes a context on run changes and after each assisted outcome, not on the student's own setup edits (`connect-ai.ts`, `ai-context.ts`), so an edit made while the reply was generated left `from` stale. `from` now comes from a fresh context asked before the synchronous recheck, with a test that tells the two apart.
 
-#### RESOLVED: prose that LARA-237's late results make untrue, and a duplicated join
-`addLateActionResultListener`'s comment, the fake paragraph in `chat-firestore-contract.md` and the README's `/action` line say only an applied late result arrives; each is now listed for update. `plainLabel` repeated `chat.tsx`'s inline join, so both use `plainText` in `text-bold.ts`.
+#### RESOLVED: prose that LARA-237's late results make untrue
+`addLateActionResultListener`'s comment, the fake paragraph in `chat-firestore-contract.md` and the README's `/action` line say only an applied late result arrives; each is now listed for update.
